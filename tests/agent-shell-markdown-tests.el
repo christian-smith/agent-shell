@@ -6184,6 +6184,34 @@ images, otherwise PDFs open externally like other binary files."
             (should (equal action (cons 'external pdf)))))
       (delete-file pdf))))
 
+(ert-deftest agent-shell-markdown--parse-local-link-rejects-network-links-test ()
+  "Link hints must not probe web URLs or remote files."
+  (require 'tramp)
+  (cl-letf (((symbol-function 'file-exists-p)
+             (lambda (path)
+               (ert-fail (format "Unexpected file access: %s" path)))))
+    (dolist (url '("https://api.example.com/health"
+                   "https://api.example.com/a/longer-page-path"
+                   "https://example.com/source.el#L10"
+                   "http://example.com"
+                   "HTTPS://example.com"
+                   "ftp://example.com/file.el"
+                   "mailto:person@example.com"
+                   "/ssh:example.com:/tmp/file.el"
+                   "file:///ssh:example.com:/tmp/file.el"))
+      (should-not (agent-shell-markdown--parse-local-link url))
+      (should (equal (agent-shell-markdown--link-verb url nil)
+                     "open in browser")))))
+
+(ert-deftest agent-shell-markdown--parse-local-link-preserves-drive-paths-test ()
+  "Drive-letter file paths remain local links."
+  (cl-letf (((symbol-function 'file-exists-p) (lambda (_path) t)))
+    (dolist (path '("C:/src/file.el" "/C:/src/file.el"))
+      (should (equal (agent-shell-markdown--parse-local-link (concat path ":10:5"))
+                     (list (cons :file (expand-file-name path))
+                           (cons :line-start 10)
+                           (cons :column 5)))))))
+
 (ert-deftest agent-shell-markdown--parse-local-link-lines-test ()
   "Test `agent-shell-markdown--parse-local-link' reads lines and ranges.
 

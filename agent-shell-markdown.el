@@ -6429,14 +6429,15 @@ consulting the file system."
                 ;; A remote URL is never a local file, and asking
                 ;; `file-exists-p' about one hits the network under
                 ;; `url-handler-mode'.
-                ((string-match-p (rx bos alpha
-                                     (one-or-more (any alnum "+.-"))
-                                     "://")
-                                 url)
+                ((and (string-match-p
+                       (rx bos alpha (* (any alnum "+.-")) ":") url)
+                      (not (string-match-p
+                            (rx bos (optional "/") alpha ":/") url)))
                  nil)
                 ((not (string-empty-p url))
                  (cons url nil))))
-              (filepath (expand-file-name (car match))))
+              (filepath (expand-file-name (car match)))
+              ((not (file-remote-p filepath))))
     (when (file-exists-p filepath)
       (cons (cons :file filepath)
             (when (cdr match)
