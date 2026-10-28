@@ -6200,8 +6200,12 @@ images, otherwise PDFs open externally like other binary files."
                    "/ssh:example.com:/tmp/file.el"
                    "file:///ssh:example.com:/tmp/file.el"))
       (should-not (agent-shell-markdown--parse-local-link url))
-      (should (equal (agent-shell-markdown--link-verb url nil)
-                     "open in browser")))))
+      (with-temp-buffer
+        (insert "link")
+        (agent-shell-markdown--apply-link-properties
+         :start (point-min) :end (point-max) :url url)
+        (should (equal (get-text-property (point-min) 'help-echo)
+                       (concat "Open: " url)))))))
 
 (ert-deftest agent-shell-markdown--parse-local-link-preserves-drive-paths-test ()
   "Drive-letter file paths remain local links."
