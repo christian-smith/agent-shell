@@ -566,6 +566,8 @@ commands when the agent has reported them."
   (interactive
    (list (with-current-buffer (agent-shell--shell-buffer :no-create t)
            (agent-shell--prompt-queue-read))))
+  (when (string-empty-p (string-trim prompt))
+    (user-error "No prompt given"))
   (with-current-buffer (agent-shell--shell-buffer :no-create t)
     (if (shell-maker-busy)
         (agent-shell--prompt-queue-enqueue :prompt prompt)
