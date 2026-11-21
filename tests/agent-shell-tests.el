@@ -11357,6 +11357,40 @@ The prompt is live for the whole turn now, so a fragment appended at
     (should (string-match-p "Listing" text))
     (should (string-suffix-p "Claude> typed but not submitted" text))))
 
+(ert-deftest agent-shell--output-visibility-skips-mode-line-line-count-test ()
+  "Check visibility without counting mode-line lines during output updates."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (let ((shell (current-buffer))
+           (viewport (generate-new-buffer " *agent-shell-viewport-scroll-test*"))
+           checked)
+       (unwind-protect
+           (progn
+             (setq-local line-number-display-limit nil)
+             (with-current-buffer viewport
+               (setq major-mode 'agent-shell-viewport-view-mode)
+               (setq-local line-number-display-limit nil)
+               (insert "Previous response\n"))
+             (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                        (lambda (&rest _) viewport))
+                       ((symbol-function 'shell-maker--should-auto-scroll-p)
+                        (lambda ()
+                          (should (eq line-number-display-limit -1))
+                          (push (current-buffer) checked)
+                          t)))
+               (agent-shell--update-fragment
+                :state agent-shell--state :block-id "activity" :label-left "Activity")
+               (should (equal checked (list shell viewport)))
+               (setq checked nil)
+               (agent-shell--update-text
+                :state agent-shell--state :block-id "reply" :text "Reply")
+               (should (equal checked (list shell)))
+               (should (eobp)))
+             (should-not line-number-display-limit)
+             (should-not (buffer-local-value 'line-number-display-limit viewport)))
+         (kill-buffer viewport))))
+   :busy t))
+
 (ert-deftest agent-shell--point-in-live-input-p-test ()
   "Single-character keys stay typable at the prompt while the agent works.
 

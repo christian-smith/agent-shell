@@ -6822,6 +6822,9 @@ with GROUP-EXPANDED as the group's initial fold state."
     (with-current-buffer viewport-buffer
       (let* ((buffer-undo-list t)
              (inhibit-read-only t)
+             ;; Synchronous redisplay during a visibility check can hang
+             ;; when counting mode-line lines from stale window positions.
+             (line-number-display-limit -1)
              (auto-scroll (shell-maker--should-auto-scroll-p))
              (window (get-buffer-window (current-buffer)))
              (saved-window-start (and window (window-start window))))
@@ -6885,6 +6888,7 @@ with GROUP-EXPANDED as the group's initial fold state."
                         (map-elt state :buffer)))
       (error "Editing the wrong buffer: %s" (current-buffer)))
     (let* ((buffer-undo-list t)
+           (line-number-display-limit -1)
            (window (get-buffer-window (current-buffer)))
            (auto-scroll (eobp))
            ;; Unlike `auto-scroll', also nil when the user scrolled the
@@ -7030,7 +7034,8 @@ which mid-turn is past whatever the user is typing."
            :create-new create-new
            :no-undo t))))
     (with-current-buffer (map-elt state :buffer)
-      (let ((auto-scroll (eobp))
+      (let ((line-number-display-limit -1)
+            (auto-scroll (eobp))
             (late-prompt-start (and agent-shell-persistent-prompt-enabled
                                     (agent-shell--live-prompt-start))))
         (agent-shell--with-buffer-narrowed-to late-prompt-start
