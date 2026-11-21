@@ -103,6 +103,9 @@ and :questions contains the server's question titles and options.")
 (defconst agent-shell-codex-app-server--user-input-timeout 120000
   "Milliseconds before a non-blocking user-input request auto-resolves.")
 
+(defconst agent-shell-codex-app-server--reconnect-timeout 300
+  "Seconds allowed for reconnect initialization, model refresh, and thread resume.")
+
 (defconst agent-shell-codex-app-server--omitted
   'agent-shell-codex-app-server--omitted
   "Sentinel returned for an omitted optional form value.")
@@ -3912,6 +3915,7 @@ cancel a tracked turn first.  A failed or timed-out check changes nothing."
 Run `codex-auth switch' first, then invoke this command in the shell.
 Preserve the buffer and resume its thread without replaying history.
 Keep asynchronous questions answerable on the resumed connection.
+Allow up to five minutes for initialization, model refresh, and thread resume.
 Background terminals and browser connections may not survive reconnecting."
   (interactive)
   (let* ((shell (current-buffer))
@@ -3957,7 +3961,21 @@ Background terminals and browser connections may not survive reconnecting."
                          (if retired
                              "Buffer retained; run reconnect again to retry"
                            "Original connection and buffer retained")))))
-      (setq timer (run-at-time 60 nil failure "Timed out after 60 seconds"))
+      (setq timer
+            (run-at-time
+             agent-shell-codex-app-server--reconnect-timeout nil
+             (lambda ()
+               (funcall failure
+                        (format "Timed out after %d seconds%s"
+                                agent-shell-codex-app-server--reconnect-timeout
+                                (if-let* ((pending (hash-table-values
+                                                   (map-elt replacement :pending-requests))))
+                                    (format " waiting for %s"
+                                            (string-join (mapcar (lambda (request)
+                                                                  (map-elt request :method))
+                                                                pending)
+                                                         ", "))
+                                  ""))))))
       (map-put! replacement :current-model-id (map-elt old :current-model-id))
       (map-put! replacement :reasoning-effort (map-elt old :reasoning-effort))
       (setq resume-with-replacement
