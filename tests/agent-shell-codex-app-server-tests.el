@@ -1063,6 +1063,51 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
     (should (eq (map-elt (gethash "question-1" (map-elt client :async-questions)) :status)
                 'dismissed))))
 
+(ert-deftest agent-shell-codex-app-server-questions-respect-display-rules ()
+  "User display rules choose the question window without taking focus."
+  (save-window-excursion
+    (delete-other-windows)
+    (let* ((shell (generate-new-buffer " *Codex window test*"))
+           (other (generate-new-buffer " *Codex unrelated window*"))
+           (client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer shell))
+           (agent-window (selected-window))
+           (other-window (split-window-right))
+           (agent-shell-codex-app-server-question-hook nil)
+           (display-buffer-overriding-action nil)
+           (display-buffer-alist
+            `(("\\`\\*Codex questions:"
+               ,(lambda (buffer _alist)
+                  (set-window-buffer other-window buffer)
+                  other-window)))))
+      (unwind-protect
+          (progn
+            (set-window-buffer agent-window shell)
+            (set-window-buffer other-window other)
+            (select-window agent-window)
+            (agent-shell-codex-app-server--show-async-questions
+             client '((id . "question") (questions . (((title . "Which color?"))))))
+            (should (eq (window-buffer other-window)
+                        (map-elt (gethash "question" (map-elt client :async-questions)) :buffer)))
+            (should (eq (window-buffer agent-window) shell))
+            (should (eq (selected-window) agent-window))
+            (should (= (length (window-list)) 2)))
+        (maphash (lambda (_id context)
+                   (when (buffer-live-p (map-elt context :buffer))
+                     (kill-buffer (map-elt context :buffer))))
+                 (map-elt client :async-questions))
+        (kill-buffer shell)
+        (kill-buffer other)))))
+
+(ert-deftest agent-shell-codex-app-server-question-mode-line-needs-input ()
+  "Question names use the existing yellow input face without changing identity."
+  (with-temp-buffer
+    (rename-buffer " *Codex questions: 100%*" t)
+    (agent-shell-codex-app-server-question-mode)
+    (let ((name (eval (cadar mode-line-buffer-identification) t)))
+      (should (eq (get-text-property 0 'face name) 'agent-shell-status-input))
+      (should (equal (substring-no-properties name) " *Codex questions: 100%%*"))
+      (should (equal (buffer-name) " *Codex questions: 100%*")))))
+
 (ert-deftest agent-shell-codex-app-server-async-questions-have-independent-status ()
   "Dismissing one question must not disable another question's Answer button."
   (let ((client (agent-shell-codex-app-server-make-client :command "sh"))

@@ -29,6 +29,7 @@
   (require 'cl-lib))
 (require 'acp)
 (require 'agent-shell-session-name)
+(require 'agent-shell-status-display)
 (require 'button)
 (require 'json)
 (require 'map)
@@ -1393,7 +1394,10 @@ Use MODEL-ID and EFFORT to resolve the current mode."
   "Keymap for asynchronous Codex questions.")
 
 (define-derived-mode agent-shell-codex-app-server-question-mode special-mode "Codex Questions"
-  "Read asynchronous Codex questions; use `a' to answer or `q' to dismiss.")
+  "Read asynchronous Codex questions; use `a' to answer or `q' to dismiss."
+  (setq-local mode-line-buffer-identification
+              '((:eval (propertize (replace-regexp-in-string "%" "%%" (buffer-name) t t)
+                                   'face 'agent-shell-status-input)))))
 
 (defun agent-shell-codex-app-server-question-answer ()
   "Answer the current question buffer's questions."
@@ -1411,7 +1415,8 @@ Use MODEL-ID and EFFORT to resolve the current mode."
   (when (memq (map-elt agent-shell-codex-app-server--question-context :status)
               '(pending answering))
     (setf (map-elt agent-shell-codex-app-server--question-context :status) 'dismissed))
-  (kill-buffer (current-buffer)))
+  (kill-buffer (current-buffer))
+  (force-mode-line-update t))
 
 (defun agent-shell-codex-app-server--answer-async-questions (context)
   "Collect and submit answers for the question CONTEXT.
@@ -1476,7 +1481,8 @@ If Codex rejects a steer, keep the question available for retry."
   (when (eq (map-elt context :status) 'answering)
     (setf (map-elt context :status) 'answered)
     (when (buffer-live-p (map-elt context :buffer))
-      (kill-buffer (map-elt context :buffer)))))
+      (kill-buffer (map-elt context :buffer)))
+    (force-mode-line-update t)))
 
 (defun agent-shell-codex-app-server--show-async-questions (client item)
   "Display ITEM's questions for CLIENT without blocking notification handling."
@@ -1511,6 +1517,7 @@ If Codex rejects a steer, keep the question available for retry."
                      (agent-shell-codex-app-server-question-dismiss)))
           (goto-char (point-min))))
       (display-buffer buffer)
+      (force-mode-line-update t)
       (run-hook-with-args 'agent-shell-codex-app-server-question-hook context))))
 
 (defun agent-shell-codex-app-server--result-text (item)
