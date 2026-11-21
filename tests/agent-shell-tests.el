@@ -8885,10 +8885,9 @@ two turns whose text merged into one block."
   (let ((calls (agent-shell-tests--message-chunk-fragments
                 :chunks '(("msg_A" . "user's Emacs:")
                           ("msg_B" . "The GUI Emacs")))))
-    ;; Different messageIds -> different block-ids, each a new fragment.
+    ;; Different message IDs address distinct fragments.
     (should (equal "msg_A-agent_message_chunk" (car (nth 0 calls))))
-    (should (equal "msg_B-agent_message_chunk" (car (nth 1 calls))))
-    (should (cdr (nth 1 calls)))))
+    (should (equal "msg_B-agent_message_chunk" (car (nth 1 calls))))))
 
 (ert-deftest agent-shell--message-chunk-same-message-id-appends-test ()
   "Chunks sharing a `messageId' stream into one fragment (append, not new)."
@@ -8896,8 +8895,8 @@ two turns whose text merged into one block."
                 :chunks '(("msg_A" . "Hello ") ("msg_A" . "world")))))
     (should (equal "msg_A-agent_message_chunk" (car (nth 0 calls))))
     (should (equal "msg_A-agent_message_chunk" (car (nth 1 calls))))
-    ;; First chunk creates the fragment; the second appends to it.
-    (should (cdr (nth 0 calls)))
+    ;; Both chunks let the renderer append to the same keyed fragment.
+    (should-not (cdr (nth 0 calls)))
     (should-not (cdr (nth 1 calls)))))
 
 (ert-deftest agent-shell--message-chunk-without-message-id-limitation-test ()

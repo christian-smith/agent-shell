@@ -4250,21 +4250,19 @@ Clears STATE's `:expanded-activity-group'."
            ;; expanded now, rather than leaving it open behind a response
            ;; that may stream for a while before the next group starts.
            (agent-shell--collapse-expanded-activity-group state)
-           ;; Decide message boundaries by ACP's `messageId' when present:
-           ;; distinct messages must never coalesce, even if an interleaved
-           ;; entry (e.g. a tool call) failed to advance `:last-entry-type'
-           ;; and left it looking like a continuation.  `messageId' is
-           ;; optional (older agents omit it), so fall back to the turn
-           ;; boundary heuristic: a new run whenever the previous rendered
-           ;; entry was not itself a message chunk.
+           ;; A keyed chunk can resume after another entry has rendered.
+           ;; Let the fragment renderer find it by ID or create it on demand.
            (let* ((message-id (map-nested-elt acp-notification '(params update messageId)))
-                  (new-message (if message-id
-                                   (not (equal message-id (map-elt state :last-agent-message-id)))
-                                 (not (equal (map-elt state :last-entry-type) "agent_message_chunk"))))
+                  (last-message-id (map-elt state :last-agent-message-id))
+                  (continuation (and (equal (map-elt state :last-entry-type)
+                                            "agent_message_chunk")
+                                     (equal message-id last-message-id)))
+                  (new-unkeyed-message (and (not message-id) (not continuation)))
                   (content (agent-shell--content-block-to-markdown
                             (map-nested-elt acp-notification '(params update content)))))
-             (when new-message
-               (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
+             (when new-unkeyed-message
+               (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count))))
+             (unless continuation
                (agent-shell--append-transcript
                 :text (format "\n## Agent (%s)\n\n" (format-time-string "%F %T"))
                 :file-path agent-shell--transcript-file))
@@ -4290,7 +4288,7 @@ Clears STATE's `:expanded-activity-group'."
               :block-id (format "%s-agent_message_chunk"
                                 (or message-id (map-elt state :chunked-group-count)))
               :body content
-              :create-new new-message
+              :create-new new-unkeyed-message
               ;; Out of turn (no prompt request in flight) lands the
               ;; message above the fresh prompt rather than after it.
               :above-last-prompt (not (agent-shell--active-requests-p state)))

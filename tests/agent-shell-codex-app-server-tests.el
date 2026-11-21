@@ -8,7 +8,13 @@
 
 (defvar agent-shell--version)
 (defvar agent-shell--state)
+(defvar agent-shell--stream-render-interval)
+(defvar agent-shell--transcript-file)
+(defvar agent-shell-persistent-prompt-enabled)
 (declare-function agent-shell--build-content-blocks "agent-shell")
+(declare-function agent-shell--flush-stream-render "agent-shell")
+(declare-function agent-shell--make-state "agent-shell")
+(declare-function agent-shell--on-notification "agent-shell")
 
 (ert-deftest agent-shell-codex-app-server-decode-message-preserves-json-values ()
   "Protocol objects use symbol keys, lists, and nil for false and null."
@@ -741,6 +747,8 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                            (text . "# Final plan\n- Inspect\n- Test")))))))
     (should (equal (map-nested-elt delivered '(params update sessionUpdate))
                    "agent_message_chunk"))
+    (should (equal (map-nested-elt delivered '(params update messageId))
+                   "turn-1-plan"))
     (should (equal (map-nested-elt delivered '(params update content text))
                    "# Final plan\n- Inspect\n- Test"))))
 
@@ -763,6 +771,9 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
     (should (equal (map-nested-elt (cadr notifications)
                                    '(params update sessionUpdate))
                    "agent_message_chunk"))
+    (should-not (map-contains-key (map-nested-elt (cadr notifications)
+                                                  '(params update))
+                                  'messageId))
     (should (equal (map-nested-elt (cadr notifications)
                                    '(params update content type))
                    "text"))
@@ -981,6 +992,125 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                                    '(params update status))
                    "completed"))))
 
+(ert-deftest agent-shell-codex-app-server-keeps-streamed-message-together ()
+  "A sub-agent completion between deltas must not split the displayed message."
+  (require 'agent-shell)
+  (dolist (spec '((standalone nil) (paired t)))
+    (let ((transcript (make-temp-file "agent-shell-codex-transcript-" nil ".md")))
+      (unwind-protect
+          (with-temp-buffer
+            (comint-mode)
+            (setq major-mode 'agent-shell-mode)
+            (let ((state (agent-shell--make-state :buffer (current-buffer)))
+                  (client (agent-shell-codex-app-server-make-client :command "sh"))
+                  (agent-shell--stream-render-interval 0.05)
+                  (agent-shell-persistent-prompt-enabled nil)
+                  (agent-shell--transcript-file transcript))
+              (map-put! state :active-requests (list (list (cons :method "session/prompt"))))
+              (map-put! state :request-count 1)
+              (setq-local agent-shell--state state)
+              (acp-subscribe-to-notifications
+               :client client
+               :on-notification (lambda (notification)
+                                  (agent-shell--on-notification
+                                   :state state :acp-notification notification)))
+              (dolist (notification
+                       (append
+                        '(((method . "item/agentMessage/delta")
+                           (params (itemId . "message-1") (delta . "The next step will"))))
+                        (when (cadr spec)
+                          '(((method . "item/started")
+                             (params (item (id . "subagent-completed-turn-2")
+                                           (type . "subAgentActivity")
+                                           (kind . "completed")
+                                           (agentPath . "/root/reviewer"))))))
+                        '(((method . "item/completed")
+                           (params (item (id . "subagent-completed-turn-2")
+                                         (type . "subAgentActivity")
+                                         (kind . "completed")
+                                         (agentPath . "/root/reviewer"))))
+                          ((method . "item/agentMessage/delta")
+                           (params (itemId . "message-1") (delta . " run after review."))))))
+                (agent-shell-codex-app-server--handle-notification client notification))
+              (agent-shell--flush-stream-render state)
+              (should (string-search "The next step will run after review." (buffer-string)))
+              (should (string-search "Completed /root/reviewer" (buffer-string)))
+              (let ((transcript-text (with-temp-buffer
+                                       (insert-file-contents transcript)
+                                       (buffer-string))))
+                (should-not (string-search "```\n run after review." transcript-text))
+                (should (string-match-p "## Agent (.*)\n\n run after review\\."
+                                        transcript-text)))))
+        (when (file-exists-p transcript)
+          (delete-file transcript))))))
+
+(ert-deftest agent-shell-codex-app-server-heading-survives-interleaved-sub-agent ()
+  "Sub-agent activity after a heading-only delta must not strip its newline."
+  (require 'agent-shell)
+  (with-temp-buffer
+    (comint-mode)
+    (setq major-mode 'agent-shell-mode)
+    (let ((state (agent-shell--make-state :buffer (current-buffer)))
+          (client (agent-shell-codex-app-server-make-client :command "sh"))
+          (agent-shell--stream-render-interval nil)
+          (agent-shell-persistent-prompt-enabled nil))
+      (map-put! state :active-requests (list (list (cons :method "session/prompt"))))
+      (map-put! state :request-count 1)
+      (setq-local agent-shell--state state)
+      (acp-subscribe-to-notifications
+       :client client
+       :on-notification (lambda (notification)
+                          (agent-shell--on-notification
+                           :state state :acp-notification notification)))
+      (dolist (notification
+               '(((method . "item/agentMessage/delta")
+                  (params (itemId . "message-1") (delta . "## Summary\n\n")))
+                 ((method . "item/started")
+                  (params (item (id . "subagent-completed-turn-2")
+                                (type . "subAgentActivity")
+                                (kind . "completed")
+                                (agentPath . "/root/reviewer"))))
+                 ((method . "item/completed")
+                  (params (item (id . "subagent-completed-turn-2")
+                                (type . "subAgentActivity")
+                                (kind . "completed")
+                                (agentPath . "/root/reviewer"))))
+                 ((method . "item/agentMessage/delta")
+                  (params (itemId . "message-1") (delta . "The next step will run.")))))
+        (agent-shell-codex-app-server--handle-notification client notification))
+      (should-not (string-search "SummaryThe next step" (buffer-string)))
+      (should (string-search "Summary\n\nThe next step will run." (buffer-string))))))
+
+(ert-deftest agent-shell-codex-app-server-interleaved-async-message-keeps-stream-intact ()
+  "An async agent message between deltas must not split the streamed message."
+  (require 'agent-shell)
+  (with-temp-buffer
+    (comint-mode)
+    (setq major-mode 'agent-shell-mode)
+    (let ((state (agent-shell--make-state :buffer (current-buffer)))
+          (client (agent-shell-codex-app-server-make-client :command "sh"))
+          (agent-shell--stream-render-interval nil)
+          (agent-shell-persistent-prompt-enabled nil))
+      (map-put! state :active-requests (list (list (cons :method "session/prompt"))))
+      (map-put! state :request-count 1)
+      (setq-local agent-shell--state state)
+      (acp-subscribe-to-notifications
+       :client client
+       :on-notification (lambda (notification)
+                          (agent-shell--on-notification
+                           :state state :acp-notification notification)))
+      (dolist (notification
+               '(((method . "item/agentMessage/delta")
+                  (params (itemId . "message-1") (delta . "The next step will")))
+                 ((method . "item/completed")
+                  (params (item (id . "async-1") (type . "agentMessage")
+                                (delivery . "async") (text . "Background update."))))
+                 ((method . "item/agentMessage/delta")
+                  (params (itemId . "message-1") (delta . " run after review.")))))
+        (agent-shell-codex-app-server--handle-notification client notification))
+      (should (string-search "The next step will run after review." (buffer-string)))
+      (should (string-search "Background update." (buffer-string))))))
+
 (ert-deftest agent-shell-codex-app-server-buffers-leading-markdown-heading ()
   "A heading-only first delta should remain visible when content follows."
   (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
@@ -1028,6 +1158,8 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
     (should (equal (map-nested-elt delivered
                                    '(params update sessionUpdate))
                    "agent_message_chunk"))
+    (should (equal (map-nested-elt delivered '(params update messageId))
+                   "message-1"))
     (should (equal (map-nested-elt delivered '(params update content text))
                    "Still investigating."))))
 

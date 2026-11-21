@@ -2591,13 +2591,16 @@ return any incomplete trailing text unchanged and discard the buffer."
           (setq done t))))
     (apply #'concat (nreverse pieces))))
 
-(defun agent-shell-codex-app-server--dispatch-agent-message (client text)
-  "Dispatch agent message TEXT from CLIENT as an ACP update."
-  (unless (string-empty-p text)
+(defun agent-shell-codex-app-server--dispatch-agent-message (client item-id text)
+  "Dispatch agent message TEXT for CLIENT's ITEM-ID as an ACP update."
+  (when (and (stringp text) (not (string-empty-p text)))
     (agent-shell-codex-app-server--dispatch-notification
      client
      `((method . "session/update")
        (params . ((update . ((sessionUpdate . "agent_message_chunk")
+                             ,@(when (and (stringp item-id)
+                                          (not (string-empty-p item-id)))
+                                 (list (cons 'messageId item-id)))
                              (content . ((type . "text")
                                          (text . ,text)))))))))))
 
@@ -2610,27 +2613,30 @@ return any incomplete trailing text unchanged and discard the buffer."
     ;; incremental renderer.  Without it, the incomplete heading stays visible.
     (agent-shell-codex-app-server--dispatch-agent-message
      client
+     (map-elt pending :item-id)
      (string-trim-right text))))
 
 (defun agent-shell-codex-app-server--handle-agent-message-text (client item-id text)
   "Dispatch resolved agent message TEXT for CLIENT and ITEM-ID."
-  (let ((pending (map-elt client :pending-agent-message)))
-    (when (and pending
-               (not (equal item-id (map-elt pending :item-id))))
-      (agent-shell-codex-app-server--flush-pending-agent-message client)
-      (setq pending nil))
-    (cond
-     (pending
-      (map-put! client :pending-agent-message nil)
-      (agent-shell-codex-app-server--dispatch-agent-message
-       client
-       (concat (map-elt pending :text) text)))
-     ((agent-shell-codex-app-server--markdown-headings-only-p text)
-      (map-put! client :pending-agent-message
-                `((:item-id . ,item-id)
-                  (:text . ,text))))
-     (t
-      (agent-shell-codex-app-server--dispatch-agent-message client text)))))
+  (when (and (stringp text) (not (string-empty-p text)))
+    (let ((pending (map-elt client :pending-agent-message)))
+      (when (and pending
+                 (not (equal item-id (map-elt pending :item-id))))
+        (agent-shell-codex-app-server--flush-pending-agent-message client)
+        (setq pending nil))
+      (cond
+       (pending
+        (map-put! client :pending-agent-message nil)
+        (agent-shell-codex-app-server--dispatch-agent-message
+         client
+         item-id
+         (concat (map-elt pending :text) text)))
+       ((agent-shell-codex-app-server--markdown-headings-only-p text)
+        (map-put! client :pending-agent-message
+                  `((:item-id . ,item-id)
+                    (:text . ,text))))
+       (t
+        (agent-shell-codex-app-server--dispatch-agent-message client item-id text))))))
 
 (defun agent-shell-codex-app-server--handle-agent-message-delta (client params)
   "Translate an agent message delta in PARAMS for CLIENT."
@@ -2918,8 +2924,12 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                                   (content . ((type . "text")
                                               (text . "\n\n")))))))))))
       ("item/started"
-       (agent-shell-codex-app-server--flush-pending-agent-message client)
        (let ((item (map-nested-elt notification '(params item))))
+         ;; Background activity can arrive between deltas of an open message.
+         (unless (or (equal (map-elt item 'type) "subAgentActivity")
+                     (and (equal (map-elt item 'type) "agentMessage")
+                          (equal (map-elt item 'delivery) "async")))
+           (agent-shell-codex-app-server--flush-pending-agent-message client))
          (when (member (map-elt item 'type)
                        '("commandExecution" "fileChange" "mcpToolCall"
                          "dynamicToolCall" "collabAgentToolCall"
@@ -2968,12 +2978,18 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
            (agent-shell-codex-app-server--flush-agent-message-citations
             client
             (map-elt item 'id)))
-         (agent-shell-codex-app-server--flush-pending-agent-message client)
+         (unless (or (equal (map-elt item 'type) "subAgentActivity")
+                     (and (equal (map-elt item 'type) "agentMessage")
+                          (equal (map-elt item 'delivery) "async")
+                          (not (equal (map-elt item 'id)
+                                      (map-nested-elt client '(:pending-agent-message :item-id))))))
+           (agent-shell-codex-app-server--flush-pending-agent-message client))
          (cond
           ((and (equal (map-elt item 'type) "agentMessage")
                 (equal (map-elt item 'delivery) "async"))
            (agent-shell-codex-app-server--dispatch-agent-message
             client
+            (map-elt item 'id)
             (agent-shell-codex-app-server--resolve-citation-text
              client
              (map-elt item 'id)
@@ -2983,6 +2999,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
           ((equal (map-elt item 'type) "plan")
            (agent-shell-codex-app-server--dispatch-agent-message
             client
+            (map-elt item 'id)
             (map-elt item 'text)))
           ((member (map-elt item 'type)
                    '("commandExecution" "fileChange" "mcpToolCall"
