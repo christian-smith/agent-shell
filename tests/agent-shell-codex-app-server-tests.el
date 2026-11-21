@@ -993,9 +993,9 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                    "completed"))))
 
 (ert-deftest agent-shell-codex-app-server-keeps-streamed-message-together ()
-  "A sub-agent completion between deltas must not split the displayed message."
+  "Interleaved tool activity keeps the display whole and the transcript readable."
   (require 'agent-shell)
-  (dolist (spec '((standalone nil) (paired t)))
+  (dolist (activity '(standalone paired already-started started-only))
     (let ((transcript (make-temp-file "agent-shell-codex-transcript-" nil ".md")))
       (unwind-protect
           (with-temp-buffer
@@ -1014,33 +1014,36 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                :on-notification (lambda (notification)
                                   (agent-shell--on-notification
                                    :state state :acp-notification notification)))
-              (dolist (notification
-                       (append
-                        '(((method . "item/agentMessage/delta")
-                           (params (itemId . "message-1") (delta . "The next step will"))))
-                        (when (cadr spec)
-                          '(((method . "item/started")
-                             (params (item (id . "subagent-completed-turn-2")
-                                           (type . "subAgentActivity")
-                                           (kind . "completed")
-                                           (agentPath . "/root/reviewer"))))))
-                        '(((method . "item/completed")
-                           (params (item (id . "subagent-completed-turn-2")
-                                         (type . "subAgentActivity")
-                                         (kind . "completed")
-                                         (agentPath . "/root/reviewer"))))
-                          ((method . "item/agentMessage/delta")
-                           (params (itemId . "message-1") (delta . " run after review."))))))
-                (agent-shell-codex-app-server--handle-notification client notification))
+              (let* ((item (if (memq activity '(already-started started-only))
+                               '((id . "command-1") (type . "commandExecution")
+                                 (command . "echo ok") (aggregatedOutput . "ok"))
+                             '((id . "subagent-completed-turn-2")
+                               (type . "subAgentActivity") (kind . "completed")
+                               (agentPath . "/root/reviewer"))))
+                     (started `((method . "item/started") (params (item . ,item))))
+                     (completed `((method . "item/completed")
+                                  (params (item . ((status . "completed") ,@item))))))
+                (dolist (notification
+                         (append
+                          (when (eq activity 'already-started) (list started))
+                          '(((method . "item/agentMessage/delta")
+                             (params (itemId . "message-1") (delta . "The next step will"))))
+                          (when (memq activity '(paired started-only)) (list started))
+                          (unless (eq activity 'started-only) (list completed))
+                          '(((method . "item/agentMessage/delta")
+                             (params (itemId . "message-1") (delta . " run after review."))))))
+                  (agent-shell-codex-app-server--handle-notification client notification)))
               (agent-shell--flush-stream-render state)
               (should (string-search "The next step will run after review." (buffer-string)))
-              (should (string-search "Completed /root/reviewer" (buffer-string)))
+              (when (memq activity '(standalone paired))
+                (should (string-search "Completed /root/reviewer" (buffer-string))))
               (let ((transcript-text (with-temp-buffer
                                        (insert-file-contents transcript)
                                        (buffer-string))))
-                (should-not (string-search "```\n run after review." transcript-text))
-                (should (string-match-p "## Agent (.*)\n\n run after review\\."
-                                        transcript-text)))))
+                (if (eq activity 'started-only)
+                    (should (string-search "The next step will run after review." transcript-text))
+                  (should (string-match-p "## Agent (.*)\n\n run after review\\."
+                                          transcript-text))))))
         (when (file-exists-p transcript)
           (delete-file transcript))))))
 

@@ -1773,6 +1773,9 @@ it.  Client makers receive the shell buffer, so they can read it with:
 (defvar-local agent-shell--transcript-file nil
   "Path to the shell's transcript file.")
 
+(defvar-local agent-shell--transcript-agent-message nil
+  "Transcript path and key of the last written agent message chunk.")
+
 (defvar-local agent-shell--pending-directory-cleanup nil
   "Directory to delete when the shell is cleaned up.
 
@@ -4262,16 +4265,14 @@ Clears STATE's `:expanded-activity-group'."
                             (map-nested-elt acp-notification '(params update content)))))
              (when new-unkeyed-message
                (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count))))
-             (unless continuation
-               (agent-shell--append-transcript
-                :text (format "\n## Agent (%s)\n\n" (format-time-string "%F %T"))
-                :file-path agent-shell--transcript-file))
              ;; Indent markdown headers in LLM output so they nest
              ;; below the transcript's ## section headers.  Applied
              ;; per-chunk: if a header is split across chunks it may
              ;; not be indented (graceful degradation).
              (agent-shell--append-transcript
               :text (agent-shell--indent-markdown-headers content)
+              :agent-message-key (cons (map-elt state :request-count)
+                                       (or message-id (map-elt state :chunked-group-count)))
               :file-path agent-shell--transcript-file)
              (agent-shell--emit-event
               :event 'agent-message-chunk
@@ -13744,14 +13745,22 @@ For example:
     (mapconcat #'identity (nreverse result) "\n")))
 
 
-(cl-defun agent-shell--append-transcript (&key text file-path)
-  "Append TEXT to the transcript at FILE-PATH."
+(cl-defun agent-shell--append-transcript (&key text file-path agent-message-key)
+  "Append TEXT to the transcript at FILE-PATH.
+When AGENT-MESSAGE-KEY identifies a streamed chunk, write a heading
+unless the previous write was a chunk of the same message."
   (when (and file-path (agent-shell--ensure-transcript-file))
-    (condition-case err
-        (write-region text nil file-path t 'no-message)
-      (error
-       (message "Transcript write failed; will retry: %s"
-                (error-message-string err))))))
+    (let ((message (when agent-message-key (cons file-path agent-message-key))))
+      (when (and message (not (equal message agent-shell--transcript-agent-message)))
+        (setq text (concat (format "\n## Agent (%s)\n\n" (format-time-string "%F %T"))
+                           text)))
+      (condition-case err
+          (progn
+            (write-region text nil file-path t 'no-message)
+            (setq agent-shell--transcript-agent-message message))
+        (error
+         (message "Transcript write failed; will retry: %s"
+                  (error-message-string err)))))))
 
 (cl-defun agent-shell--separate-transcript-after-agent-message (&key last-entry-type file-path)
   "Append a blank-line separator to the transcript at FILE-PATH.
