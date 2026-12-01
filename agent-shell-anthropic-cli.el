@@ -1765,8 +1765,15 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
   (when sync
     (error "Synchronous requests are not supported by the Claude Code transport"))
   (let* ((params (or (map-elt request :params) '()))
-         (on-success (or on-success #'ignore))
-         (on-failure (or on-failure #'ignore))
+         ;; Like ACP, run callbacks in the requesting buffer: the shell's
+         ;; handlers depend on its buffer-local state.
+         (buffer (or buffer (map-elt client :context-buffer)))
+         (on-success (let ((callback (or on-success #'ignore)))
+                       (lambda (&rest args)
+                         (apply #'agent-shell-anthropic-cli--call-in buffer callback args))))
+         (on-failure (let ((callback (or on-failure #'ignore)))
+                       (lambda (&rest args)
+                         (apply #'agent-shell-anthropic-cli--call-in buffer callback args))))
          ;; Answer locally handled requests from the event loop, as a
          ;; process response would be: callers subscribe to the events
          ;; these answers trigger only after sending the request.
