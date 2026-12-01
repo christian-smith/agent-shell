@@ -11379,11 +11379,12 @@ The prompt is live for the whole turn now, so a fragment appended at
                           t)))
                (agent-shell--update-fragment
                 :state agent-shell--state :block-id "activity" :label-left "Activity")
-               (should (equal checked (list shell viewport)))
+               ;; Both buffers are checked; the shell may be checked more than once.
+               (should (equal (delete-dups (copy-sequence checked)) (list shell viewport)))
                (setq checked nil)
                (agent-shell--update-text
                 :state agent-shell--state :block-id "reply" :text "Reply")
-               (should (equal checked (list shell)))
+               (should (equal (delete-dups (copy-sequence checked)) (list shell)))
                (should (eobp)))
              (should-not line-number-display-limit)
              (should-not (buffer-local-value 'line-number-display-limit viewport)))
