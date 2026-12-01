@@ -1764,17 +1764,25 @@ Call ON-SUCCESS with the session response or ON-FAILURE with an error."
 Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
   (when sync
     (error "Synchronous requests are not supported by the Claude Code transport"))
-  (let ((params (or (map-elt request :params) '()))
-        (on-success (or on-success #'ignore))
-        (on-failure (or on-failure #'ignore)))
+  (let* ((params (or (map-elt request :params) '()))
+         (on-success (or on-success #'ignore))
+         (on-failure (or on-failure #'ignore))
+         ;; Answer locally handled requests from the event loop, as a
+         ;; process response would be: callers subscribe to the events
+         ;; these answers trigger only after sending the request.
+         (respond (lambda (result)
+                    (run-at-time 0 nil on-success result)))
+         (fail (lambda (message)
+                 (run-at-time 0 nil on-failure
+                              (agent-shell-anthropic-cli--make-error message) nil))))
     (pcase (map-elt request :method)
       ("initialize"
-       (funcall on-success
+       (funcall respond
                 '((protocolVersion . 1)
                   (agentCapabilities . ((loadSession . t)
                                         (promptCapabilities . ((image . t) (embeddedContext . nil)))))
                   (sessionCapabilities . ((list . t) (resume . t) (fork . t) (systemPrompt . t))))))
-      ("authenticate" (funcall on-success '()))
+      ("authenticate" (funcall respond '()))
       ("session/new"
        (let ((session-id (agent-shell-anthropic-cli--uuid)))
          (map-put! client :session-id session-id)
@@ -1782,8 +1790,8 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
           client params (list "--session-id" session-id) on-success on-failure)))
       ("session/list"
        (condition-case err
-           (funcall on-success (agent-shell-anthropic-cli--list-sessions client (map-elt params 'cwd)))
-         (error (funcall on-failure (agent-shell-anthropic-cli--make-error (error-message-string err)) nil))))
+           (funcall respond (agent-shell-anthropic-cli--list-sessions client (map-elt params 'cwd)))
+         (error (funcall fail (error-message-string err)))))
       ("session/load"
        (agent-shell-anthropic-cli--restore-session client params t on-success on-failure))
       ("session/resume"
@@ -1810,10 +1818,7 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
       ("session/set_config_option"
        (if (equal (map-elt params 'configId) "effort")
            (agent-shell-anthropic-cli--set-effort client (map-elt params 'value) on-success on-failure)
-         (funcall on-failure
-                  (agent-shell-anthropic-cli--make-error
-                   (format "Unknown Claude Code config option: %s" (map-elt params 'configId)))
-                  nil)))
+         (funcall fail (format "Unknown Claude Code config option: %s" (map-elt params 'configId)))))
       ("session/set_mode"
        (let ((mode (map-elt params 'modeId)))
          (agent-shell-anthropic-cli--set-or-defer
@@ -1822,10 +1827,7 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
           (lambda (_) (funcall on-success '()))
           on-failure)))
       (method
-       (funcall on-failure
-                (agent-shell-anthropic-cli--make-error
-                 (format "Claude Code transport does not support %s" method))
-                nil)))))
+       (funcall fail (format "Claude Code transport does not support %s" method))))))
 
 (cl-defun agent-shell-anthropic-cli-send-notification (&key client notification sync)
   "Handle ACP NOTIFICATION for Claude Code CLIENT."

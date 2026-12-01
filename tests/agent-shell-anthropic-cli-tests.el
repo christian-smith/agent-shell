@@ -107,6 +107,12 @@ session response."
      :on-failure (lambda (error _raw) (setcar cell (cons :failure error))))
     (cons (agent-shell-anthropic-cli-tests--last-written "user") cell)))
 
+(defmacro agent-shell-anthropic-cli-tests--await (place)
+  "Run timers until PLACE is non-nil, for up to a second."
+  `(with-timeout (1 (error "Timed out waiting for %S" ',place))
+     (while (not ,place)
+       (accept-process-output nil 0.01))))
+
 (defun agent-shell-anthropic-cli-tests--updates (client)
   "Collect CLIENT's session updates into a list returned by the next call."
   (let ((updates (list nil)))
@@ -738,6 +744,7 @@ transcript yet is started under its own ID rather than resumed."
       (agent-shell-anthropic-cli-send-request
        :client client :request `((:method . "session/list") (:params . ((cwd . ,project))))
        :on-success (lambda (value) (setq response value)))
+      (agent-shell-anthropic-cli-tests--await response)
       (should (equal (sort (mapcar (lambda (session) (map-elt session 'title)) (map-elt response 'sessions))
                            #'string<)
                      '("Fix the bug" "Listing")))
@@ -837,6 +844,7 @@ transcript yet is started under its own ID rather than resumed."
         (agent-shell-anthropic-cli-send-request
          :client client :request `((:method . "session/list") (:params . ((cwd . ,project))))
          :on-success (lambda (value) (setq response value)))
+        (agent-shell-anthropic-cli-tests--await response)
         (should (equal (map-elt (car (map-elt response 'sessions)) 'title) "Renamed"))))
     (let ((session-id (map-elt (agent-shell-anthropic-cli-tests--open client) 'sessionId))
           done)
@@ -864,11 +872,14 @@ transcript yet is started under its own ID rather than resumed."
       (should (string-match-p "exited: finished" (map-elt (cdr (car (cdr sent))) 'message))))))
 
 (ert-deftest agent-shell-anthropic-cli-routes-acp-calls ()
-  "ACP entry points reach this transport only for Claude Code clients."
+  "ACP entry points reach this transport, which answers asynchronously."
   (agent-shell-anthropic-cli-tests--with-client
     (let (response)
       (acp-send-request :client client :request '((:method . "initialize"))
                         :on-success (lambda (value) (setq response value)))
+      ;; Answered from the event loop, after the caller's subscriptions.
+      (should-not response)
+      (agent-shell-anthropic-cli-tests--await response)
       (should (eq (map-nested-elt response '(agentCapabilities promptCapabilities image)) t))
       (should (assq 'resume (map-elt response 'sessionCapabilities))))))
 
