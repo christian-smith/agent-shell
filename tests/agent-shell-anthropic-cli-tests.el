@@ -160,6 +160,31 @@ session response."
       (should (equal (map-elt session 'sessionId) "s-1"))
       (should (string-match-p "older than the supported 2\\.0\\.0" (car errors))))))
 
+(ert-deftest agent-shell-anthropic-cli-subscriptions-use-client-buffer ()
+  "Process output reaches subscribers in the shell buffer by default."
+  (agent-shell-anthropic-cli-tests--with-client
+    (with-temp-buffer
+      (let ((shell (current-buffer))
+            error-buffer notification-buffer request-buffer)
+        (map-put! client :context-buffer shell)
+        (acp-subscribe-to-errors
+         :client client :on-error (lambda (_) (setq error-buffer (current-buffer))))
+        (acp-subscribe-to-notifications
+         :client client :on-notification (lambda (_) (setq notification-buffer (current-buffer))))
+        (acp-subscribe-to-requests
+         :client client :on-request (lambda (_) (setq request-buffer (current-buffer))))
+        (with-temp-buffer
+          (agent-shell-anthropic-cli-tests--feed
+           client
+           '((type . "system") (subtype . "api_retry") (attempt . 1))
+           '((type . "system") (subtype . "status") (permissionMode . "plan"))
+           '((type . "control_request") (request_id . "perm-1")
+             (request . ((subtype . "can_use_tool") (tool_name . "Bash")
+                         (tool_use_id . "t1") (input . ((command . "pwd"))))))))
+        (should (eq error-buffer shell))
+        (should (eq notification-buffer shell))
+        (should (eq request-buffer shell))))))
+
 (ert-deftest agent-shell-anthropic-cli-streams-and-settles-turn ()
   "Streamed text keeps its message ID, and the naming result settles the turn."
   (agent-shell-anthropic-cli-tests--with-client

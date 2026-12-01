@@ -188,7 +188,8 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
 (defun agent-shell-anthropic-cli--call-error-handlers (client message &optional data)
   "Report MESSAGE with optional DATA to CLIENT's error handlers."
   (dolist (handler (map-elt client :error-handlers))
-    (funcall handler (agent-shell-anthropic-cli--make-error message data))))
+    (agent-shell-anthropic-cli--call-with-buffer
+     client handler (agent-shell-anthropic-cli--make-error message data))))
 
 (defun agent-shell-anthropic-cli--dispatch-update (client update)
   "Send ACP session UPDATE to CLIENT's notification handlers."
@@ -196,7 +197,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
                         (params . ((sessionId . ,(map-elt client :session-id))
                                    (update . ,update))))))
     (dolist (handler (map-elt client :notification-handlers))
-      (funcall handler notification))))
+      (agent-shell-anthropic-cli--call-with-buffer client handler notification))))
 
 (defun agent-shell-anthropic-cli--awaiting-user-p (client)
   "Return non-nil while CLIENT has a permission, question or form open."
@@ -931,7 +932,7 @@ EXACT-REQUEST keeps the JSON shape of the input and suggestions."
                                        (optionId . "allow_always"))))
                                 ((kind . "reject_once") (name . "Deny") (optionId . "deny"))))))))))
       (dolist (handler (map-elt client :request-handlers))
-        (funcall handler translated)))))
+        (agent-shell-anthropic-cli--call-with-buffer client handler translated)))))
 
 (defun agent-shell-anthropic-cli--answer-permission (client request-id option-id cancelled)
   "Send CLIENT's decision OPTION-ID or CANCELLED for permission REQUEST-ID."
