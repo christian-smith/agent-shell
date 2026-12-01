@@ -39,6 +39,11 @@
 (declare-function agent-shell-make-agent-config "agent-shell")
 (autoload 'agent-shell-make-agent-config "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
+(declare-function agent-shell-anthropic-cli-make-client "agent-shell-anthropic-cli")
+(declare-function agent-shell-anthropic-cli-handle-busy-prompt "agent-shell-anthropic-cli")
+(autoload 'agent-shell-anthropic-cli-make-client "agent-shell-anthropic-cli")
+(autoload 'agent-shell-anthropic-cli-handle-busy-prompt "agent-shell-anthropic-cli")
+(autoload 'agent-shell-anthropic-cli-set-session-name "agent-shell-anthropic-cli")
 
 (cl-defun agent-shell-anthropic-make-authentication (&key api-key login oauth)
   "Create anthropic authentication configuration.
@@ -141,6 +146,26 @@ another), but the standalone one is commonly used to sign in."
   :type '(repeat string)
   :group 'agent-shell)
 
+(defcustom agent-shell-anthropic-claude-transport 'acp
+  "How Agent Shell talks to Claude.
+
+`acp' runs the claude-agent-acp adapter.  `cli' drives the installed
+Claude Code command directly over its stream-json protocol, so the
+shell works with whichever Claude Code version is installed; see
+`agent-shell-anthropic-claude-cli-command'."
+  :type '(choice (const :tag "ACP adapter (claude-agent-acp)" acp)
+                 (const :tag "Installed Claude Code CLI" cli))
+  :group 'agent-shell)
+
+(defcustom agent-shell-anthropic-claude-cli-command
+  '("claude")
+  "Command and extra parameters for the Claude Code CLI transport.
+
+The first element is the command name, and the rest are added after the
+stream-json options Agent Shell supplies."
+  :type '(repeat string)
+  :group 'agent-shell)
+
 (defcustom agent-shell-anthropic-claude-environment
   nil
   "Environment variables for the Anthropic Claude client.
@@ -190,7 +215,11 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
                                     (funcall agent-shell-anthropic-default-model-id)
                                   agent-shell-anthropic-default-model-id))
    :default-session-mode-id (lambda () agent-shell-anthropic-default-session-mode-id)
-   :busy-prompt-handler #'agent-shell-anthropic--handle-busy-prompt
+   :busy-prompt-handler (if (eq agent-shell-anthropic-claude-transport 'cli)
+                            #'agent-shell-anthropic-cli-handle-busy-prompt
+                          #'agent-shell-anthropic--handle-busy-prompt)
+   :session-name-handler (when (eq agent-shell-anthropic-claude-transport 'cli)
+                           #'agent-shell-anthropic-cli-set-session-name)
    ;; Recent Claude models default `thinking.display' to "omitted", which
    ;; streams signature-only thinking blocks with no visible text.  Request
    ;; "summarized" so thinking is shown.  This is orthogonal to the effort /
@@ -201,10 +230,16 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
                             . ((type . "adaptive")
                                (display . "summarized"))))))))
    :notification-handler #'agent-shell-anthropic--notification-handler
-   :install-instructions "See https://github.com/agentclientprotocol/claude-agent-acp for installation."
+   :install-instructions (if (eq agent-shell-anthropic-claude-transport 'cli)
+                             "Install Claude Code and ensure `claude' is on PATH."
+                           "See https://github.com/agentclientprotocol/claude-agent-acp for installation.")
    :update-command (lambda ()
-                     (or agent-shell-anthropic-claude-acp-update-command
-                         (user-error "Set `agent-shell-anthropic-claude-acp-update-command' to update Claude")))))
+                     (if (eq agent-shell-anthropic-claude-transport 'cli)
+                         (list (or (car agent-shell-anthropic-claude-cli-command)
+                                   (user-error "Set `agent-shell-anthropic-claude-cli-command' to update Claude Code"))
+                               "update")
+                       (or agent-shell-anthropic-claude-acp-update-command
+                           (user-error "Set `agent-shell-anthropic-claude-acp-update-command' to update Claude"))))))
 
 (defun agent-shell-anthropic--active-prompt-p (state)
   "Return non-nil when STATE has a Claude `session/prompt' in flight."
@@ -275,11 +310,21 @@ additional environment variables."
                                             (agent-shell-anthropic-oauth-token))))
                              (t
                               (error "Invalid authentication configuration")))))
-    (agent-shell--make-acp-client :command (car agent-shell-anthropic-claude-acp-command)
-                                  :command-params (cdr agent-shell-anthropic-claude-acp-command)
-                                  :environment-variables (append env-vars-overrides
-                                                                 agent-shell-anthropic-claude-environment)
-                                  :context-buffer buffer)))
+    (pcase agent-shell-anthropic-claude-transport
+      ('cli
+       (agent-shell-anthropic-cli-make-client
+        :command (car agent-shell-anthropic-claude-cli-command)
+        :command-params (cdr agent-shell-anthropic-claude-cli-command)
+        :environment-variables (append env-vars-overrides
+                                       agent-shell-anthropic-claude-environment)
+        :context-buffer buffer))
+      ('acp
+       (agent-shell--make-acp-client :command (car agent-shell-anthropic-claude-acp-command)
+                                     :command-params (cdr agent-shell-anthropic-claude-acp-command)
+                                     :environment-variables (append env-vars-overrides
+                                                                    agent-shell-anthropic-claude-environment)
+                                     :context-buffer buffer))
+      (transport (error "Unsupported Claude transport: %s" transport)))))
 
 (defun agent-shell-anthropic-key ()
   "Get the Anthropic API key."

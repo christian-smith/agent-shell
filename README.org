@@ -151,6 +151,12 @@ npm install -g @agentclientprotocol/claude-agent-acp
 
 Optionally: You may also need [[https://code.claude.com/docs/en/overview][Claude Agent]] itself if you want to use a Claude subscription (run the CLI outside of Emacs at least once to log in to your subscription and then use =agent-shell= from Emacs). Follow Claude Agent's [[https://code.claude.com/docs/en/overview#get-started][get started]] for installation.
 
+Alternatively, drive the installed [[https://code.claude.com/docs/en/overview][Claude Code]] CLI directly over its stream-json protocol, without the ACP adapter. Set =(setq agent-shell-anthropic-claude-transport 'cli)= before starting Claude. The shell then works with whichever Claude Code version is on PATH (2.0.0 or later), and uses the CLI's own login and settings. The default remains =acp=. Customize =agent-shell-anthropic-claude-cli-command= to use a different executable or to pass extra Claude Code flags. MCP servers from =agent-shell-mcp-servers= and the configured system prompt are passed to Claude Code as well.
+
+The CLI transport supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown.
+
+When Claude asks questions, they pop up in a =*Claude questions*= buffer and the minibuffer prompts for the answers right away. Quitting the minibuffer keeps the questions open: press =a= in their buffer to answer later, or =q= to dismiss them, which tells Claude they went unanswered. =agent-shell-anthropic-cli-question-hook= runs when questions appear, for example to send a notification. MCP servers that ask for input are answered in the minibuffer.
+
 *** Codex
 
 For OpenAI's Codex, install [[https://github.com/agentclientprotocol/codex-acp][@agentclientprotocol/codex-acp]] (=npm install -g @agentclientprotocol/codex-acp=) and ensure the =codex-acp= executable is in PATH.
