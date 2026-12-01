@@ -128,12 +128,13 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
 (defun agent-shell-status-display--on-event (event)
   "Update display-only failure state after shell EVENT."
   (pcase (map-elt event :event)
-    ('input-submitted (map-put! agent-shell--state :status-display-failed nil))
-    ('turn-failed (map-put! agent-shell--state :status-display-failed t))
+    ('input-submitted (agent-shell-status-display--put :status-display-failed nil))
+    ('turn-failed (agent-shell-status-display--put :status-display-failed t))
     ('turn-complete
-     (map-put! agent-shell--state :status-display-failed
-               (not (member (map-nested-elt event '(:data :stop-reason))
-                            '("end_turn" "cancelled"))))))
+     (agent-shell-status-display--put
+      :status-display-failed
+      (not (member (map-nested-elt event '(:data :stop-reason))
+                   '("end_turn" "cancelled"))))))
   (when (memq (map-elt event :event)
               '(input-submitted turn-complete turn-failed permission-request
                 permission-response elicitation-request elicitation-response init-finished))
@@ -148,22 +149,30 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
               (agent-shell-subscribe-to :shell-buffer (current-buffer)
                                         :on-event #'agent-shell-status-display--on-event))))
 
+(defun agent-shell-status-display--put (key value)
+  "Set KEY to VALUE in `agent-shell--state' when the state has that slot.
+States are updated in place, which cannot add a slot; a state built
+without status slots simply keeps no status."
+  (when (assq key agent-shell--state)
+    (map-put! agent-shell--state key value)))
+
 (defun agent-shell-status-display--prepare-completion (&optional failed)
   "Remember following windows before rendering, recording FAILED if non-nil."
-  (when failed (map-put! agent-shell--state :status-display-failed t))
+  (when failed (agent-shell-status-display--put :status-display-failed t))
   (save-restriction
     (widen)
-    (map-put! agent-shell--state :completion-followers
-              (cons t
-                    (seq-filter (lambda (window)
-                                  (and (= (window-point window) (point-max))
-                                       (pos-visible-in-window-p (point-max) window)))
-                                (get-buffer-window-list (current-buffer) nil t))))))
+    (agent-shell-status-display--put
+     :completion-followers
+     (cons t
+           (seq-filter (lambda (window)
+                         (and (= (window-point window) (point-max))
+                              (pos-visible-in-window-p (point-max) window)))
+                       (get-buffer-window-list (current-buffer) nil t))))))
 
 (defun agent-shell-status-display--take-completion ()
   "Take ownership of the pending completion snapshot before finish hooks run."
   (let ((followers (map-elt agent-shell--state :completion-followers)))
-    (when followers (map-put! agent-shell--state :completion-followers nil))
+    (when followers (agent-shell-status-display--put :completion-followers nil))
     followers))
 
 (defun agent-shell-status-display--finish-completion (followers)
