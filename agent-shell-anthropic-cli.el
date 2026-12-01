@@ -120,6 +120,7 @@ in.  The process starts when a session is created or resumed."
         (cons :process nil)
         (cons :stderr-buffer nil)
         (cons :partial-output "")
+        (cons :partial-chunks nil)
         (cons :request-count 0)
         (cons :pending-controls (make-hash-table :test #'equal))
         (cons :pending-permissions (make-hash-table :test #'equal))
@@ -243,6 +244,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
                                  (agent-shell-anthropic-cli--sentinel client event))))))
     (map-put! client :stderr-buffer stderr)
     (map-put! client :partial-output "")
+    (map-put! client :partial-chunks nil)
     (map-put! client :process process)
     client))
 
@@ -258,9 +260,16 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
   "Split CLIENT's OUTPUT into JSON lines and handle each message.
 Each line leaves the buffer before it is handled, so a handler that
 waits for more output, and so re-enters this filter, keeps the order."
-  (map-put! client :partial-output (concat (map-elt client :partial-output) output))
   ;; Large messages arrive in many chunks; only a newline completes one.
-  (when (string-search "\n" output)
+  ;; Join chunks once a newline arrives: appending each chunk to the
+  ;; pending text copies it again, quadratic in the message size.
+  (if (not (string-search "\n" output))
+      (map-put! client :partial-chunks (cons output (map-elt client :partial-chunks)))
+    (when-let* ((chunks (map-elt client :partial-chunks)))
+      (map-put! client :partial-chunks nil)
+      (map-put! client :partial-output
+                (apply #'concat (map-elt client :partial-output) (nreverse chunks))))
+    (map-put! client :partial-output (concat (map-elt client :partial-output) output))
     (while-let ((pending (map-elt client :partial-output))
                 (end (string-search "\n" pending)))
       (let ((line (substring pending 0 end)))
@@ -1739,11 +1748,12 @@ Call ON-SUCCESS with the session response or ON-FAILURE with an error."
                    (and running (map-elt client :fork-source)
                         (agent-shell-anthropic-cli--transcript-file
                          client (map-elt client :fork-source) (map-elt params 'cwd)))))
-         (entries (and file (ignore-errors (agent-shell-anthropic-cli--transcript-entries file))))
+         ;; Only a load replays history; transcripts can be very large.
+         (entries (and replay file (ignore-errors (agent-shell-anthropic-cli--transcript-entries file))))
          (name (and file (not running)
                     (ignore-errors (agent-shell-anthropic-cli--custom-title file))))
          (restore (lambda ()
-                    (when (and replay entries)
+                    (when entries
                       (agent-shell-anthropic-cli--replay-history client entries))))
          (succeed (lambda (response)
                     (funcall on-success response)

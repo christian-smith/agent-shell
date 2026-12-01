@@ -239,6 +239,7 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :environment-variables environment-variables)
         (cons :context-buffer context-buffer)
         (cons :partial-output "")
+        (cons :partial-chunks nil)
         (cons :echo-lines nil)
         (cons :message-queue nil)
         (cons :message-queue-busy nil)
@@ -3184,11 +3185,21 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
 
 (defun agent-shell-codex-app-server--process-filter (client output)
   "Handle process OUTPUT for CLIENT."
-  (let ((pending (concat (map-elt client :partial-output) output)))
-    (while (string-match "\n" pending)
-      (let* ((line (substring pending 0 (match-beginning 0)))
-             (rest (substring pending (match-end 0))))
-        (setq pending rest)
+  ;; Join chunks once a newline arrives: appending each chunk to the
+  ;; pending text copies it again, quadratic in the message size.
+  (if (not (string-search "\n" output))
+      (map-put! client :partial-chunks (cons output (map-elt client :partial-chunks)))
+    (let ((pending (apply #'concat (map-elt client :partial-output)
+                          (nreverse (cons output (map-elt client :partial-chunks))))))
+      (map-put! client :partial-chunks nil)
+      (agent-shell-codex-app-server--process-lines client pending))))
+
+(defun agent-shell-codex-app-server--process-lines (client pending)
+  "Handle CLIENT's complete lines in PENDING and keep the rest."
+  (let ((start 0))
+    (while-let ((end (string-search "\n" pending start)))
+      (let ((line (substring pending start end)))
+        (setq start (1+ end))
         (unless (or (string-blank-p line)
                     (agent-shell-codex-app-server--consume-echoed-line client line))
           (condition-case err
@@ -3204,7 +3215,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                  (format "Failed to decode app-server payload: %s"
                          (error-message-string err))
                  line))))))))
-    (map-put! client :partial-output pending)))
+    (map-put! client :partial-output (substring pending start))))
 
 (defun agent-shell-codex-app-server--process-sentinel (client event)
   "Handle CLIENT process EVENT."
