@@ -558,15 +558,18 @@ came, as when the model stream dropped."
        (unless (equal previous "running")
          (map-put! client :owed-idles 0)))
       ("idle"
-       (if (> (map-elt client :owed-idles) 0)
-           (map-put! client :owed-idles (1- (map-elt client :owed-idles)))
-         (when (and (map-elt client :pending-prompt)
-                    (not (map-elt client :draining-cancelled)))
-           (agent-shell-anthropic-cli--settle
-            client :on-failure
-            (agent-shell-anthropic-cli--make-error
-             "The turn ended without a result; its output may be incomplete. Please retry.")
-            nil)))))
+       (cond
+        ((> (map-elt client :owed-idles) 0)
+         (map-put! client :owed-idles (1- (map-elt client :owed-idles))))
+        ;; An interrupt can pre-empt the cancelled cycle's result.
+        ((map-elt client :draining-cancelled)
+         (map-put! client :draining-cancelled nil))
+        ((map-elt client :pending-prompt)
+         (agent-shell-anthropic-cli--settle
+          client :on-failure
+          (agent-shell-anthropic-cli--make-error
+           "The turn ended without a result; its output may be incomplete. Please retry.")
+          nil)))))
     (unless (equal previous state)
       (agent-shell-anthropic-cli--background-changed client))))
 
@@ -842,13 +845,18 @@ Text and thinking were already rendered from stream events."
   "Finish CLIENT's pending prompt with its CALLBACK-KEY callback on VALUE and ARGS."
   (when-let* ((prompt (map-elt client :pending-prompt)))
     (map-put! client :pending-prompt nil)
-    (map-put! client :local-output nil)
-    (agent-shell-anthropic-cli--upgrade client)
-    (map-put! client :streamed-messages nil)
-    (map-put! client :turn-text nil)
-    (clrhash (map-elt client :tool-uses))
-    (when-let* ((callback (map-elt prompt callback-key)))
-      (apply #'agent-shell-anthropic-cli--call-with-buffer client callback value args))))
+    (apply #'agent-shell-anthropic-cli--finish client prompt callback-key value args)))
+
+(defun agent-shell-anthropic-cli--finish (client prompt callback-key value &rest args)
+  "Reset CLIENT's turn state, then finish detached PROMPT.
+Call PROMPT's CALLBACK-KEY callback with VALUE and ARGS."
+  (map-put! client :local-output nil)
+  (agent-shell-anthropic-cli--upgrade client)
+  (map-put! client :streamed-messages nil)
+  (map-put! client :turn-text nil)
+  (clrhash (map-elt client :tool-uses))
+  (when-let* ((callback (map-elt prompt callback-key)))
+    (apply #'agent-shell-anthropic-cli--call-with-buffer client callback value args)))
 
 (defun agent-shell-anthropic-cli--result-end (result)
   "Return how RESULT ends a turn: (stop STOP-REASON) or (error MESSAGE).
@@ -878,13 +886,22 @@ Older Claude Code without message names settles on the first result."
   (agent-shell-anthropic-cli--persist-pending-name client)
   ;; Claude Code reports idle after each result, possibly much later.
   (map-put! client :owed-idles (1+ (map-elt client :owed-idles)))
-  (if (map-elt client :draining-cancelled)
-      (map-put! client :draining-cancelled nil)
+  (let ((named (or (map-elt result 'user_message_uuids)
+                   (when-let* ((uuid (map-elt result 'user_message_uuid)))
+                     (list uuid))))
+        (draining (map-elt client :draining-cancelled)))
+    ;; A cancelled generation ends at its own result.  An unnamed result
+    ;; is its result too; a result naming newer messages shows it ended.
+    (when draining
+      (map-put! client :draining-cancelled nil))
+    (unless (and draining (or (null named) (seq-intersection named draining)))
+      (agent-shell-anthropic-cli--answer-result client result named))))
+
+(defun agent-shell-anthropic-cli--answer-result (client result named)
+  "Settle CLIENT's pending prompt if RESULT, naming messages NAMED, ends it."
+  (progn
     (when-let* ((prompt (map-elt client :pending-prompt)))
-      (let* ((named (or (map-elt result 'user_message_uuids)
-                        (when-let* ((uuid (map-elt result 'user_message_uuid)))
-                          (list uuid))))
-             (waiting (map-elt prompt :waiting))
+      (let* ((waiting (map-elt prompt :waiting))
              (autonomous (member (map-nested-elt result '(origin kind))
                                  agent-shell-anthropic-cli--autonomous-origins)))
         (setq waiting
@@ -968,9 +985,8 @@ If Claude Code exited since the last turn, resume the session first."
      (lambda () (agent-shell-anthropic-cli--prompt client params buffer on-success on-failure))
      on-failure))
    (t
-    ;; A cancelled turn that never reported a result must not hide this one.
-    ;; Its late result names only its own message, so it cannot settle this turn.
-    (map-put! client :draining-cancelled nil)
+    ;; A cancelled generation still draining keeps its own messages, so its
+    ;; late result cannot settle this turn.
     ;; Register the prompt before writing it: output, including its
     ;; result, can be handled while a long write is in progress.
     (let* ((uuid (agent-shell-anthropic-cli--uuid))
@@ -1062,11 +1078,19 @@ the restart for the next prompt sends it.  ON-FAILURE gets errors."
 
 (defun agent-shell-anthropic-cli-interrupt (client)
   "Interrupt CLIENT's running turn and resolve its prompt as cancelled.
-The interrupt is written before the prompt settles: settling can send
-the next queued prompt, which the interrupt must not cancel."
-  (when (map-elt client :pending-prompt)
-    (let ((steers (hash-table-keys (map-elt client :steers))))
-      (if (not (agent-shell-anthropic-cli--started-p client))
+The prompt is detached before the interrupt is written, so output read
+during the write drains it without settling anything, and completed
+only after: completion can send the next queued prompt, which the
+interrupt must neither cancel nor be mistaken for."
+  (when-let* ((prompt (map-elt client :pending-prompt)))
+    (let ((steers (hash-table-keys (map-elt client :steers)))
+          (started (agent-shell-anthropic-cli--started-p client)))
+      (map-put! client :pending-prompt nil)
+      ;; The cancelled cycle still streams until its own result arrives.
+      (map-put! client :draining-cancelled
+                (and started (seq-uniq (append (map-elt prompt :waiting) steers))))
+      (agent-shell-anthropic-cli--withdraw-questions client)
+      (if (not started)
           (agent-shell-anthropic-cli--fail-steers client)
         ;; Queued steers would otherwise run after the interrupt.
         (condition-case nil
@@ -1079,11 +1103,8 @@ the next queued prompt, which the interrupt must not cancel."
                            (agent-shell-anthropic-cli--resolve-interrupted-steers
                             client steers nil)))
           (error (agent-shell-anthropic-cli--fail-steers client))))
-      ;; The cancelled cycle still streams until its own result arrives.
-      (map-put! client :draining-cancelled t)
-      (agent-shell-anthropic-cli--withdraw-questions client)
-      (agent-shell-anthropic-cli--settle
-       client :on-success (agent-shell-anthropic-cli--prompt-response "cancelled" nil)))))
+      (agent-shell-anthropic-cli--finish
+       client prompt :on-success (agent-shell-anthropic-cli--prompt-response "cancelled" nil)))))
 
 (defun agent-shell-anthropic-cli--resolve-interrupted-steers (client uuids response)
   "Resolve CLIENT's steers UUIDS outstanding at an interrupt from its RESPONSE.

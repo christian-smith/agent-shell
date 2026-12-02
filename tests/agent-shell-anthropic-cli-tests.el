@@ -787,6 +787,51 @@ the settled callback is not cancelled with the queue."
        :client client :notification '((:method . "session/cancel")))
       (should (equal written-at-settle "control_request")))))
 
+(ert-deftest agent-shell-anthropic-cli-cancel-result-during-interrupt-write ()
+  "The cancelled prompt's result arriving while the interrupt is written
+settles nothing, and the prompt its completion sends stays running."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((write (symbol-function 'process-send-string))
+          old-reply next)
+      (agent-shell-anthropic-cli-send-request
+       :client client
+       :request '((:method . "session/prompt")
+                  (:params . ((prompt . (((type . "text") (text . "Old")))))))
+       :on-success (lambda (response)
+                     (setq old-reply (map-elt response 'stopReason))
+                     ;; Like the shell, send the next queued prompt at once.
+                     (setq next (agent-shell-anthropic-cli-tests--prompt client "Next"))))
+      (let ((old-uuid (map-elt (agent-shell-anthropic-cli-tests--last-written "user") 'uuid)))
+        (cl-letf (((symbol-function 'process-send-string)
+                   (lambda (process string)
+                     (funcall write process string)
+                     (when (string-search "\"interrupt\"" string)
+                       (agent-shell-anthropic-cli-tests--feed
+                        client `((type . "result") (subtype . "success") (is_error . :json-false)
+                                 (user_message_uuids . [,old-uuid])))))))
+          (agent-shell-anthropic-cli-send-notification
+           :client client :notification '((:method . "session/cancel")))))
+      (should (equal old-reply "cancelled"))
+      (should-not (car (cdr next)))
+      (should (map-elt client :pending-prompt)))))
+
+(ert-deftest agent-shell-anthropic-cli-cancel-drains-late-bare-result ()
+  "A bare late result of a cancelled turn does not settle the next prompt."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (agent-shell-anthropic-cli-tests--prompt client "Old")
+    (agent-shell-anthropic-cli-send-notification
+     :client client :notification '((:method . "session/cancel")))
+    (let ((next (agent-shell-anthropic-cli-tests--prompt client "Next")))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "result") (subtype . "error_during_execution") (is_error . t)))
+      (should-not (car (cdr next)))
+      (agent-shell-anthropic-cli-tests--feed
+       client `((type . "result") (subtype . "success") (is_error . :json-false)
+                (user_message_uuids . [,(map-elt (car next) 'uuid)])))
+      (should (eq (car (cadr next)) :success)))))
+
 (ert-deftest agent-shell-anthropic-cli-autonomous-results-answer-no-prompt ()
   "A background task's result does not end the user's turn."
   (agent-shell-anthropic-cli-tests--with-client
