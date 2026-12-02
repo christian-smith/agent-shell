@@ -185,6 +185,37 @@ session response."
         (should (eq notification-buffer shell))
         (should (eq request-buffer shell))))))
 
+(ert-deftest agent-shell-anthropic-cli-tracks-background-agents ()
+  "Background agents keep the shell waiting until Claude answers their end."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--feed
+     client
+     '((type . "system") (subtype . "task_started") (task_id . "a1")
+       (subagent_type . "general-purpose") (description . "Review"))
+     '((type . "system") (subtype . "task_started") (task_id . "b1") (task_type . "local_bash")))
+    (should (= (agent-shell-anthropic-cli-waiting-on-agents client) 1))
+    (agent-shell-anthropic-cli-tests--feed
+     client '((type . "system") (subtype . "task_notification") (task_id . "a1") (status . "completed")))
+    ;; Claude Code now answers the finished agent on its own.
+    (should (eql (agent-shell-anthropic-cli-waiting-on-agents client) 0))
+    (agent-shell-anthropic-cli-tests--feed
+     client '((type . "result") (subtype . "success") (origin . ((kind . "task-notification")))))
+    (should-not (agent-shell-anthropic-cli-waiting-on-agents client))))
+
+(ert-deftest agent-shell-anthropic-cli-accepts-clients-without-new-slots ()
+  "A client made before a reload of this file gains newer slots on use."
+  (let ((client (list (cons :backend 'anthropic-cli) (cons :context-buffer nil)
+                      (cons :partial-output "")))
+        seen)
+    (cl-letf (((symbol-function 'agent-shell-anthropic-cli--handle-message)
+               (lambda (_client message) (push message seen))))
+      (agent-shell-anthropic-cli--filter client "{\"type\":")
+      (agent-shell-anthropic-cli--filter client "\"x\"}\n"))
+    (should (equal (map-elt (car seen) 'type) "x"))
+    (agent-shell-anthropic-cli--handle-system
+     client '((subtype . "task_started") (task_id . "a1") (subagent_type . "g")))
+    (should (= (agent-shell-anthropic-cli-waiting-on-agents client) 1))))
+
 (ert-deftest agent-shell-anthropic-cli-streams-and-settles-turn ()
   "Streamed text keeps its message ID, and the naming result settles the turn."
   (agent-shell-anthropic-cli-tests--with-client

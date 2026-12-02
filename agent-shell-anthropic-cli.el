@@ -148,6 +148,8 @@ in.  The process starts when a session is created or resumed."
         (cons :context-used nil)
         (cons :pending-prompt nil)
         (cons :steers (make-hash-table :test #'equal))
+        (cons :background-agents (make-hash-table :test #'equal))
+        (cons :agent-followup nil)
         (cons :draining-cancelled nil)
         (cons :shutting-down nil)))
 
@@ -244,6 +246,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
                                  (agent-shell-anthropic-cli--sentinel client event))))))
     (map-put! client :stderr-buffer stderr)
     (map-put! client :partial-output "")
+    (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
     (map-put! client :partial-chunks nil)
     (map-put! client :process process)
     client))
@@ -260,6 +263,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
   "Split CLIENT's OUTPUT into JSON lines and handle each message.
 Each line leaves the buffer before it is handled, so a handler that
 waits for more output, and so re-enters this filter, keeps the order."
+  (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
   ;; Large messages arrive in many chunks; only a newline completes one.
   ;; Join chunks once a newline arrives: appending each chunk to the
   ;; pending text copies it again, quadratic in the message size.
@@ -338,6 +342,10 @@ waits for more output, and so re-enters this filter, keeps the order."
         (map-put! client :draining-cancelled nil)
         (agent-shell-anthropic-cli--withdraw-questions client)
         (agent-shell-anthropic-cli--fail-steers client)
+        ;; Background agents end with their process.
+        (clrhash (agent-shell-anthropic-cli--background-agents client))
+        (map-put! client :agent-followup nil)
+        (agent-shell-anthropic-cli--background-changed client)
         (dolist (pending (cons prompt controls))
           (when-let* ((on-failure (map-elt pending :on-failure)))
             (agent-shell-anthropic-cli--call-with-buffer
@@ -422,9 +430,60 @@ waits for more output, and so re-enters this filter, keeps the order."
                      (or (map-elt message 'max_retries) "?"))))
     ("compact_boundary"
      (agent-shell-anthropic-cli--call-error-handlers client "Claude Code compacted the conversation"))
+    ("task_started"
+     ;; Only subagents wake Claude for a follow-up when they finish;
+     ;; background commands such as servers may run indefinitely.
+     (when (map-elt message 'subagent_type)
+       (puthash (map-elt message 'task_id) (or (map-elt message 'description) "")
+                (agent-shell-anthropic-cli--background-agents client))
+       (agent-shell-anthropic-cli--background-changed client)))
+    ("task_notification"
+     (agent-shell-anthropic-cli--end-background-agent client (map-elt message 'task_id)))
+    ("task_updated"
+     (when (member (map-nested-elt message '(patch status)) '("completed" "failed" "killed" "stopped"))
+       (agent-shell-anthropic-cli--end-background-agent client (map-elt message 'task_id))))
     ("local_command_output"
      (unless (agent-shell-anthropic-cli--drop-output-p client message)
        (agent-shell-anthropic-cli--render-local-output client (map-elt message 'content))))))
+
+(defun agent-shell-anthropic-cli--ensure-slot (client key value)
+  "Add KEY with VALUE to CLIENT unless present, keeping CLIENT's identity.
+Clients made by an earlier version of this file lack newer slots, and
+`map-put!' cannot add a key to an alist in place."
+  (unless (assq key client)
+    (nconc client (list (cons key value)))))
+
+(defun agent-shell-anthropic-cli--background-agents (client)
+  "Return CLIENT's table of running background agents."
+  (agent-shell-anthropic-cli--ensure-slot client :background-agents (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :agent-followup nil)
+  (map-elt client :background-agents))
+
+(defun agent-shell-anthropic-cli--end-background-agent (client task-id)
+  "Forget CLIENT's finished background agent TASK-ID.
+Claude Code answers a finished agent with a turn of its own, so CLIENT
+keeps waiting for that turn's result when no prompt is running."
+  (when (gethash task-id (agent-shell-anthropic-cli--background-agents client))
+    (remhash task-id (agent-shell-anthropic-cli--background-agents client))
+    (unless (map-elt client :pending-prompt)
+      (map-put! client :agent-followup t))
+    (agent-shell-anthropic-cli--background-changed client)))
+
+(defun agent-shell-anthropic-cli-waiting-on-agents (client)
+  "Return the number of background agents CLIENT is waiting for, or nil.
+A follow-up turn Claude Code runs after an agent finishes counts as
+waiting until it ends."
+  (when (agent-shell-anthropic-cli-client-p client)
+    (let ((count (hash-table-count (agent-shell-anthropic-cli--background-agents client))))
+      (cond ((> count 0) count)
+            ((map-elt client :agent-followup) 0)))))
+
+(defun agent-shell-anthropic-cli--background-changed (client)
+  "Refresh the mode line of CLIENT's shell after its background work changed."
+  (when-let* ((buffer (map-elt client :context-buffer))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (force-mode-line-update))))
 
 (defun agent-shell-anthropic-cli--render-local-output (client text)
   "Render output TEXT of a local slash command such as /cost for CLIENT.
@@ -669,6 +728,9 @@ the earlier message, so the turn waits for the result naming the steer.
 Older Claude Code without message names settles on the first result."
   (agent-shell-anthropic-cli--report-usage client result)
   (agent-shell-anthropic-cli--persist-pending-name client)
+  (when (map-elt client :agent-followup)
+    (map-put! client :agent-followup nil)
+    (agent-shell-anthropic-cli--background-changed client))
   (if (map-elt client :draining-cancelled)
       (map-put! client :draining-cancelled nil)
     (when-let* ((prompt (map-elt client :pending-prompt)))

@@ -91,6 +91,27 @@
         (agent-shell-status-display--on-event `((:event . turn-complete) (:data . ((:stop-reason . ,reason)))))
         (should (eq (agent-shell-status-display--status) 'ready))))))
 
+(ert-deftest agent-shell-status-display-waiting-on-background-agents ()
+  "A finished turn whose background agents still run shows as waiting."
+  (require 'agent-shell-anthropic-cli)
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (let* ((agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+           (shell-maker--config (make-shell-maker-config :name "agent"))
+           (shell-maker--busy nil)
+           (client (list (cons :backend 'anthropic-cli)
+                         (cons :background-agents (make-hash-table :test #'equal))
+                         (cons :agent-followup nil))))
+      (map-put! agent-shell--state :init-finished t)
+      (map-put! agent-shell--state :client client)
+      (should (eq (agent-shell-status-display--status) 'ready))
+      (puthash "a1" "Review" (map-elt client :background-agents))
+      (should (eq (agent-shell-status-display--status) 'waiting))
+      (should (eq (get-text-property 0 'face (agent-shell-status-display--name))
+                  'agent-shell-status-waiting))
+      (let ((shell-maker--busy t))
+        (should (eq (agent-shell-status-display--status) 'active))))))
+
 (ert-deftest agent-shell-status-display-does-not-rename-custom-names ()
   "Only the default Codex Agent prefix is shortened in the displayed label."
   (with-temp-buffer
