@@ -3185,6 +3185,10 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
 
 (defun agent-shell-codex-app-server--process-filter (client output)
   "Handle process OUTPUT for CLIENT."
+  ;; Clients made by an earlier version of this file lack this slot, and
+  ;; `map-put!' cannot add a key to an alist in place.
+  (unless (assq :partial-chunks client)
+    (nconc client (list (cons :partial-chunks nil))))
   ;; Join chunks once a newline arrives: appending each chunk to the
   ;; pending text copies it again, quadratic in the message size.
   (if (not (string-search "\n" output))

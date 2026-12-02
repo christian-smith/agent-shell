@@ -4067,5 +4067,16 @@ busy forever."
             (should (memq (map-elt client :message-drain-timer) timer-list)))
         (mapc #'cancel-timer timers)))))
 
+(ert-deftest agent-shell-codex-app-server-filter-accepts-clients-without-new-slots ()
+  "A client made before a reload of this file gains newer slots on use."
+  (let ((client (list (cons :partial-output "")))
+        seen)
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--enqueue-message)
+               (lambda (_client message) (push message seen)))
+              ((symbol-function 'agent-shell-codex-app-server--consume-echoed-line) #'ignore))
+      (agent-shell-codex-app-server--process-filter client "{\"a\":")
+      (agent-shell-codex-app-server--process-filter client "1}\n"))
+    (should (= (length seen) 1))))
+
 (provide 'agent-shell-codex-app-server-tests)
 ;;; agent-shell-codex-app-server-tests.el ends here
