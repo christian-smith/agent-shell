@@ -196,6 +196,9 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :request-handler #'agent-shell-xai--on-request
    :prompt-response-adapter #'agent-shell-xai--prompt-response-adapter
    :busy-prompt-handler #'agent-shell-xai--handle-busy-prompt
+   :session-name-handler #'agent-shell-xai--set-session-name
+   :notification-handler #'agent-shell-xai--observe-notification
+   :background-work-function #'agent-shell-xai--background-work
    :install-instructions
    "Install the Grok Build CLI so `grok' is on PATH (typically ~/.grok/bin).
 Authenticate once via the CLI login flow (stores ~/.grok/auth.json).
@@ -252,6 +255,70 @@ server accepted that buffer entry."
                          (funcall fallback)))
           t)
       (error nil))))
+
+(defun agent-shell-xai--set-session-name (request)
+  "Persist the session name in REQUEST with Grok's `x.ai/session/rename'.
+Grok renames a saved session as well as a running one."
+  (let ((state (map-elt request :state))
+        (on-failure (map-elt request :on-failure)))
+    (acp-send-request
+     :client (map-elt state :client)
+     :request `((:method . "_x.ai/session/rename")
+                (:params . ((sessionId . ,(map-elt request :session-id))
+                            (title . ,(map-elt request :name)))))
+     :buffer (map-elt state :buffer)
+     :on-success (lambda (result)
+                   (if (eq (map-elt result 'success) t)
+                       (funcall (map-elt request :on-success))
+                     (funcall on-failure "Grok did not rename the session")))
+     :on-failure (lambda (error &rest _)
+                   (funcall on-failure (or (map-elt error 'message) "Grok could not rename the session"))))))
+
+(defun agent-shell-xai--state-put (state key value)
+  "Set KEY to VALUE in shell STATE, adding the slot to an older state."
+  (if (assq key state)
+      (map-put! state key value)
+    (nconc state (list (cons key value)))))
+
+(defun agent-shell-xai--observe-notification (context)
+  "Track Grok's background tasks and activity from the notification in CONTEXT.
+Grok lists its background tasks in `background_tasks' session
+notifications, and reports each session `working' or `idle' in
+`x.ai/sessions/changed', including turns it starts on its own when a
+task ends.  Always return nil, so the notification is handled as usual."
+  (let* ((state (map-elt context :state))
+         (notification (map-elt context :acp-notification))
+         (params (map-elt notification 'params))
+         (session-id (map-nested-elt state '(:session :id)))
+         (changed nil))
+    (pcase (map-elt notification 'method)
+      ((or "_x.ai/session_notification" "x.ai/session_notification")
+       (when (and (equal (map-nested-elt params '(update sessionUpdate)) "background_tasks")
+                  (member (map-elt params 'sessionId) (list nil session-id)))
+         (agent-shell-xai--state-put
+          state :xai-background-tasks
+          (seq-keep (lambda (task)
+                      (when (equal (map-elt task 'status) "running")
+                        (or (map-elt task 'description) (map-elt task 'command) "background task")))
+                    (map-nested-elt params '(update tasks))))
+         (setq changed t)))
+      ((or "_x.ai/sessions/changed" "x.ai/sessions/changed")
+       (when-let* ((entry (seq-find (lambda (entry) (equal (map-elt entry 'sessionId) session-id))
+                                    (map-elt params 'upserted))))
+         (agent-shell-xai--state-put state :xai-activity (map-elt entry 'activity))
+         (setq changed t))))
+    (when (and changed (buffer-live-p (map-elt state :buffer)))
+      (with-current-buffer (map-elt state :buffer)
+        (force-mode-line-update)))
+    nil))
+
+(defun agent-shell-xai--background-work (state busy)
+  "Return descriptions of Grok's work in STATE outside a prompt, or nil.
+While BUSY with a prompt, Grok's own work is part of that prompt."
+  (unless busy
+    (or (map-elt state :xai-background-tasks)
+        (and (equal (map-elt state :xai-activity) "working")
+             (list "Working on its own after a background task")))))
 
 (defun agent-shell-xai-start-grok ()
   "Start an interactive Grok Build agent shell."

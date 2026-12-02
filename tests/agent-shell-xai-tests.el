@@ -650,5 +650,63 @@ the turn forever."
                                 (value . "plan"))))))
     (should (equal (agent-shell-xai--outgoing-request-decorator request) request))))
 
+(ert-deftest agent-shell-xai-renames-with-grok-extension ()
+  "Renaming persists the title with `x.ai/session/rename'."
+  (let (sent done failure)
+    (cl-letf (((symbol-function 'acp-send-request)
+               (cl-function (lambda (&key request on-success &allow-other-keys)
+                              (setq sent request)
+                              (funcall on-success '((success . t)))))))
+      (agent-shell-xai--set-session-name
+       `((:state . ((:client . fake) (:buffer . nil)))
+         (:session-id . "s1") (:name . "Release prep")
+         (:on-success . ,(lambda () (setq done t)))
+         (:on-failure . ,(lambda (reason) (setq failure reason))))))
+    (should (equal (map-elt sent :method) "_x.ai/session/rename"))
+    (should (equal (map-elt sent :params) '((sessionId . "s1") (title . "Release prep"))))
+    (should done)
+    (should-not failure)))
+
+(defun agent-shell-xai-tests--tasks (state &rest tasks)
+  "Feed STATE a Grok `background_tasks' notification listing TASKS."
+  (agent-shell-xai--observe-notification
+   (list (cons :state state)
+         (cons :acp-notification
+               (list (cons 'method "_x.ai/session_notification")
+                     (cons 'params
+                           (list (cons 'sessionId "s1")
+                                 (cons 'update (list (cons 'sessionUpdate "background_tasks")
+                                                     (cons 'tasks tasks))))))))))
+
+(defun agent-shell-xai-tests--activity (state activity)
+  "Feed STATE a Grok `sessions/changed' notification with ACTIVITY."
+  (agent-shell-xai--observe-notification
+   (list (cons :state state)
+         (cons :acp-notification
+               (list (cons 'method "_x.ai/sessions/changed")
+                     (cons 'params
+                           (list (cons 'upserted
+                                       (list '((sessionId . "other") (activity . "idle"))
+                                             (list (cons 'sessionId "s1")
+                                                   (cons 'activity activity)))))))))))
+
+(ert-deftest agent-shell-xai-tracks-background-work ()
+  "Running background tasks and Grok's own turns show as waiting work."
+  (let ((state (list (cons :session '((:id . "s1"))) (cons :buffer nil))))
+    (should-not (agent-shell-xai-tests--tasks
+                 state
+                 '((task_id . "t1") (status . "running") (description . "Run tests"))
+                 '((task_id . "t0") (status . "completed") (description . "Old"))))
+    (should (equal (agent-shell-xai--background-work state nil) '("Run tests")))
+    ;; A running prompt owns its own work.
+    (should-not (agent-shell-xai--background-work state t))
+    (agent-shell-xai-tests--tasks state '((task_id . "t1") (status . "completed")))
+    (should-not (agent-shell-xai--background-work state nil))
+    ;; Grok answers the finished task with a turn of its own.
+    (agent-shell-xai-tests--activity state "working")
+    (should (agent-shell-xai--background-work state nil))
+    (agent-shell-xai-tests--activity state "idle")
+    (should-not (agent-shell-xai--background-work state nil))))
+
 (provide 'agent-shell-xai-tests)
 ;;; agent-shell-xai-tests.el ends here

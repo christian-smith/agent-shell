@@ -94,6 +94,9 @@ When BUSY, only work that blocks the running turn counts: Claude's
 background tasks do not, while Codex waiting for its agents does."
   (when-let* ((client (map-elt agent-shell--state :client)))
     (cond
+     ((functionp (map-nested-elt agent-shell--state '(:agent-config :background-work-function)))
+      (funcall (map-nested-elt agent-shell--state '(:agent-config :background-work-function))
+               agent-shell--state busy))
      ((and (fboundp 'agent-shell-anthropic-cli-client-p)
            (agent-shell-anthropic-cli-client-p client))
       (unless busy (agent-shell-anthropic-cli-background-work client)))

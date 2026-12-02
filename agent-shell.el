@@ -1040,6 +1040,7 @@ this to `fixed' buffer-locally, so its name sticks."
                                               prompt-response-adapter
                                               busy-prompt-handler
                                               session-name-handler
+                                              background-work-function
                                               icon-name
                                               install-instructions
                                               update-command)
@@ -1105,6 +1106,9 @@ Keyword arguments:
   :session-id, :name, :on-success and :on-failure.  Persist the name without
   resuming or prompting the agent, then call :on-success with no arguments
   or :on-failure with an error string.
+- BACKGROUND-WORK-FUNCTION: Optional function called with the shell
+  state and whether a prompt is running.  Return descriptions of work
+  the agent still does, for the mode line, or nil.
 - ICON-NAME: Name of the icon to use
 - INSTALL-INSTRUCTIONS: Instructions to show when executable is not found
 - UPDATE-COMMAND: Optional function returning the command (a list of
@@ -1137,6 +1141,7 @@ Returns an alist with all specified values."
     (:prompt-response-adapter . ,prompt-response-adapter)      ;; function
     (:busy-prompt-handler . ,busy-prompt-handler)              ;; function
     (:session-name-handler . ,session-name-handler)            ;; function
+    (:background-work-function . ,background-work-function)    ;; function
     (:icon-name . ,icon-name)
     (:install-instructions . ,install-instructions)
     (:update-command . ,update-command)))                       ;; function
