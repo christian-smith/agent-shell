@@ -112,6 +112,29 @@
       (let ((shell-maker--busy t))
         (should (eq (agent-shell-status-display--status) 'active))))))
 
+(ert-deftest agent-shell-status-display-codex-waiting-for-agents ()
+  "A busy Codex turn blocked waiting for its agents shows as waiting."
+  (require 'agent-shell-codex-app-server)
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (let* ((agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+           (shell-maker--config (make-shell-maker-config :name "agent"))
+           (shell-maker--busy t)
+           (client (list (cons :backend 'codex-app-server) (cons :context-buffer nil))))
+      (map-put! agent-shell--state :init-finished t)
+      (map-put! agent-shell--state :client client)
+      (should (eq (agent-shell-status-display--status) 'active))
+      (agent-shell-codex-app-server--track-agent-item
+       client '((type . "subAgentActivity") (kind . "started") (agentThreadId . "t2") (agentPath . "/root/reviewer")) nil)
+      (should (eq (agent-shell-status-display--status) 'active))
+      (agent-shell-codex-app-server--track-agent-item
+       client '((type . "collabAgentToolCall") (tool . "wait") (id . "w1")) t)
+      (should (eq (agent-shell-status-display--status) 'waiting))
+      (should (equal (agent-shell-codex-app-server-background-work client) '("/root/reviewer")))
+      (agent-shell-codex-app-server--track-agent-item
+       client '((type . "collabAgentToolCall") (tool . "wait") (id . "w1")) nil)
+      (should (eq (agent-shell-status-display--status) 'active)))))
+
 (ert-deftest agent-shell-status-display-does-not-rename-custom-names ()
   "Only the default Codex Agent prefix is shortened in the displayed label."
   (with-temp-buffer

@@ -21,6 +21,9 @@
 (declare-function agent-shell-jump-to-latest-permission-button-row "agent-shell")
 (declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
 (declare-function agent-shell-anthropic-cli-background-work "agent-shell-anthropic-cli")
+(declare-function agent-shell-anthropic-cli-client-p "agent-shell-anthropic-cli")
+(declare-function agent-shell-codex-app-server-background-work "agent-shell-codex-app-server")
+(declare-function agent-shell-codex-app-server-client-p "agent-shell-codex-app-server")
 
 (defvar agent-shell-status-display--name-map
   (let ((map (make-sparse-keymap)))
@@ -57,7 +60,9 @@ select a different window.  Existing draft cursor positions are preserved."
   '((((class color) (background dark)) :foreground "white" :background "#5b2c83")
     (((class color) (background light)) :foreground "white" :background "#6c3483")
     (t :inherit mode-line-buffer-id))
-  "Agent name when the turn ended but background tasks are still working."
+  "Agent name while the agent waits on background work or its own agents.
+Claude shows it after a turn whose background tasks still run, Codex
+during a turn that waits for its agents."
   :group 'agent-shell-faces)
 
 (defface agent-shell-status-input
@@ -83,11 +88,18 @@ select a different window.  Existing draft cursor positions are preserved."
                questions)
       nil)))
 
-(defun agent-shell-status-display--waiting ()
-  "Return descriptions of the agent's background work, or nil."
-  (when (fboundp 'agent-shell-anthropic-cli-background-work)
-    (when-let* ((client (map-elt agent-shell--state :client)))
-      (agent-shell-anthropic-cli-background-work client))))
+(defun agent-shell-status-display--waiting (&optional busy)
+  "Return descriptions of work the agent waits on, or nil.
+When BUSY, only work that blocks the running turn counts: Claude's
+background tasks do not, while Codex waiting for its agents does."
+  (when-let* ((client (map-elt agent-shell--state :client)))
+    (cond
+     ((and (fboundp 'agent-shell-anthropic-cli-client-p)
+           (agent-shell-anthropic-cli-client-p client))
+      (unless busy (agent-shell-anthropic-cli-background-work client)))
+     ((and (fboundp 'agent-shell-codex-app-server-client-p)
+           (agent-shell-codex-app-server-client-p client))
+      (agent-shell-codex-app-server-background-work client)))))
 
 (defun agent-shell-status-display--status ()
   "Return the display state, independently of work and clock accounting."
@@ -95,7 +107,7 @@ select a different window.  Existing draft cursor positions are preserved."
    ((or (agent-shell-status-display--question)
         (agent-shell--permission-pending-p)
         (agent-shell-elicitation--pending-p)) 'input)
-   ((shell-maker-busy) 'active)
+   ((shell-maker-busy) (if (agent-shell-status-display--waiting t) 'waiting 'active))
    ((agent-shell-status-display--waiting) 'waiting)
    ((map-elt agent-shell--state :status-display-failed) 'failed)
    ((map-elt agent-shell--state :init-finished) 'ready)
@@ -116,7 +128,7 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
       (setq name (concat "Codex" (match-string 1 name))))
     (propertize (replace-regexp-in-string "%" "%%" name t t) 'face face
                 'help-echo (if-let* ((work (and (eq status 'waiting)
-                                                (agent-shell-status-display--waiting))))
+                                                (agent-shell-status-display--waiting (shell-maker-busy)))))
                                (concat "Background work:\n- " (string-join work "\n- "))
                              "Jump to the pending question or input prompt")
                 'mouse-face 'mode-line-highlight

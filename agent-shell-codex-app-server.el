@@ -240,6 +240,8 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :context-buffer context-buffer)
         (cons :partial-output "")
         (cons :partial-chunks nil)
+        (cons :agent-waits (make-hash-table :test #'equal))
+        (cons :sub-agents (make-hash-table :test #'equal))
         (cons :echo-lines nil)
         (cons :message-queue nil)
         (cons :message-queue-busy nil)
@@ -279,6 +281,57 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
 (defun agent-shell-codex-app-server-client-p (client)
   "Return non-nil if CLIENT is a Codex app-server client."
   (eq (map-elt client :backend) 'codex-app-server))
+
+(defun agent-shell-codex-app-server--agent-table (client key)
+  "Return CLIENT's agent tracking table KEY, adding it to older clients."
+  (unless (assq key client)
+    (nconc client (list (cons key (make-hash-table :test #'equal)))))
+  (map-elt client key))
+
+(defun agent-shell-codex-app-server--track-agent-item (client item started)
+  "Track CLIENT's agent waits and sub-agents from ITEM, STARTED or completed.
+A `wait' collaboration call blocks the turn until its agents finish."
+  (let ((changed t))
+    (pcase (map-elt item 'type)
+      ("collabAgentToolCall"
+       (if (not (equal (map-elt item 'tool) "wait"))
+           (setq changed nil)
+         (if started
+             (puthash (map-elt item 'id) t (agent-shell-codex-app-server--agent-table client :agent-waits))
+           (remhash (map-elt item 'id) (agent-shell-codex-app-server--agent-table client :agent-waits)))))
+      ("subAgentActivity"
+       (let ((agents (agent-shell-codex-app-server--agent-table client :sub-agents))
+             (thread (or (map-elt item 'agentThreadId) (map-elt item 'agentPath))))
+         (pcase (map-elt item 'kind)
+           ("started" (puthash thread (or (map-elt item 'agentPath) "agent") agents))
+           ((or "completed" "interrupted") (remhash thread agents))
+           (_ (setq changed nil)))))
+      (_ (setq changed nil)))
+    (when changed
+      (agent-shell-codex-app-server--agents-changed client))))
+
+(defun agent-shell-codex-app-server--clear-agent-waits (client &optional agents)
+  "Forget CLIENT's agent waits, and its sub-agents too when AGENTS."
+  (clrhash (agent-shell-codex-app-server--agent-table client :agent-waits))
+  (when agents
+    (clrhash (agent-shell-codex-app-server--agent-table client :sub-agents)))
+  (agent-shell-codex-app-server--agents-changed client))
+
+(defun agent-shell-codex-app-server--agents-changed (client)
+  "Refresh the mode line of CLIENT's shell after its agent work changed."
+  (when-let* ((buffer (map-elt client :context-buffer))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (force-mode-line-update))))
+
+(defun agent-shell-codex-app-server-background-work (client)
+  "Return the agents CLIENT's turn is blocked waiting for, or nil.
+Codex keeps its turn open while it waits for its agents to finish."
+  (when (and (agent-shell-codex-app-server-client-p client)
+             (> (hash-table-count (agent-shell-codex-app-server--agent-table client :agent-waits)) 0))
+    (or (sort (hash-table-values (agent-shell-codex-app-server--agent-table client :sub-agents))
+              #'string<)
+        (list "Waiting for agents"))))
 
 (defun agent-shell-codex-app-server--client-started-p (client)
   "Return non-nil if CLIENT has a live process."
@@ -2926,6 +2979,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                                               (text . "\n\n")))))))))))
       ("item/started"
        (let ((item (map-nested-elt notification '(params item))))
+         (agent-shell-codex-app-server--track-agent-item client item t)
          ;; Background activity can arrive between deltas of an open message.
          (unless (or (equal (map-elt item 'type) "subAgentActivity")
                      (and (equal (map-elt item 'type) "agentMessage")
@@ -2975,6 +3029,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                "tool_call_update" client item status))))))
       ("item/completed"
        (let ((item (map-nested-elt notification '(params item))))
+         (agent-shell-codex-app-server--track-agent-item client item nil)
          (when (equal (map-elt item 'type) "agentMessage")
            (agent-shell-codex-app-server--flush-agent-message-citations
             client
@@ -3030,6 +3085,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                    t))
                (agent-shell-codex-app-server--clear-tool-item client item-id)))))))
       ("turn/completed"
+       (agent-shell-codex-app-server--clear-agent-waits client)
        (agent-shell-codex-app-server--flush-all-agent-message-citations client)
        (agent-shell-codex-app-server--flush-pending-agent-message client)
        (let* ((turn (map-nested-elt notification '(params turn)))
@@ -3225,6 +3281,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
   "Handle CLIENT process EVENT."
   (unless (process-live-p (map-elt client :process))
     (agent-shell-codex-app-server--clear-tool-state client)
+    (agent-shell-codex-app-server--clear-agent-waits client t)
     (when-let* ((pending (map-elt client :pending-prompt))
                 (on-failure (map-elt pending :on-failure)))
       (agent-shell-codex-app-server--call-with-buffer
