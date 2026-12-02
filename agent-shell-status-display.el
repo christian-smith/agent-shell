@@ -20,7 +20,7 @@
 (declare-function agent-shell-elicitation-jump-to-latest-form "agent-shell-elicitation")
 (declare-function agent-shell-jump-to-latest-permission-button-row "agent-shell")
 (declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
-(declare-function agent-shell-anthropic-cli-waiting-on-agents "agent-shell-anthropic-cli")
+(declare-function agent-shell-anthropic-cli-background-work "agent-shell-anthropic-cli")
 
 (defvar agent-shell-status-display--name-map
   (let ((map (make-sparse-keymap)))
@@ -57,7 +57,7 @@ select a different window.  Existing draft cursor positions are preserved."
   '((((class color) (background dark)) :foreground "white" :background "#5b2c83")
     (((class color) (background light)) :foreground "white" :background "#6c3483")
     (t :inherit mode-line-buffer-id))
-  "Agent name when the turn ended but background agents are still working."
+  "Agent name when the turn ended but background tasks are still working."
   :group 'agent-shell-faces)
 
 (defface agent-shell-status-input
@@ -84,11 +84,10 @@ select a different window.  Existing draft cursor positions are preserved."
       nil)))
 
 (defun agent-shell-status-display--waiting ()
-  "Return the number of background agents the agent waits for, or nil.
-Zero means the agent is answering an agent that finished."
-  (when (fboundp 'agent-shell-anthropic-cli-waiting-on-agents)
+  "Return descriptions of the agent's background work, or nil."
+  (when (fboundp 'agent-shell-anthropic-cli-background-work)
     (when-let* ((client (map-elt agent-shell--state :client)))
-      (agent-shell-anthropic-cli-waiting-on-agents client))))
+      (agent-shell-anthropic-cli-background-work client))))
 
 (defun agent-shell-status-display--status ()
   "Return the display state, independently of work and clock accounting."
@@ -116,11 +115,9 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
     (when (string-match "\\`Codex Agent\\( @.*\\|<[0-9]+>\\|\\)\\'" name)
       (setq name (concat "Codex" (match-string 1 name))))
     (propertize (replace-regexp-in-string "%" "%%" name t t) 'face face
-                'help-echo (if-let* ((count (and (eq status 'waiting)
-                                                 (agent-shell-status-display--waiting))))
-                               (if (> count 0)
-                                   (format "Waiting on %d background agent%s" count (if (= count 1) "" "s"))
-                                 "Following up on a finished background agent")
+                'help-echo (if-let* ((work (and (eq status 'waiting)
+                                                (agent-shell-status-display--waiting))))
+                               (concat "Background work:\n- " (string-join work "\n- "))
                              "Jump to the pending question or input prompt")
                 'mouse-face 'mode-line-highlight
                 'local-map agent-shell-status-display--name-map)))

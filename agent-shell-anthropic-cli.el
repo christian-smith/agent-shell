@@ -148,8 +148,8 @@ in.  The process starts when a session is created or resumed."
         (cons :context-used nil)
         (cons :pending-prompt nil)
         (cons :steers (make-hash-table :test #'equal))
-        (cons :background-agents (make-hash-table :test #'equal))
-        (cons :agent-followup nil)
+        (cons :background-tasks (make-hash-table :test #'equal))
+        (cons :task-followup nil)
         (cons :draining-cancelled nil)
         (cons :shutting-down nil)))
 
@@ -342,9 +342,9 @@ waits for more output, and so re-enters this filter, keeps the order."
         (map-put! client :draining-cancelled nil)
         (agent-shell-anthropic-cli--withdraw-questions client)
         (agent-shell-anthropic-cli--fail-steers client)
-        ;; Background agents end with their process.
-        (clrhash (agent-shell-anthropic-cli--background-agents client))
-        (map-put! client :agent-followup nil)
+        ;; Background tasks end with their process.
+        (clrhash (agent-shell-anthropic-cli--background-tasks client))
+        (map-put! client :task-followup nil)
         (agent-shell-anthropic-cli--background-changed client)
         (dolist (pending (cons prompt controls))
           (when-let* ((on-failure (map-elt pending :on-failure)))
@@ -431,17 +431,17 @@ waits for more output, and so re-enters this filter, keeps the order."
     ("compact_boundary"
      (agent-shell-anthropic-cli--call-error-handlers client "Claude Code compacted the conversation"))
     ("task_started"
-     ;; Only subagents wake Claude for a follow-up when they finish;
-     ;; background commands such as servers may run indefinitely.
-     (when (map-elt message 'subagent_type)
-       (puthash (map-elt message 'task_id) (or (map-elt message 'description) "")
-                (agent-shell-anthropic-cli--background-agents client))
-       (agent-shell-anthropic-cli--background-changed client)))
+     ;; Subagents and background commands alike wake Claude when they end.
+     (puthash (map-elt message 'task_id)
+              (or (map-elt message 'description) (map-elt message 'subagent_type)
+                  (map-elt message 'task_type) "background task")
+              (agent-shell-anthropic-cli--background-tasks client))
+     (agent-shell-anthropic-cli--background-changed client))
     ("task_notification"
-     (agent-shell-anthropic-cli--end-background-agent client (map-elt message 'task_id)))
+     (agent-shell-anthropic-cli--end-background-task client (map-elt message 'task_id)))
     ("task_updated"
      (when (member (map-nested-elt message '(patch status)) '("completed" "failed" "killed" "stopped"))
-       (agent-shell-anthropic-cli--end-background-agent client (map-elt message 'task_id))))
+       (agent-shell-anthropic-cli--end-background-task client (map-elt message 'task_id))))
     ("local_command_output"
      (unless (agent-shell-anthropic-cli--drop-output-p client message)
        (agent-shell-anthropic-cli--render-local-output client (map-elt message 'content))))))
@@ -453,30 +453,32 @@ Clients made by an earlier version of this file lack newer slots, and
   (unless (assq key client)
     (nconc client (list (cons key value)))))
 
-(defun agent-shell-anthropic-cli--background-agents (client)
-  "Return CLIENT's table of running background agents."
-  (agent-shell-anthropic-cli--ensure-slot client :background-agents (make-hash-table :test #'equal))
-  (agent-shell-anthropic-cli--ensure-slot client :agent-followup nil)
-  (map-elt client :background-agents))
+(defun agent-shell-anthropic-cli--background-tasks (client)
+  "Return CLIENT's table of running background task descriptions by ID."
+  (agent-shell-anthropic-cli--ensure-slot client :background-tasks (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :task-followup nil)
+  (map-elt client :background-tasks))
 
-(defun agent-shell-anthropic-cli--end-background-agent (client task-id)
-  "Forget CLIENT's finished background agent TASK-ID.
-Claude Code answers a finished agent with a turn of its own, so CLIENT
+(defun agent-shell-anthropic-cli--end-background-task (client task-id)
+  "Forget CLIENT's finished background task TASK-ID.
+Claude Code answers a finished task with a turn of its own, so CLIENT
 keeps waiting for that turn's result when no prompt is running."
-  (when (gethash task-id (agent-shell-anthropic-cli--background-agents client))
-    (remhash task-id (agent-shell-anthropic-cli--background-agents client))
+  (when (gethash task-id (agent-shell-anthropic-cli--background-tasks client))
+    (remhash task-id (agent-shell-anthropic-cli--background-tasks client))
     (unless (map-elt client :pending-prompt)
-      (map-put! client :agent-followup t))
+      (map-put! client :task-followup t))
     (agent-shell-anthropic-cli--background-changed client)))
 
-(defun agent-shell-anthropic-cli-waiting-on-agents (client)
-  "Return the number of background agents CLIENT is waiting for, or nil.
-A follow-up turn Claude Code runs after an agent finishes counts as
-waiting until it ends."
+(defun agent-shell-anthropic-cli-background-work (client)
+  "Return descriptions of CLIENT's background work, or nil when there is none.
+Running subagents and background commands are listed, and so is the
+turn Claude Code runs on its own after one of them ends."
   (when (agent-shell-anthropic-cli-client-p client)
-    (let ((count (hash-table-count (agent-shell-anthropic-cli--background-agents client))))
-      (cond ((> count 0) count)
-            ((map-elt client :agent-followup) 0)))))
+    (let ((tasks (sort (hash-table-values (agent-shell-anthropic-cli--background-tasks client))
+                       #'string<)))
+      (or tasks
+          (and (map-elt client :task-followup)
+               (list "Answering a finished background task"))))))
 
 (defun agent-shell-anthropic-cli--background-changed (client)
   "Refresh the mode line of CLIENT's shell after its background work changed."
@@ -728,8 +730,8 @@ the earlier message, so the turn waits for the result naming the steer.
 Older Claude Code without message names settles on the first result."
   (agent-shell-anthropic-cli--report-usage client result)
   (agent-shell-anthropic-cli--persist-pending-name client)
-  (when (map-elt client :agent-followup)
-    (map-put! client :agent-followup nil)
+  (when (map-elt client :task-followup)
+    (map-put! client :task-followup nil)
     (agent-shell-anthropic-cli--background-changed client))
   (if (map-elt client :draining-cancelled)
       (map-put! client :draining-cancelled nil)
