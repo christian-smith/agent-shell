@@ -1041,6 +1041,7 @@ this to `fixed' buffer-locally, so its name sticks."
                                               busy-prompt-handler
                                               session-name-handler
                                               background-work-function
+                                              notice-filter-function
                                               icon-name
                                               install-instructions
                                               update-command)
@@ -1109,6 +1110,9 @@ Keyword arguments:
 - BACKGROUND-WORK-FUNCTION: Optional function called with the shell
   state and whether a prompt is running.  Return descriptions of work
   the agent still does, for the mode line, or nil.
+- NOTICE-FILTER-FUNCTION: Optional function called with each notice
+  line from this agent.  Return the text to show, or nil to drop it.
+  Runs before `agent-shell-notice-filter-function'.
 - ICON-NAME: Name of the icon to use
 - INSTALL-INSTRUCTIONS: Instructions to show when executable is not found
 - UPDATE-COMMAND: Optional function returning the command (a list of
@@ -1142,6 +1146,7 @@ Returns an alist with all specified values."
     (:busy-prompt-handler . ,busy-prompt-handler)              ;; function
     (:session-name-handler . ,session-name-handler)            ;; function
     (:background-work-function . ,background-work-function)    ;; function
+    (:notice-filter-function . ,notice-filter-function)        ;; function
     (:icon-name . ,icon-name)
     (:install-instructions . ,install-instructions)
     (:update-command . ,update-command)))                       ;; function
@@ -10405,7 +10410,7 @@ system prompts, ignoring `agent-shell-system-prompt'\"."
             (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))
             ignored)))
 
-(cl-defun agent-shell--filter-notice (&key text)
+(cl-defun agent-shell--filter-notice (&key text state)
   "Return notice TEXT as `agent-shell-notice-filter-function' displays it.
 
 Return nil if the notice should be dropped.  The filter sees TEXT
@@ -10421,11 +10426,20 @@ the text:
   (agent-shell--filter-notice :text \"rate limited\\n\")
   ;; => \"RATE LIMITED\\n\""
   (let* ((text (string-remove-suffix "\n" text))
+         ;; The agent's own filter drops its known noise first.
+         (text (if-let* ((agent-filter (map-nested-elt state '(:agent-config :notice-filter-function)))
+                         ((functionp agent-filter)))
+                   (condition-case-unless-debug nil
+                       (funcall agent-filter text)
+                     (error text))
+                 text))
          (filtered (condition-case-unless-debug err
-                       (if agent-shell-notice-filter-function
-                           (funcall agent-shell-notice-filter-function
-                                    `((:text . ,text)))
-                         text)
+                       (if (not (stringp text))
+                           nil
+                         (if agent-shell-notice-filter-function
+                             (funcall agent-shell-notice-filter-function
+                                      `((:text . ,text)))
+                           text))
                      (error
                       (message "`agent-shell-notice-filter-function' failed: %S" err)
                       text))))
@@ -10445,6 +10459,7 @@ the text:
    :client (map-elt state :client)
    :on-error (lambda (acp-error)
                (when-let* ((text (agent-shell--filter-notice
+                                  :state state
                                   :text (or (map-elt acp-error 'message)
                                             (map-elt acp-error 'data)
                                             "Something is up ¯\\_ (ツ)_/¯"))))

@@ -199,6 +199,7 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :session-name-handler #'agent-shell-xai--set-session-name
    :notification-handler #'agent-shell-xai--observe-notification
    :background-work-function #'agent-shell-xai--background-work
+   :notice-filter-function #'agent-shell-xai--filter-notice
    :install-instructions
    "Install the Grok Build CLI so `grok' is on PATH (typically ~/.grok/bin).
 Authenticate once via the CLI login flow (stores ~/.grok/auth.json).
@@ -255,6 +256,14 @@ server accepted that buffer entry."
                          (funcall fallback)))
           t)
       (error nil))))
+
+(defun agent-shell-xai--filter-notice (text)
+  "Return Grok log line TEXT, or nil for a failed tool call already shown.
+Grok logs every failed tool call, such as a file too large to read in
+one go, as a `tool_output_error'; the tool call shows the failure and
+Grok usually retries, so the log line only adds noise."
+  (unless (string-match-p "\\bERROR tool_error: tool_output_error\\b" text)
+    text))
 
 (defun agent-shell-xai--set-session-name (request)
   "Persist the session name in REQUEST with Grok's `x.ai/session/rename'.

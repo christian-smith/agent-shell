@@ -708,5 +708,18 @@ the turn forever."
     (agent-shell-xai-tests--activity state "idle")
     (should-not (agent-shell-xai--background-work state nil))))
 
+(ert-deftest agent-shell-xai-filters-tool-error-notices ()
+  "Grok's log of a failed tool call is dropped; other errors are shown."
+  (let ((state `((:agent-config . ,(agent-shell-xai-make-grok-config))))
+        (agent-shell-notice-filter-function nil))
+    (should-not (agent-shell--filter-notice
+                 :state state
+                 :text "2026-12-02T09:45:56Z ERROR tool_error: tool_output_error session_id=s tool_name=\"read_file\"\n"))
+    (should (equal (agent-shell--filter-notice :state state :text "2026-12-02T09:45:56Z ERROR auth failed\n")
+                   "2026-12-02T09:45:56Z ERROR auth failed\n"))
+    ;; The global filter still applies after the agent's.
+    (let ((agent-shell-notice-filter-function (lambda (notice) (upcase (map-elt notice :text)))))
+      (should (equal (agent-shell--filter-notice :state state :text "rate limited\n") "RATE LIMITED\n")))))
+
 (provide 'agent-shell-xai-tests)
 ;;; agent-shell-xai-tests.el ends here
