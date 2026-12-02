@@ -36,6 +36,8 @@
 (declare-function agent-shell-make-agent-config "agent-shell")
 (autoload 'agent-shell-make-agent-config "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
+(declare-function agent-shell--active-input-accepted "agent-shell")
+(declare-function agent-shell--build-content-blocks "agent-shell")
 
 (defcustom agent-shell-antigravity-acp-command
   '("agy" "acp")
@@ -173,7 +175,70 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :client-maker (lambda (buffer)
                    (agent-shell-antigravity-make-client :buffer buffer))
    :default-config-options (lambda () agent-shell-antigravity-default-config-options)
+   ;; Antigravity steers a prompt sent during a turn into that turn, and
+   ;; asks its questions with elicitation forms.
+   :busy-prompt-handler #'agent-shell-antigravity--handle-busy-prompt
    :install-instructions "See https://antigravity.google/docs/ide/extensions/acp for installation."))
+
+(defun agent-shell-antigravity--active-prompt (client)
+  "Return CLIENT's newest in-flight `session/prompt' request entry, or nil."
+  (seq-some (lambda (pending)
+              (and (equal (map-nested-elt (cdr pending) '(:request method)) "session/prompt")
+                   (cdr pending)))
+            (map-elt client :pending-requests)))
+
+(defun agent-shell-antigravity--handle-busy-prompt (event)
+  "Steer busy-prompt EVENT into Antigravity's running turn.
+
+Antigravity attaches a `session/prompt' sent during a turn to that
+turn: it answers the running prompt at once, and the new one when the
+turn ends.  So the running prompt's callbacks move to the new prompt,
+and the shell stays busy until the turn really ends.  Return non-nil
+when the prompt was sent; it is accepted once the running prompt
+detaches, and queued for the next turn if the agent refuses it."
+  (when-let* ((state (map-elt event :state))
+              (client (map-elt state :client))
+              (session-id (map-nested-elt state '(:session :id)))
+              (prompt (map-elt event :prompt))
+              ((stringp prompt))
+              (fallback (map-elt event :fallback))
+              (running (agent-shell-antigravity--active-prompt client)))
+    (let* ((on-success (map-elt running :on-success))
+           (on-failure (map-elt running :on-failure))
+           (accepted nil)
+           (accept (lambda ()
+                     (unless accepted
+                       (setq accepted t)
+                       (agent-shell--active-input-accepted event)
+                       (when-let* ((callback (map-elt event :on-success)))
+                         (funcall callback)))))
+           (restore (lambda ()
+                      (map-put! running :on-success on-success)
+                      (map-put! running :on-failure on-failure))))
+      ;; The running prompt now ends with the steered one.
+      (map-put! running :on-success (lambda (_result) (funcall accept)))
+      (map-put! running :on-failure (lambda (&rest _) (funcall accept)))
+      (condition-case nil
+          (progn
+            (acp-send-request
+             :client client
+             :request `((:method . "session/prompt")
+                        (:params . ((sessionId . ,session-id)
+                                    (prompt . ,(vconcat (agent-shell--build-content-blocks prompt))))))
+             :buffer (map-elt state :buffer)
+             :on-success (lambda (result)
+                           (funcall accept)
+                           (when on-success (funcall on-success result)))
+             :on-failure (lambda (error raw)
+                           (if accepted
+                               (when on-failure (funcall on-failure error raw))
+                             ;; Refused before it joined the turn.
+                             (funcall restore)
+                             (funcall fallback))))
+            t)
+        (error
+         (funcall restore)
+         nil)))))
 
 (defun agent-shell-antigravity--authenticate-request ()
   "Return the `authenticate' request for the configured method.
