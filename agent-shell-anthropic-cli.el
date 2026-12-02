@@ -89,6 +89,18 @@ Matches the Agent SDK's `MINIMUM_CLAUDE_CODE_VERSION'.")
   "Flags newer Claude Code accepts, keyed by option name.
 A Claude Code that rejects one at startup is restarted without it.")
 
+(defcustom agent-shell-anthropic-cli-history-max-bytes (* 32 1024 1024)
+  "Largest tail of a saved transcript, in bytes, that loading replays.
+Earlier history of a longer transcript is left out of the shell, though
+Claude Code still resumes the whole conversation."
+  :type 'integer
+  :group 'agent-shell)
+
+(defcustom agent-shell-anthropic-cli-control-timeout 120
+  "Seconds to wait for Claude Code to answer a control request."
+  :type 'number
+  :group 'agent-shell)
+
 (defconst agent-shell-anthropic-cli--autonomous-origins
   '("task-notification" "peer" "coordinator" "observer" "observer-activity")
   "Result origins of cycles Claude Code starts on its own.
@@ -125,7 +137,7 @@ in.  The process starts when a session is created or resumed."
         (cons :pending-controls (make-hash-table :test #'equal))
         (cons :pending-permissions (make-hash-table :test #'equal))
         (cons :async-questions (make-hash-table :test #'equal))
-        (cons :open-forms 0)
+        (cons :pending-forms (make-hash-table :test #'equal))
         (cons :notification-handlers nil)
         (cons :request-handlers nil)
         (cons :error-handlers nil)
@@ -149,7 +161,10 @@ in.  The process starts when a session is created or resumed."
         (cons :pending-prompt nil)
         (cons :steers (make-hash-table :test #'equal))
         (cons :background-tasks (make-hash-table :test #'equal))
-        (cons :task-followup nil)
+        (cons :session-state nil)
+        (cons :owed-idles 0)
+        (cons :streamed-messages nil)
+        (cons :turn-text nil)
         (cons :draining-cancelled nil)
         (cons :shutting-down nil)))
 
@@ -182,11 +197,12 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
        (version< (match-string 1 version) minimum)))
 
 (defun agent-shell-anthropic-cli--call-with-buffer (client callback &rest args)
-  "Invoke CALLBACK with ARGS in CLIENT's live context buffer."
+  "Invoke CALLBACK with ARGS in CLIENT's live context buffer.
+Callbacks of a client whose shell was killed are dropped: they depend
+on the shell's buffer-local state."
   (let ((buffer (map-elt client :context-buffer)))
-    (if (buffer-live-p buffer)
-        (with-current-buffer buffer (apply callback args))
-      (apply callback args))))
+    (cond ((buffer-live-p buffer) (with-current-buffer buffer (apply callback args)))
+          ((null buffer) (apply callback args)))))
 
 (defun agent-shell-anthropic-cli--call-error-handlers (client message &optional data)
   "Report MESSAGE with optional DATA to CLIENT's error handlers."
@@ -205,7 +221,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
 (defun agent-shell-anthropic-cli--awaiting-user-p (client)
   "Return non-nil while CLIENT has a permission, question or form open."
   (or (> (hash-table-count (map-elt client :pending-permissions)) 0)
-      (> (map-elt client :open-forms) 0)
+      (> (hash-table-count (agent-shell-anthropic-cli--pending-forms client)) 0)
       (seq-some (lambda (context) (memq (map-elt context :status) '(pending answering)))
                 (hash-table-values (map-elt client :async-questions)))))
 
@@ -227,7 +243,10 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
   (when (agent-shell-anthropic-cli--started-p client)
     (error "Claude Code process already running"))
   (let* ((default-directory (file-name-as-directory (expand-file-name (or cwd default-directory))))
+         ;; `session_state_changed' says when Claude Code is idle, which
+         ;; no result reports for background work.
          (process-environment (append (map-elt client :environment-variables)
+                                      '("CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1")
                                       process-environment))
          (stderr (get-buffer-create (format " *agent-shell-claude-stderr-%s*"
                                             (map-elt client :instance-count))))
@@ -242,14 +261,45 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
                      :stderr stderr
                      :filter (lambda (_process output)
                                (agent-shell-anthropic-cli--filter client output))
-                     :sentinel (lambda (_process event)
-                                 (agent-shell-anthropic-cli--sentinel client event))))))
+                     :sentinel (lambda (process event)
+                                 (agent-shell-anthropic-cli--sentinel client event process))))))
+    ;; Only the end of stderr is ever read; keep it from growing for the
+    ;; life of the process.
+    (when-let* ((stderr-process (get-buffer-process stderr)))
+      (set-process-filter stderr-process #'agent-shell-anthropic-cli--stderr-filter))
     (map-put! client :stderr-buffer stderr)
     (map-put! client :partial-output "")
-    (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
+    (agent-shell-anthropic-cli--upgrade client)
     (map-put! client :partial-chunks nil)
+    (map-put! client :session-state nil)
+    (map-put! client :owed-idles 0)
     (map-put! client :process process)
     client))
+
+(defun agent-shell-anthropic-cli--stderr-filter (process output)
+  "Append PROCESS's stderr OUTPUT, keeping only its last 64 KiB."
+  (when-let* ((buffer (process-buffer process))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (goto-char (point-max))
+      (insert output)
+      (when (> (buffer-size) 131072)
+        (delete-region (point-min) (- (point-max) 65536))))))
+
+(defun agent-shell-anthropic-cli--upgrade (client)
+  "Add slots newer than CLIENT, which an earlier version of this file made."
+  (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
+  (agent-shell-anthropic-cli--ensure-slot client :pending-forms (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :background-tasks (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :session-state nil)
+  (agent-shell-anthropic-cli--ensure-slot client :owed-idles 0)
+  (agent-shell-anthropic-cli--ensure-slot client :streamed-messages nil)
+  (agent-shell-anthropic-cli--ensure-slot client :turn-text nil)
+  client)
+
+(defun agent-shell-anthropic-cli--pending-forms (client)
+  "Return CLIENT's open MCP forms, mapping request IDs to their process."
+  (map-elt (agent-shell-anthropic-cli--upgrade client) :pending-forms))
 
 (defun agent-shell-anthropic-cli--write (client message)
   "Write MESSAGE to CLIENT's stdin as one JSON line."
@@ -263,7 +313,7 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
   "Split CLIENT's OUTPUT into JSON lines and handle each message.
 Each line leaves the buffer before it is handled, so a handler that
 waits for more output, and so re-enters this filter, keeps the order."
-  (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
+  (agent-shell-anthropic-cli--upgrade client)
   ;; Large messages arrive in many chunks; only a newline completes one.
   ;; Join chunks once a newline arrives: appending each chunk to the
   ;; pending text copies it again, quadratic in the message size.
@@ -316,57 +366,83 @@ waits for more output, and so re-enters this filter, keeps the order."
            (not (member flag (map-elt client :unsupported-flags)))
            flag))))
 
-(defun agent-shell-anthropic-cli--sentinel (client event)
-  "Fail CLIENT's outstanding work once its process exits with EVENT."
-  (unless (agent-shell-anthropic-cli--started-p client)
-    ;; Stderr has its own pipe and may still hold the exit reason.
-    (when-let* ((buffer (map-elt client :stderr-buffer))
-                (stderr-process (get-buffer-process buffer)))
-      (let ((deadline (+ (float-time) 0.5)))
-        (while (and (process-live-p stderr-process) (< (float-time) deadline))
-          (accept-process-output stderr-process 0.05 nil t))))
-    (let* ((stderr (and (not (string-prefix-p "finished" event))
-                        (agent-shell-anthropic-cli--stderr-tail client)))
-           (reason (concat (format "Claude Code exited: %s" (string-trim event))
-                           (when stderr (concat "\n" stderr))))
-           ;; Startup retries without a rejected optional flag; that is no news.
-           (quiet (or (map-elt client :shutting-down)
-                      (agent-shell-anthropic-cli--rejected-optional-flag client reason))))
-      ;; Take the outstanding work first: a failure callback may start a
-      ;; new process whose requests must survive this cleanup.
-      (let ((controls (hash-table-values (map-elt client :pending-controls)))
-            (prompt (map-elt client :pending-prompt)))
-        (clrhash (map-elt client :pending-controls))
-        (clrhash (map-elt client :pending-permissions))
-        (map-put! client :pending-prompt nil)
-        (map-put! client :draining-cancelled nil)
-        (agent-shell-anthropic-cli--withdraw-questions client)
-        (agent-shell-anthropic-cli--fail-steers client)
+(defun agent-shell-anthropic-cli--sentinel (client event &optional process)
+  "Fail CLIENT's outstanding work once its PROCESS exits with EVENT.
+An exit of a process CLIENT already replaced is ignored."
+  (when (and (not (agent-shell-anthropic-cli--started-p client))
+             (or (null process) (eq process (map-elt client :process))))
+    (agent-shell-anthropic-cli--upgrade client)
+    ;; Take the outstanding work before waiting for stderr: a callback run
+    ;; meanwhile may start a new process whose work must survive.
+    (let ((controls (hash-table-values (map-elt client :pending-controls)))
+          (prompt (map-elt client :pending-prompt)))
+      (clrhash (map-elt client :pending-controls))
+      (clrhash (map-elt client :pending-permissions))
+      (clrhash (agent-shell-anthropic-cli--pending-forms client))
+      (map-put! client :pending-prompt nil)
+      (map-put! client :draining-cancelled nil)
+      (map-put! client :session-state nil)
+      (map-put! client :owed-idles 0)
+      (dolist (pending controls)
+        (when-let* ((timer (map-elt pending :timer))) (cancel-timer timer)))
+      (agent-shell-anthropic-cli--withdraw-questions client)
+      (let ((steers (copy-hash-table (map-elt client :steers))))
+        (clrhash (map-elt client :steers))
         ;; Background tasks end with their process.
         (clrhash (agent-shell-anthropic-cli--background-tasks client))
-        (map-put! client :task-followup nil)
         (agent-shell-anthropic-cli--background-changed client)
-        (dolist (pending (cons prompt controls))
-          (when-let* ((on-failure (map-elt pending :on-failure)))
-            (agent-shell-anthropic-cli--call-with-buffer
-             client on-failure (agent-shell-anthropic-cli--make-error reason) nil))))
-      (unless quiet
-        (agent-shell-anthropic-cli--call-error-handlers client reason)))))
+        ;; Stderr has its own pipe and may still hold the exit reason.
+        (when-let* ((buffer (map-elt client :stderr-buffer))
+                    (stderr-process (get-buffer-process buffer)))
+          (let ((deadline (+ (float-time) 0.5)))
+            (while (and (process-live-p stderr-process) (< (float-time) deadline))
+              (accept-process-output stderr-process 0.05 nil t))))
+        (let* ((stderr (and (not (string-prefix-p "finished" event))
+                            (agent-shell-anthropic-cli--stderr-tail client)))
+               (reason (concat (format "Claude Code exited: %s" (string-trim event))
+                               (when stderr (concat "\n" stderr))))
+               ;; Startup retries without a rejected optional flag; that is no news.
+               (quiet (or (map-elt client :shutting-down)
+                          (agent-shell-anthropic-cli--rejected-optional-flag client reason))))
+          (agent-shell-anthropic-cli--fail-steers client steers)
+          (dolist (pending (cons prompt controls))
+            (when-let* ((on-failure (map-elt pending :on-failure)))
+              (agent-shell-anthropic-cli--call-with-buffer
+               client on-failure (agent-shell-anthropic-cli--make-error reason) nil)))
+          (unless quiet
+            (agent-shell-anthropic-cli--call-error-handlers client reason)))))))
 
 (cl-defun agent-shell-anthropic-cli--control (client request &key on-success on-failure)
   "Send control REQUEST to CLIENT, calling ON-SUCCESS or ON-FAILURE on reply."
   (map-put! client :request-count (1+ (map-elt client :request-count)))
   (let ((request-id (format "req_%d_%s" (map-elt client :request-count)
                             (substring (agent-shell-anthropic-cli--uuid) 0 8))))
-    (puthash request-id `((:on-success . ,on-success) (:on-failure . ,on-failure))
+    (puthash request-id
+             `((:on-success . ,on-success) (:on-failure . ,on-failure)
+               (:timer . ,(run-at-time agent-shell-anthropic-cli-control-timeout nil
+                                       #'agent-shell-anthropic-cli--control-timed-out
+                                       client request-id (map-elt request 'subtype))))
              (map-elt client :pending-controls))
     (condition-case err
         (agent-shell-anthropic-cli--write
          client `((type . "control_request") (request_id . ,request-id) (request . ,request)))
       (error
+       (cancel-timer (map-elt (gethash request-id (map-elt client :pending-controls)) :timer))
        (remhash request-id (map-elt client :pending-controls))
        (signal (car err) (cdr err))))
     request-id))
+
+(defun agent-shell-anthropic-cli--control-timed-out (client request-id subtype)
+  "Fail CLIENT's control REQUEST-ID of SUBTYPE that Claude Code never answered."
+  (when-let* ((pending (gethash request-id (map-elt client :pending-controls))))
+    (remhash request-id (map-elt client :pending-controls))
+    (when-let* ((on-failure (map-elt pending :on-failure)))
+      (agent-shell-anthropic-cli--call-with-buffer
+       client on-failure
+       (agent-shell-anthropic-cli--make-error
+        (format "Claude Code did not answer %s within %s seconds"
+                subtype agent-shell-anthropic-cli-control-timeout))
+       nil))))
 
 (defun agent-shell-anthropic-cli--respond (client request-id response)
   "Answer CLIENT's control request REQUEST-ID with successful RESPONSE."
@@ -394,7 +470,10 @@ waits for more output, and so re-enters this filter, keeps the order."
     ("control_response" (agent-shell-anthropic-cli--handle-control-response client message))
     ("control_cancel_request"
      (let ((request-id (map-elt message 'request_id)))
-       (remhash request-id (map-elt client :pending-permissions))
+       (remhash request-id (agent-shell-anthropic-cli--pending-forms client))
+       (when-let* ((pending (gethash request-id (map-elt client :pending-permissions))))
+         (remhash request-id (map-elt client :pending-permissions))
+         (agent-shell-anthropic-cli--withdraw-permission client request-id pending))
        (when-let* ((context (gethash request-id (map-elt client :async-questions))))
          (agent-shell-anthropic-cli--close-question context 'withdrawn))))
     ("stream_event" (agent-shell-anthropic-cli--handle-stream-event client message))
@@ -430,8 +509,9 @@ waits for more output, and so re-enters this filter, keeps the order."
                      (or (map-elt message 'max_retries) "?"))))
     ("compact_boundary"
      (agent-shell-anthropic-cli--call-error-handlers client "Claude Code compacted the conversation"))
+    ("session_state_changed"
+     (agent-shell-anthropic-cli--handle-session-state client (map-elt message 'state)))
     ("task_started"
-     ;; Subagents and background commands alike wake Claude when they end.
      (puthash (map-elt message 'task_id)
               (or (map-elt message 'description) (map-elt message 'subagent_type)
                   (map-elt message 'task_type) "background task")
@@ -455,29 +535,51 @@ Clients made by an earlier version of this file lack newer slots, and
 
 (defun agent-shell-anthropic-cli--background-tasks (client)
   "Return CLIENT's table of running background task descriptions by ID."
-  (agent-shell-anthropic-cli--ensure-slot client :background-tasks (make-hash-table :test #'equal))
-  (agent-shell-anthropic-cli--ensure-slot client :task-followup nil)
-  (map-elt client :background-tasks))
+  (map-elt (agent-shell-anthropic-cli--upgrade client) :background-tasks))
 
 (defun agent-shell-anthropic-cli--end-background-task (client task-id)
-  "Forget CLIENT's finished background task TASK-ID.
-Claude Code answers a finished task with a turn of its own, so CLIENT
-keeps waiting for that turn's result when no prompt is running."
+  "Forget CLIENT's finished background task TASK-ID."
   (when (gethash task-id (agent-shell-anthropic-cli--background-tasks client))
     (remhash task-id (agent-shell-anthropic-cli--background-tasks client))
-    (unless (map-elt client :pending-prompt)
-      (map-put! client :task-followup t))
     (agent-shell-anthropic-cli--background-changed client)))
+
+(defun agent-shell-anthropic-cli--handle-session-state (client state)
+  "Track CLIENT's Claude Code STATE: idle, running or requires_action.
+Idle is Claude Code's authoritative sign that all work, background
+agents included, is over.  Each result is followed by an idle, possibly
+much later, so an idle no result owes ends a prompt whose result never
+came, as when the model stream dropped."
+  (agent-shell-anthropic-cli--upgrade client)
+  (let ((previous (map-elt client :session-state)))
+    (map-put! client :session-state state)
+    (pcase state
+      ("running"
+       ;; Entering running proves earlier idles were all sent.
+       (unless (equal previous "running")
+         (map-put! client :owed-idles 0)))
+      ("idle"
+       (if (> (map-elt client :owed-idles) 0)
+           (map-put! client :owed-idles (1- (map-elt client :owed-idles)))
+         (when (and (map-elt client :pending-prompt)
+                    (not (map-elt client :draining-cancelled)))
+           (agent-shell-anthropic-cli--settle
+            client :on-failure
+            (agent-shell-anthropic-cli--make-error
+             "The turn ended without a result; its output may be incomplete. Please retry.")
+            nil)))))
+    (unless (equal previous state)
+      (agent-shell-anthropic-cli--background-changed client))))
 
 (defun agent-shell-anthropic-cli-background-work (client)
   "Return descriptions of CLIENT's background work, or nil when there is none.
-Running subagents and background commands are listed, and so is the
-turn Claude Code runs on its own after one of them ends."
+Running subagents and background commands are listed, and so is work
+Claude Code does on its own after one of them ends."
   (when (agent-shell-anthropic-cli-client-p client)
     (let ((tasks (sort (hash-table-values (agent-shell-anthropic-cli--background-tasks client))
                        #'string<)))
       (or tasks
-          (and (map-elt client :task-followup)
+          (and (not (map-elt client :pending-prompt))
+               (member (map-elt client :session-state) '("running" "requires_action"))
                (list "Answering a finished background task"))))))
 
 (defun agent-shell-anthropic-cli--background-changed (client)
@@ -508,6 +610,7 @@ assistant message and a replayed user message; each is shown once."
          (pending (gethash request-id (map-elt client :pending-controls))))
     (when pending
       (remhash request-id (map-elt client :pending-controls))
+      (when-let* ((timer (map-elt pending :timer))) (cancel-timer timer))
       (if (equal (map-elt response 'subtype) "error")
           (when-let* ((on-failure (map-elt pending :on-failure)))
             (agent-shell-anthropic-cli--call-with-buffer
@@ -536,6 +639,7 @@ turn arrives until that turn's result."
          (let ((delta (map-elt event 'delta)))
            (pcase (map-elt delta 'type)
              ("text_delta"
+              (agent-shell-anthropic-cli--note-text client (map-elt client :message-id))
               (agent-shell-anthropic-cli--dispatch-update
                client (agent-shell-anthropic-cli--text-update
                        "agent_message_chunk" (map-elt delta 'text) (map-elt client :message-id))))
@@ -543,6 +647,13 @@ turn arrives until that turn's result."
               (agent-shell-anthropic-cli--dispatch-update
                client (agent-shell-anthropic-cli--text-update
                        "agent_thought_chunk" (map-elt delta 'thinking)))))))))))
+
+(defun agent-shell-anthropic-cli--note-text (client message-id)
+  "Record that CLIENT showed text of MESSAGE-ID in the current turn."
+  (agent-shell-anthropic-cli--upgrade client)
+  (map-put! client :turn-text t)
+  (when (and message-id (not (member message-id (map-elt client :streamed-messages))))
+    (map-put! client :streamed-messages (cons message-id (map-elt client :streamed-messages)))))
 
 (defun agent-shell-anthropic-cli--text-update (kind text &optional message-id)
   "Return an ACP KIND chunk update carrying TEXT and optional MESSAGE-ID."
@@ -672,9 +783,22 @@ Text and thinking were already rendered from stream events."
     (dolist (block (map-nested-elt message '(message content)))
       (pcase (map-elt block 'type)
         ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block))
-        ;; Synthetic messages (local command output) are not streamed.
-        ("text" (when (equal (map-nested-elt message '(message model)) "<synthetic>")
-                  (agent-shell-anthropic-cli--render-local-output client (map-elt block 'text))))))))
+        ("text"
+         (let ((id (map-nested-elt message '(message id))))
+           (cond
+            ;; Synthetic messages (local command output) are not streamed.
+            ((equal (map-nested-elt message '(message model)) "<synthetic>")
+             (agent-shell-anthropic-cli--render-local-output client (map-elt block 'text)))
+            ;; Without partial messages, as for a cached reply, the text
+            ;; arrives only here.
+            ((and (stringp (map-elt block 'text))
+                  (not (string-empty-p (map-elt block 'text)))
+                  (not (and id (member id (map-elt (agent-shell-anthropic-cli--upgrade client)
+                                                   :streamed-messages)))))
+             (agent-shell-anthropic-cli--note-text client id)
+             (agent-shell-anthropic-cli--dispatch-update
+              client (agent-shell-anthropic-cli--text-update
+                      "agent_message_chunk" (map-elt block 'text) id))))))))))
 
 (defun agent-shell-anthropic-cli--handle-user (client message)
   "Handle CLIENT's user MESSAGE: steer echoes and tool results."
@@ -719,52 +843,79 @@ Text and thinking were already rendered from stream events."
   (when-let* ((prompt (map-elt client :pending-prompt)))
     (map-put! client :pending-prompt nil)
     (map-put! client :local-output nil)
+    (agent-shell-anthropic-cli--upgrade client)
+    (map-put! client :streamed-messages nil)
+    (map-put! client :turn-text nil)
     (clrhash (map-elt client :tool-uses))
     (when-let* ((callback (map-elt prompt callback-key)))
       (apply #'agent-shell-anthropic-cli--call-with-buffer client callback value args))))
+
+(defun agent-shell-anthropic-cli--result-end (result)
+  "Return how RESULT ends a turn: (stop STOP-REASON) or (error MESSAGE).
+Mirrors the Claude ACP adapter's `resultEnd'."
+  (let ((subtype (map-elt result 'subtype))
+        (max-tokens (equal (map-elt result 'stop_reason) "max_tokens"))
+        (message (or (map-elt result 'result)
+                     (string-join (map-elt result 'errors) ", "))))
+    (when (or (null message) (string-empty-p message))
+      (setq message (format "Claude Code turn failed: %s" subtype)))
+    (cond
+     ((equal (map-elt result 'stop_reason) "refusal") '(stop "refusal"))
+     ((member subtype '("success" "error_during_execution"))
+      (cond (max-tokens '(stop "max_tokens"))
+            ((map-elt result 'is_error) (list 'error message))
+            (t '(stop "end_turn"))))
+     ((map-elt result 'is_error) (list 'error message))
+     (t '(stop "max_turn_requests")))))
 
 (defun agent-shell-anthropic-cli--handle-result (client result)
   "Settle CLIENT's turn when RESULT answers every message it is waiting for.
 A steer at priority now aborts the running cycle, whose result names only
 the earlier message, so the turn waits for the result naming the steer.
 Older Claude Code without message names settles on the first result."
+  (agent-shell-anthropic-cli--upgrade client)
   (agent-shell-anthropic-cli--report-usage client result)
   (agent-shell-anthropic-cli--persist-pending-name client)
-  (when (map-elt client :task-followup)
-    (map-put! client :task-followup nil)
-    (agent-shell-anthropic-cli--background-changed client))
+  ;; Claude Code reports idle after each result, possibly much later.
+  (map-put! client :owed-idles (1+ (map-elt client :owed-idles)))
   (if (map-elt client :draining-cancelled)
       (map-put! client :draining-cancelled nil)
     (when-let* ((prompt (map-elt client :pending-prompt)))
-      (let ((named (or (map-elt result 'user_message_uuids)
-                       (when-let* ((uuid (map-elt result 'user_message_uuid)))
-                         (list uuid))))
-            (waiting (map-elt prompt :waiting)))
-        ;; A cycle Claude Code started itself (a background task
-        ;; notification, for example) answers no prompt unless it names one.
-        (setq waiting (cond ((and (member (map-nested-elt result '(origin kind))
-                                          agent-shell-anthropic-cli--autonomous-origins)
-                                  (not (seq-intersection waiting named)))
-                             waiting)
-                            (named (seq-difference waiting named))
-                            (t nil)))
+      (let* ((named (or (map-elt result 'user_message_uuids)
+                        (when-let* ((uuid (map-elt result 'user_message_uuid)))
+                          (list uuid))))
+             (waiting (map-elt prompt :waiting))
+             (autonomous (member (map-nested-elt result '(origin kind))
+                                 agent-shell-anthropic-cli--autonomous-origins)))
+        (setq waiting
+              (cond
+               ;; A cycle Claude Code started itself (a background task
+               ;; notification, for example) answers no prompt unless it names one.
+               ((and autonomous (not (seq-intersection waiting named))) waiting)
+               (named (seq-difference waiting named))
+               ;; An unnamed error while a steer awaits its echo ends only the
+               ;; cycle the steer interrupted.
+               ((and (map-elt result 'is_error)
+                     (> (hash-table-count (map-elt client :steers)) 0))
+                waiting)
+               (t nil)))
         (map-put! prompt :waiting waiting)
         (unless waiting
-          (if (and (map-elt result 'is_error)
-                   (not (equal (map-elt result 'subtype) "error_max_turns")))
-              (agent-shell-anthropic-cli--settle
-               client :on-failure
-               (agent-shell-anthropic-cli--make-error
-                (or (car (map-elt result 'errors)) (map-elt result 'result)
-                    (format "Claude Code turn failed: %s" (map-elt result 'subtype))))
-               result)
-            (agent-shell-anthropic-cli--settle
-             client :on-success
-             (agent-shell-anthropic-cli--prompt-response
-              (pcase (map-elt result 'subtype)
-                ("error_max_turns" "max_turn_requests")
-                (_ (if (equal (map-elt result 'stop_reason) "max_tokens") "max_tokens" "end_turn")))
-              result))))))))
+          ;; A reply that never streamed, such as a cached one, is the result.
+          (when-let* (((not (map-elt client :turn-text)))
+                      ((not (map-elt result 'is_error)))
+                      (text (map-elt result 'result))
+                      ((stringp text))
+                      ((not (string-empty-p (string-trim text)))))
+            (agent-shell-anthropic-cli--dispatch-update
+             client (agent-shell-anthropic-cli--text-update "agent_message_chunk" text)))
+          (pcase (agent-shell-anthropic-cli--result-end result)
+            (`(error ,message)
+             (agent-shell-anthropic-cli--settle
+              client :on-failure (agent-shell-anthropic-cli--make-error message) result))
+            (`(stop ,reason)
+             (agent-shell-anthropic-cli--settle
+              client :on-success (agent-shell-anthropic-cli--prompt-response reason result)))))))))
 
 (defun agent-shell-anthropic-cli--translate-prompt (blocks)
   "Translate ACP prompt BLOCKS into Anthropic message content blocks."
@@ -790,9 +941,9 @@ Older Claude Code without message names settles on the first result."
                 `((type . "text") (text . ,text))))))
          (append blocks nil))))
 
-(defun agent-shell-anthropic-cli--write-user (client content &optional priority)
-  "Write user CONTENT to CLIENT with optional PRIORITY; return its uuid."
-  (let ((uuid (agent-shell-anthropic-cli--uuid)))
+(defun agent-shell-anthropic-cli--write-user (client uuid content &optional priority)
+  "Write user CONTENT named UUID to CLIENT with optional PRIORITY."
+  (progn
     (agent-shell-anthropic-cli--write
      client `((type . "user")
               (message . ((role . "user") (content . ,(vconcat content))))
@@ -820,13 +971,22 @@ If Claude Code exited since the last turn, resume the session first."
     ;; A cancelled turn that never reported a result must not hide this one.
     ;; Its late result names only its own message, so it cannot settle this turn.
     (map-put! client :draining-cancelled nil)
-    (condition-case err
-        (let ((uuid (agent-shell-anthropic-cli--write-user
-                     client (agent-shell-anthropic-cli--translate-prompt (map-elt params 'prompt)))))
-          (map-put! client :pending-prompt
-                    `((:waiting . (,uuid)) (:buffer . ,buffer)
-                      (:on-success . ,on-success) (:on-failure . ,on-failure))))
-      (error (funcall on-failure (agent-shell-anthropic-cli--make-error (error-message-string err)) nil))))))
+    ;; Register the prompt before writing it: output, including its
+    ;; result, can be handled while a long write is in progress.
+    (let* ((uuid (agent-shell-anthropic-cli--uuid))
+           (prompt `((:waiting . (,uuid)) (:buffer . ,buffer)
+                     (:on-success . ,on-success) (:on-failure . ,on-failure))))
+      (agent-shell-anthropic-cli--upgrade client)
+      (map-put! client :pending-prompt prompt)
+      (map-put! client :streamed-messages nil)
+      (map-put! client :turn-text nil)
+      (condition-case err
+          (agent-shell-anthropic-cli--write-user
+           client uuid (agent-shell-anthropic-cli--translate-prompt (map-elt params 'prompt)))
+        (error
+         (when (eq (map-elt client :pending-prompt) prompt)
+           (map-put! client :pending-prompt nil)
+           (funcall on-failure (agent-shell-anthropic-cli--make-error (error-message-string err)) nil))))))))
 
 (defun agent-shell-anthropic-cli--restart (client on-success on-failure)
   "Start Claude Code again for CLIENT's session, keeping the user's choices.
@@ -837,25 +997,51 @@ Call ON-SUCCESS with no arguments or ON-FAILURE with an error."
          (model (map-elt client :chosen-model-id))
          (mode (map-elt client :current-mode-id))
          (effort (map-elt client :effort))
-         ;; A session that never finished a turn has no transcript to resume.
-         (args (if (agent-shell-anthropic-cli--transcript-file client session-id (map-elt launch :cwd))
-                   (list "--resume" session-id)
-                 (list "--session-id" session-id))))
+         (fork-source (map-elt client :fork-source))
+         (args (cond
+                ((agent-shell-anthropic-cli--transcript-file client session-id (map-elt launch :cwd))
+                 (list "--resume" session-id))
+                ;; A fork that never finished a turn is still only its source.
+                (fork-source
+                 (list "--resume" fork-source "--fork-session" "--session-id" session-id))
+                ;; A session that never finished a turn has no transcript to resume.
+                (t (list "--session-id" session-id)))))
     (agent-shell-anthropic-cli--open-session
      client (map-elt launch :params) args
      (lambda (_response)
-       ;; A new process starts from the defaults.
-       (when model
-         (agent-shell-anthropic-cli--control
-          client `((subtype . "set_model") (model . ,model))
-          :on-success (lambda (_) (map-put! client :current-model-id model))))
-       (when mode
-         (agent-shell-anthropic-cli--control
-          client `((subtype . "set_permission_mode") (mode . ,mode))
-          :on-success (lambda (_) (map-put! client :current-mode-id mode))))
-       (when effort
-         (agent-shell-anthropic-cli--set-effort client effort #'ignore #'ignore))
-       (funcall on-success))
+       ;; A new process starts from the defaults.  The prompt waits for the
+       ;; user's settings, and a permission mode that cannot be restored
+       ;; fails it rather than run it in another mode.
+       (let ((remaining 1)
+             (failed nil))
+         (cl-flet ((done () (when (and (not failed) (zerop (cl-decf remaining)))
+                              (funcall on-success)))
+                   (fail (error &rest _)
+                     (unless failed
+                       (setq failed t)
+                       (funcall on-failure error nil)))
+                   (warn (what)
+                     (lambda (&rest _)
+                       (agent-shell-anthropic-cli--call-error-handlers
+                        client (format "Could not restore the %s after restarting Claude Code" what)))))
+           (when model
+             (cl-incf remaining)
+             (agent-shell-anthropic-cli--control
+              client `((subtype . "set_model") (model . ,model))
+              :on-success (lambda (_) (map-put! client :current-model-id model) (done))
+              :on-failure (lambda (&rest args) (apply (warn "model") args) (done))))
+           (when mode
+             (cl-incf remaining)
+             (agent-shell-anthropic-cli--control
+              client `((subtype . "set_permission_mode") (mode . ,mode))
+              :on-success (lambda (_) (map-put! client :current-mode-id mode) (done))
+              :on-failure #'fail))
+           (when effort
+             (cl-incf remaining)
+             (agent-shell-anthropic-cli--set-effort
+              client effort (lambda (&rest _) (done))
+              (lambda (&rest args) (apply (warn "effort") args) (done))))
+           (done))))
      on-failure)))
 
 (defun agent-shell-anthropic-cli--set-or-defer (client request apply on-success on-failure)
@@ -875,27 +1061,46 @@ the restart for the next prompt sends it.  ON-FAILURE gets errors."
     (funcall on-failure (agent-shell-anthropic-cli--make-error "Claude Code is not running") nil))))
 
 (defun agent-shell-anthropic-cli-interrupt (client)
-  "Interrupt CLIENT's running turn and resolve its prompt as cancelled."
+  "Interrupt CLIENT's running turn and resolve its prompt as cancelled.
+The interrupt is written before the prompt settles: settling can send
+the next queued prompt, which the interrupt must not cancel."
   (when (map-elt client :pending-prompt)
-    ;; The cancelled cycle still streams until its own result arrives.
-    (map-put! client :draining-cancelled t)
-    (agent-shell-anthropic-cli--settle
-     client :on-success (agent-shell-anthropic-cli--prompt-response "cancelled" nil))
-    (agent-shell-anthropic-cli--withdraw-questions client)
-    (let ((steers (copy-hash-table (map-elt client :steers))))
-      (clrhash (map-elt client :steers))
+    (let ((steers (hash-table-keys (map-elt client :steers))))
       (if (not (agent-shell-anthropic-cli--started-p client))
-          (agent-shell-anthropic-cli--fail-steers client steers)
-        ;; Queued steers would otherwise run after the interrupt.  The
-        ;; receipt lists any that survive; only the rest are resubmitted.
-        (agent-shell-anthropic-cli--control
-         client '((subtype . "interrupt") (cancel_queued . t))
-         :on-success (lambda (response)
-                       (dolist (uuid (map-elt response 'still_queued))
-                         (remhash uuid steers))
-                       (agent-shell-anthropic-cli--fail-steers client steers))
-         :on-failure (lambda (&rest _)
-                       (agent-shell-anthropic-cli--fail-steers client steers)))))))
+          (agent-shell-anthropic-cli--fail-steers client)
+        ;; Queued steers would otherwise run after the interrupt.
+        (condition-case nil
+            (agent-shell-anthropic-cli--control
+             client '((subtype . "interrupt") (cancel_queued . t))
+             :on-success (lambda (response)
+                           (agent-shell-anthropic-cli--resolve-interrupted-steers
+                            client steers response))
+             :on-failure (lambda (&rest _)
+                           (agent-shell-anthropic-cli--resolve-interrupted-steers
+                            client steers nil)))
+          (error (agent-shell-anthropic-cli--fail-steers client))))
+      ;; The cancelled cycle still streams until its own result arrives.
+      (map-put! client :draining-cancelled t)
+      (agent-shell-anthropic-cli--withdraw-questions client)
+      (agent-shell-anthropic-cli--settle
+       client :on-success (agent-shell-anthropic-cli--prompt-response "cancelled" nil)))))
+
+(defun agent-shell-anthropic-cli--resolve-interrupted-steers (client uuids response)
+  "Resolve CLIENT's steers UUIDS outstanding at an interrupt from its RESPONSE.
+Only steers the receipt says were cancelled are offered again: one whose
+fate is unknown may already be running, and sending it twice is worse
+than not at all."
+  (let ((cancelled (map-elt response 'cancelled))
+        (queued (map-elt response 'still_queued)))
+    (dolist (uuid uuids)
+      (when-let* ((event (gethash uuid (map-elt client :steers))))
+        (cond
+         ((member uuid queued))
+         ((member uuid cancelled)
+          (remhash uuid (map-elt client :steers))
+          (when-let* ((fallback (map-elt event :fallback)))
+            (funcall fallback)))
+         (t (agent-shell-anthropic-cli--accept-steer client uuid)))))))
 
 ;;; Steering
 
@@ -926,20 +1131,28 @@ Code replays it; a turn that ends first calls the fallback."
   (when-let* ((state (map-elt event :state))
               (client (map-elt state :client))
               ((agent-shell-anthropic-cli-client-p client))
+              ((agent-shell-anthropic-cli--upgrade client))
               (prompt (map-elt client :pending-prompt))
               ((not (map-elt client :draining-cancelled)))
               (text (map-elt event :prompt)))
-    (condition-case nil
-        (let ((uuid (agent-shell-anthropic-cli--write-user
-                     client
-                     (agent-shell-anthropic-cli--translate-prompt
-                      (agent-shell--build-content-blocks text))
-                     ;; An interrupting steer would cancel an open permission or question.
-                     (if (agent-shell-anthropic-cli--awaiting-user-p client) "later" "now"))))
-          (puthash uuid event (map-elt client :steers))
-          (map-put! prompt :waiting (append (map-elt prompt :waiting) (list uuid)))
-          t)
-      (error nil))))
+    (let ((uuid (agent-shell-anthropic-cli--uuid)))
+      ;; Register the steer before writing it: its echo or the turn's
+      ;; result can be handled while a long write is in progress.
+      (puthash uuid event (map-elt client :steers))
+      (map-put! prompt :waiting (append (map-elt prompt :waiting) (list uuid)))
+      (condition-case nil
+          (progn
+            (agent-shell-anthropic-cli--write-user
+             client uuid
+             (agent-shell-anthropic-cli--translate-prompt
+              (agent-shell--build-content-blocks text))
+             ;; An interrupting steer would cancel an open permission or question.
+             (if (agent-shell-anthropic-cli--awaiting-user-p client) "later" "now"))
+            t)
+        (error
+         (remhash uuid (map-elt client :steers))
+         (map-put! prompt :waiting (delete uuid (map-elt prompt :waiting)))
+         nil)))))
 
 ;;; Permissions
 
@@ -963,7 +1176,7 @@ values sent back to Claude Code."
           client request-id
           '((behavior . "deny") (message . "AskUserQuestion called with no valid questions."))))))
       ("elicitation"
-       (cl-incf (alist-get :open-forms client))
+       (puthash request-id (map-elt client :process) (agent-shell-anthropic-cli--pending-forms client))
        (run-at-time 0 nil #'agent-shell-anthropic-cli--answer-elicitation client request-id request))
       (subtype
        (agent-shell-anthropic-cli--respond-error
@@ -974,11 +1187,17 @@ values sent back to Claude Code."
 EXACT-REQUEST keeps the JSON shape of the input and suggestions."
   (let* ((name (map-elt request 'tool_name))
          (input (map-elt request 'input))
-         (suggestions (map-elt request 'permission_suggestions))
+         ;; No lasting rule when the user's own ask rule forced this prompt,
+         ;; or when Claude Code says its rule would allow more than this call.
+         (suggestions (unless (or (map-elt request 'matched_ask_rule)
+                                  (eq (map-elt request 'suppress_always_allow_rule) t))
+                        (map-elt request 'permission_suggestions)))
          (plan (equal name "ExitPlanMode")))
     (puthash request-id `((:name . ,name)
+                          (:tool-call-id . ,(or (map-elt request 'tool_use_id) request-id))
                           (:input . ,(map-elt exact-request 'input))
-                          (:suggestions . ,(map-elt exact-request 'permission_suggestions)))
+                          (:suggestions . ,(and suggestions
+                                                (map-elt exact-request 'permission_suggestions))))
              (map-elt client :pending-permissions))
     (let ((translated
            `((id . ,request-id)
@@ -1007,6 +1226,19 @@ EXACT-REQUEST keeps the JSON shape of the input and suggestions."
       (dolist (handler (map-elt client :request-handlers))
         (agent-shell-anthropic-cli--call-with-buffer client handler translated)))))
 
+(defun agent-shell-anthropic-cli--withdraw-permission (client request-id pending)
+  "Close the shell's row for CLIENT's permission REQUEST-ID with PENDING data.
+Claude Code withdrew it, so nothing is sent back."
+  (when-let* ((buffer (map-elt client :context-buffer))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'agent-shell-mode)
+                 (fboundp 'agent-shell--send-permission-response))
+        (ignore-errors
+          (agent-shell--send-permission-response
+           :client client :request-id request-id :cancelled t
+           :state agent-shell--state :tool-call-id (map-elt pending :tool-call-id)))))))
+
 (defun agent-shell-anthropic-cli--answer-permission (client request-id option-id cancelled)
   "Send CLIENT's decision OPTION-ID or CANCELLED for permission REQUEST-ID."
   (when-let* ((pending (gethash request-id (map-elt client :pending-permissions))))
@@ -1022,8 +1254,9 @@ EXACT-REQUEST keeps the JSON shape of the input and suggestions."
         ((and (not cancelled) (member option-id '("allow" "allow_always")))
          `((behavior . "allow")
            (updatedInput . ,(or (map-elt pending :input) '()))
-           ,@(when (equal option-id "allow_always")
-               `((updatedPermissions . ,(map-elt pending :suggestions))))))
+           ,@(when-let* (((equal option-id "allow_always"))
+                         (suggestions (map-elt pending :suggestions)))
+               `((updatedPermissions . ,suggestions)))))
         (t
          `((behavior . "deny")
            (message . ,(if cancelled "The user cancelled this tool call" "The user denied this tool call"))
@@ -1246,42 +1479,59 @@ Return the value, or nil when an optional field is left empty."
                (t text)))))
     (unless (eq value :skip) value)))
 
+(defun agent-shell-anthropic-cli--form-open-p (client request-id)
+  "Return non-nil while CLIENT's form REQUEST-ID awaits its answer.
+A form belongs to the process that asked, so a restart withdraws it."
+  (let ((process (gethash request-id (agent-shell-anthropic-cli--pending-forms client) 'none)))
+    (and (not (eq process 'none))
+         (eq process (map-elt client :process))
+         (agent-shell-anthropic-cli--started-p client))))
+
+(defun agent-shell-anthropic-cli--answer-form (client request-id response)
+  "Send RESPONSE to CLIENT's form REQUEST-ID unless Claude Code withdrew it."
+  (when (agent-shell-anthropic-cli--form-open-p client request-id)
+    (remhash request-id (agent-shell-anthropic-cli--pending-forms client))
+    (agent-shell-anthropic-cli--respond client request-id response)))
+
 (defun agent-shell-anthropic-cli--answer-elicitation (client request-id request)
   "Collect an MCP elicitation REQUEST-ID with REQUEST for CLIENT."
   (unwind-protect
-      (let ((server (or (map-elt request 'mcp_server_name) "MCP")))
-        (condition-case err
-            (agent-shell-anthropic-cli--call-with-buffer
-             client
-             (lambda ()
-               (let ((enable-recursive-minibuffers t))
-                 (if (equal (map-elt request 'mode) "url")
-                     (if (y-or-n-p (format "[%s] %s Open %s? " server
-                                           (or (map-elt request 'message) "")
-                                           (map-elt request 'url)))
-                         (progn (browse-url (map-elt request 'url))
-                                (agent-shell-anthropic-cli--respond
-                                 client request-id '((action . "accept"))))
-                       (agent-shell-anthropic-cli--respond client request-id '((action . "decline"))))
-                   (message "[%s] %s" server (or (map-elt request 'message) ""))
-                   (let* ((schema (map-elt request 'requested_schema))
-                          (properties (map-elt schema 'properties))
-                          (names (or (map-elt request 'property_order)
-                                     (mapcar (lambda (entry) (symbol-name (car entry))) properties)))
-                          content)
-                     (dolist (name names)
-                       (when-let* ((value (agent-shell-anthropic-cli--read-form-field
-                                           server name (map-elt properties (intern name))
-                                           (member name (map-elt schema 'required)))))
-                         (push (cons (intern name) value) content)))
-                     (agent-shell-anthropic-cli--respond
-                      client request-id `((action . "accept") (content . ,(nreverse content)))))))))
-          (quit (agent-shell-anthropic-cli--respond client request-id '((action . "decline"))))
-          (error
-           (agent-shell-anthropic-cli--respond client request-id '((action . "decline")))
-           (agent-shell-anthropic-cli--call-error-handlers
-            client (format "Could not collect MCP input: %s" (error-message-string err))))))
-    (cl-decf (alist-get :open-forms client))))
+      (when (agent-shell-anthropic-cli--form-open-p client request-id)
+        (let ((server (or (map-elt request 'mcp_server_name) "MCP")))
+          (condition-case err
+              (agent-shell-anthropic-cli--call-with-buffer
+               client
+               (lambda ()
+                 (let ((enable-recursive-minibuffers t))
+                   (if (equal (map-elt request 'mode) "url")
+                       (if (y-or-n-p (format "[%s] %s Open %s? " server
+                                             (or (map-elt request 'message) "")
+                                             (map-elt request 'url)))
+                           (when (agent-shell-anthropic-cli--form-open-p client request-id)
+                             (browse-url (map-elt request 'url))
+                             (agent-shell-anthropic-cli--answer-form
+                              client request-id '((action . "accept"))))
+                         (agent-shell-anthropic-cli--answer-form client request-id '((action . "decline"))))
+                     (message "[%s] %s" server (or (map-elt request 'message) ""))
+                     (let* ((schema (map-elt request 'requested_schema))
+                            (properties (map-elt schema 'properties))
+                            (names (or (map-elt request 'property_order)
+                                       (mapcar (lambda (entry) (symbol-name (car entry))) properties)))
+                            content)
+                       (dolist (name names)
+                         (when (agent-shell-anthropic-cli--form-open-p client request-id)
+                           (when-let* ((value (agent-shell-anthropic-cli--read-form-field
+                                               server name (map-elt properties (intern name))
+                                               (member name (map-elt schema 'required)))))
+                             (push (cons (intern name) value) content))))
+                       (agent-shell-anthropic-cli--answer-form
+                        client request-id `((action . "accept") (content . ,(nreverse content)))))))))
+            (quit (agent-shell-anthropic-cli--answer-form client request-id '((action . "decline"))))
+            (error
+             (agent-shell-anthropic-cli--answer-form client request-id '((action . "decline")))
+             (agent-shell-anthropic-cli--call-error-handlers
+              client (format "Could not collect MCP input: %s" (error-message-string err)))))))
+    (remhash request-id (agent-shell-anthropic-cli--pending-forms client))))
 
 ;;; Saved sessions
 
@@ -1355,6 +1605,21 @@ For example, \"/home/me/app\" becomes \"-home-me-app\"."
     (let ((coding-system-for-read 'utf-8))
       (insert-file-contents file nil beg end))
     (buffer-string)))
+
+(defun agent-shell-anthropic-cli--last-record-field (text type key)
+  "Return KEY's string value in the last record of TYPE in transcript TEXT.
+Only top-level records count, so a field quoted inside a message does not."
+  (let ((regexp (format "^{\"type\": ?\"%s\", ?\"%s\": ?\"\\(\\(?:[^\"\\\\]\\|\\\\.\\)*\\)\""
+                        (regexp-quote type) (regexp-quote key)))
+        (start 0)
+        value)
+    (while (string-match regexp text start)
+      (setq value (match-string 1 text)
+            start (match-end 0)))
+    (when value
+      (condition-case nil
+          (json-parse-string (concat "\"" value "\""))
+        (error value)))))
 
 (defun agent-shell-anthropic-cli--last-field (text key)
   "Return the last JSON string value of KEY found in TEXT, or nil."
@@ -1436,10 +1701,10 @@ Slash commands are shown as typed, for example \"/review src\"."
                  (agent-shell-anthropic-cli--read-chunk file (- size 65536) size)))
          (first-line (car (split-string head "\n"))))
     (unless (or (zerop size) (string-match-p "\"isSidechain\": ?true" first-line))
-      (let* ((custom (or (agent-shell-anthropic-cli--last-field tail "customTitle")
-                         (agent-shell-anthropic-cli--last-field head "customTitle")
-                         (agent-shell-anthropic-cli--last-field tail "aiTitle")
-                         (agent-shell-anthropic-cli--last-field head "aiTitle")))
+      (let* ((custom (or (agent-shell-anthropic-cli--last-record-field tail "custom-title" "customTitle")
+                         (agent-shell-anthropic-cli--last-record-field head "custom-title" "customTitle")
+                         (agent-shell-anthropic-cli--last-record-field tail "ai-title" "aiTitle")
+                         (agent-shell-anthropic-cli--last-record-field head "ai-title" "aiTitle")))
              (title (or custom
                         (agent-shell-anthropic-cli--last-field tail "lastPrompt")
                         (agent-shell-anthropic-cli--last-field tail "summary")
@@ -1464,12 +1729,18 @@ Slash commands are shown as typed, for example \"/review src\"."
     `((sessions . ,(sort sessions (lambda (a b) (string> (map-elt a 'updatedAt)
                                                          (map-elt b 'updatedAt))))))))
 
-(defun agent-shell-anthropic-cli--transcript-entries (file)
-  "Return the conversation entries of transcript FILE in file order."
+(defun agent-shell-anthropic-cli--transcript-entries (file &optional max-bytes)
+  "Return the conversation entries of transcript FILE in file order.
+With MAX-BYTES, read only that much of the end of FILE."
   (with-temp-buffer
-    (let ((coding-system-for-read 'utf-8))
-      (insert-file-contents file))
-    (goto-char (point-min))
+    (let* ((coding-system-for-read 'utf-8)
+           (size (file-attribute-size (file-attributes file)))
+           (start (if (and max-bytes (> size max-bytes)) (- size max-bytes) 0)))
+      (insert-file-contents file nil start size)
+      (goto-char (point-min))
+      ;; Reading from the middle starts within a line.
+      (unless (zerop start)
+        (forward-line 1)))
     (let (entries)
       (while (not (eobp))
         (let ((end (line-end-position)))
@@ -1611,10 +1882,10 @@ Writes the same `custom-title' entry Claude Code and the SDKs write."
   "Return the name the user gave the session in transcript FILE, or nil."
   (let* ((size (file-attribute-size (file-attributes file)))
          (tail (agent-shell-anthropic-cli--read-chunk file (max 0 (- size 65536)) size)))
-    (or (agent-shell-anthropic-cli--last-field tail "customTitle")
+    (or (agent-shell-anthropic-cli--last-record-field tail "custom-title" "customTitle")
         (and (> size 65536)
-             (agent-shell-anthropic-cli--last-field
-              (agent-shell-anthropic-cli--read-chunk file 0 65536) "customTitle")))))
+             (agent-shell-anthropic-cli--last-record-field
+              (agent-shell-anthropic-cli--read-chunk file 0 65536) "custom-title" "customTitle")))))
 
 (defun agent-shell-anthropic-cli--apply-session-name (client session-id name)
   "Show NAME as SESSION-ID's name in CLIENT's shell, as a confirmed rename does."
@@ -1775,8 +2046,12 @@ BEFORE-SUCCESS, when non-nil, runs just before ON-SUCCESS."
            (map-put! client :commands (map-elt response 'commands))
            (when-let* ((mode (map-elt response 'current_permission_mode)))
              (map-put! client :current-mode-id mode))
-           (when before-success
-             (funcall before-success))
+           (condition-case err
+               (when before-success
+                 (funcall before-success))
+             (error
+              (agent-shell-anthropic-cli--call-error-handlers
+               client (format "Could not replay the session history: %s" (error-message-string err)))))
            (funcall on-success (agent-shell-anthropic-cli--session-response client))
            (when-let* ((commands (map-elt client :commands)))
              (agent-shell-anthropic-cli--dispatch-update
@@ -1813,10 +2088,22 @@ Call ON-SUCCESS with the session response or ON-FAILURE with an error."
                         (agent-shell-anthropic-cli--transcript-file
                          client (map-elt client :fork-source) (map-elt params 'cwd)))))
          ;; Only a load replays history; transcripts can be very large.
-         (entries (and replay file (ignore-errors (agent-shell-anthropic-cli--transcript-entries file))))
+         (entries (and replay file
+                       (ignore-errors (agent-shell-anthropic-cli--transcript-entries
+                                       file agent-shell-anthropic-cli-history-max-bytes))))
+         (omitted (and entries
+                       (> (file-attribute-size (file-attributes file))
+                          agent-shell-anthropic-cli-history-max-bytes)))
          (name (and file (not running)
                     (ignore-errors (agent-shell-anthropic-cli--custom-title file))))
          (restore (lambda ()
+                    (when omitted
+                      (agent-shell-anthropic-cli--dispatch-update
+                       client (agent-shell-anthropic-cli--text-update
+                               "agent_message_chunk"
+                               (format "Earlier history is not shown: the transcript is %d MB. \
+See `agent-shell-anthropic-cli-history-max-bytes'.\n\n"
+                                       (/ (file-attribute-size (file-attributes file)) 1048576)))))
                     (when entries
                       (agent-shell-anthropic-cli--replay-history client entries))))
          (succeed (lambda (response)
@@ -1839,6 +2126,7 @@ Call ON-SUCCESS with the session response or ON-FAILURE with an error."
 Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
   (when sync
     (error "Synchronous requests are not supported by the Claude Code transport"))
+  (agent-shell-anthropic-cli--upgrade client)
   (let* ((params (or (map-elt request :params) '()))
          ;; Like ACP, run callbacks in the requesting buffer: the shell's
          ;; handlers depend on its buffer-local state.

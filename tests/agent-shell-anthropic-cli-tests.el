@@ -199,12 +199,15 @@ session response."
     (agent-shell-anthropic-cli-tests--feed
      client
      '((type . "system") (subtype . "task_notification") (task_id . "a1") (status . "completed"))
-     '((type . "system") (subtype . "task_updated") (task_id . "b1") (patch . ((status . "completed")))))
-    ;; Claude Code now answers the finished tasks on its own.
+     '((type . "system") (subtype . "task_updated") (task_id . "b1") (patch . ((status . "killed")))))
+    (should-not (agent-shell-anthropic-cli-background-work client))
+    ;; Claude Code answers a finished task on its own until it is idle.
+    (agent-shell-anthropic-cli-tests--feed
+     client '((type . "system") (subtype . "session_state_changed") (state . "running")))
     (should (equal (agent-shell-anthropic-cli-background-work client)
                    '("Answering a finished background task")))
     (agent-shell-anthropic-cli-tests--feed
-     client '((type . "result") (subtype . "success") (origin . ((kind . "task-notification")))))
+     client '((type . "system") (subtype . "session_state_changed") (state . "idle")))
     (should-not (agent-shell-anthropic-cli-background-work client))))
 
 (ert-deftest agent-shell-anthropic-cli-accepts-clients-without-new-slots ()
@@ -255,12 +258,17 @@ session response."
   "Tool uses become tool calls with edit diffs, and their results update them."
   (agent-shell-anthropic-cli-tests--with-client
     (agent-shell-anthropic-cli-tests--open client)
+    (agent-shell-anthropic-cli-tests--prompt client)
+    (agent-shell-anthropic-cli-tests--feed
+     client
+     '((type . "stream_event") (event . ((type . "message_start") (message . ((id . "m1"))))))
+     '((type . "stream_event")
+       (event . ((type . "content_block_delta") (delta . ((type . "text_delta") (text . "Already streamed")))))))
     (let ((updates (agent-shell-anthropic-cli-tests--updates client)))
-      (agent-shell-anthropic-cli-tests--prompt client)
       (agent-shell-anthropic-cli-tests--feed
        client
        '((type . "assistant")
-         (message . ((content . [((type . "text") (text . "Already streamed"))
+         (message . ((id . "m1") (content . [((type . "text") (text . "Already streamed"))
                                  ((type . "tool_use") (id . "t1") (name . "Bash")
                                   (input . ((command . "ls") (description . "List files"))))
                                  ((type . "tool_use") (id . "t2") (name . "Edit")
@@ -314,6 +322,117 @@ session response."
             (should (equal (map-nested-elt reply '(response updatedInput args)) '("-f"))))
           (when (nth 1 case)
             (should (eq (map-nested-elt reply '(response interrupt)) t))))))))
+
+(ert-deftest agent-shell-anthropic-cli-permission-withholds-broad-rules ()
+  "No lasting rule is offered or sent when Claude Code or an ask rule forbids it."
+  (dolist (guard '((suppress_always_allow_rule . t)
+                   (matched_ask_rule . ((source . "userSettings") (tool_name . "Bash")))))
+    (agent-shell-anthropic-cli-tests--with-client
+      (agent-shell-anthropic-cli-tests--open client)
+      (let (request)
+        (agent-shell-anthropic-cli-subscribe-to-requests
+         :client client :on-request (lambda (value) (setq request value)))
+        (agent-shell-anthropic-cli-tests--feed
+         client
+         `((type . "control_request") (request_id . "perm-1")
+           (request . ((subtype . "can_use_tool") (tool_name . "Bash") (tool_use_id . "t1")
+                       (input . ((command . "rm -rf build")))
+                       (permission_suggestions . [((type . "addRules") (destination . "localSettings"))])
+                       ,guard))))
+        (should-not (member "allow_always" (mapcar (lambda (option) (map-elt option 'optionId))
+                                                    (map-nested-elt request '(params options)))))
+        (agent-shell-anthropic-cli-send-response
+         :client client
+         :response '((:request-id . "perm-1")
+                     (:result . ((outcome . ((outcome . "selected") (optionId . "allow_always")))))))
+        (should-not (map-nested-elt (agent-shell-anthropic-cli-tests--last-written "control_response")
+                                    '(response response updatedPermissions)))))))
+
+(ert-deftest agent-shell-anthropic-cli-turn-ends-without-result ()
+  "An idle no result owes fails the prompt; an idle owed to a result does not."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((first (agent-shell-anthropic-cli-tests--prompt client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "session_state_changed") (state . "running"))
+       `((type . "result") (subtype . "success") (is_error . :json-false)
+         (user_message_uuids . [,(map-elt (car first) 'uuid)])))
+      (should (eq (car (cadr first)) :success)))
+    (let ((second (agent-shell-anthropic-cli-tests--prompt client)))
+      ;; The first result's trailing idle arrives after the next prompt.
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "session_state_changed") (state . "idle")))
+      (should-not (car (cdr second)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "session_state_changed") (state . "running"))
+       '((type . "system") (subtype . "session_state_changed") (state . "idle")))
+      (should (eq (car (cadr second)) :failure)))))
+
+(ert-deftest agent-shell-anthropic-cli-unnamed-error-waits-for-steer ()
+  "An unnamed error result while a steer awaits its echo does not end the turn."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
+      (cl-letf (((symbol-function 'agent-shell--build-content-blocks)
+                 (lambda (text) `(((type . "text") (text . ,text)))))
+                ((symbol-function 'agent-shell--active-input-accepted) #'ignore))
+        (agent-shell-anthropic-cli-handle-busy-prompt
+         `((:state . ((:client . ,client))) (:prompt . "Steer") (:fallback . ignore))))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "result") (subtype . "error_during_execution") (is_error . t)))
+      (should-not (car (cdr sent))))))
+
+(ert-deftest agent-shell-anthropic-cli-steer-registered-before-write ()
+  "Output handled while a steer is written cannot end the turn the steer joins."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let* ((sent (agent-shell-anthropic-cli-tests--prompt client))
+           (first-uuid (map-elt (car sent) 'uuid))
+           (write (symbol-function 'process-send-string)))
+      (cl-letf (((symbol-function 'agent-shell--build-content-blocks)
+                 (lambda (text) `(((type . "text") (text . ,text)))))
+                ((symbol-function 'process-send-string)
+                 (lambda (process string)
+                   ;; The old cycle's result arrives during the write.
+                   (agent-shell-anthropic-cli-tests--feed
+                    client `((type . "result") (subtype . "success") (is_error . :json-false)
+                             (user_message_uuids . [,first-uuid])))
+                   (funcall write process string))))
+        (should (agent-shell-anthropic-cli-handle-busy-prompt
+                 `((:state . ((:client . ,client))) (:prompt . "Steer") (:fallback . ignore))))
+        (should-not (car (cdr sent)))))))
+
+(ert-deftest agent-shell-anthropic-cli-renders-unstreamed-replies ()
+  "A reply that never streamed is shown from its message, or else its result."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (sent (agent-shell-anthropic-cli-tests--prompt client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "assistant") (message . ((id . "m1") (content . [((type . "text") (text . "Cached"))]))))
+       `((type . "result") (subtype . "success") (is_error . :json-false) (result . "Cached")
+         (user_message_uuids . [,(map-elt (car sent) 'uuid)])))
+      (should (equal (mapcar (lambda (update) (map-nested-elt update '(content text))) (car updates))
+                     '("Cached"))))
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (sent (agent-shell-anthropic-cli-tests--prompt client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client `((type . "result") (subtype . "success") (is_error . :json-false) (result . "Only result")
+                (user_message_uuids . [,(map-elt (car sent) 'uuid)])))
+      (should (member "Only result" (mapcar (lambda (update) (map-nested-elt update '(content text)))
+                                            (car updates)))))))
+
+(ert-deftest agent-shell-anthropic-cli-maps-result-ends ()
+  "Results end turns as the Claude ACP adapter's resultEnd does."
+  (dolist (case '((((subtype . "success") (stop_reason . "refusal")) stop "refusal")
+                  (((subtype . "error_max_turns") (is_error . t) (errors . ("cap"))) error "cap")
+                  (((subtype . "error_max_budget_usd")) stop "max_turn_requests")
+                  (((subtype . "success") (stop_reason . "max_tokens")) stop "max_tokens")
+                  (((subtype . "success") (is_error . t) (result . "boom")) error "boom")))
+    (should (equal (agent-shell-anthropic-cli--result-end (car case)) (cdr case)))))
 
 (ert-deftest agent-shell-anthropic-cli-steering-waits-for-its-result ()
   "A steer is acknowledged on replay and the turn settles only on its own result."
@@ -610,6 +729,12 @@ transcript yet is started under its own ID rather than resumed."
       (should-not (agent-shell-anthropic-cli-tests--last-written "user"))
       (agent-shell-anthropic-cli-tests--reply
        client '((claude_code_version . "2.1.332") (current_permission_mode . "default")))
+      ;; The prompt waits until the restored settings are confirmed.
+      (should-not (agent-shell-anthropic-cli-tests--last-written "user"))
+      (dolist (request-id (hash-table-keys (map-elt client :pending-controls)))
+        (agent-shell-anthropic-cli-tests--feed
+         client `((type . "control_response")
+                  (response . ((subtype . "success") (request_id . ,request-id) (response . ()))))))
       (let ((requests (mapcar (lambda (message) (map-elt message 'request))
                               (seq-filter (lambda (message) (equal (map-elt message 'type) "control_request"))
                                           agent-shell-anthropic-cli-tests--written))))
@@ -620,8 +745,9 @@ transcript yet is started under its own ID rather than resumed."
                      '(((type . "text") (text . "Again"))))))))
 
 (ert-deftest agent-shell-anthropic-cli-cancel-keeps-only-surviving-steers ()
-  "Cancelling asks Claude Code to drop queued steers and resubmits only those."
-  (dolist (case '((nil t) (t nil)))
+  "Cancelling asks Claude Code to drop queued steers; only cancelled ones return.
+A steer neither cancelled nor queued may already run, so it is not resent."
+  (dolist (case '((cancelled t) (queued nil) (unknown nil)))
     (agent-shell-anthropic-cli-tests--with-client
       (agent-shell-anthropic-cli-tests--open client)
       (agent-shell-anthropic-cli-tests--prompt client)
@@ -639,8 +765,27 @@ transcript yet is started under its own ID rather than resumed."
                       t))
           (should-not fallback)
           (agent-shell-anthropic-cli-tests--reply
-           client (if (car case) `((still_queued . [,steer])) '((still_queued . []) (cancelled . []))))
+           client (pcase (car case)
+                    ('cancelled `((still_queued . []) (cancelled . [,steer])))
+                    ('queued `((still_queued . [,steer])))
+                    ('unknown '())))
           (should (eq fallback (cadr case))))))))
+
+(ert-deftest agent-shell-anthropic-cli-cancel-interrupts-before-settling ()
+  "The interrupt is written before the turn settles, so a prompt sent from
+the settled callback is not cancelled with the queue."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let (written-at-settle)
+      (agent-shell-anthropic-cli-send-request
+       :client client
+       :request '((:method . "session/prompt") (:params . ((prompt . (((type . "text") (text . "Hi")))))))
+       :on-success (lambda (_)
+                     (setq written-at-settle
+                           (map-elt (agent-shell-anthropic-cli-tests--last-written) 'type))))
+      (agent-shell-anthropic-cli-send-notification
+       :client client :notification '((:method . "session/cancel")))
+      (should (equal written-at-settle "control_request")))))
 
 (ert-deftest agent-shell-anthropic-cli-autonomous-results-answer-no-prompt ()
   "A background task's result does not end the user's turn."
@@ -721,7 +866,25 @@ transcript yet is started under its own ID rather than resumed."
       (should (equal (map-nested-elt (agent-shell-anthropic-cli-tests--last-written "control_response")
                                      '(response response action))
                      "decline"))
-      (should (= (map-elt client :open-forms) 0)))))
+      (should (= (hash-table-count (map-elt client :pending-forms)) 0)))))
+
+(ert-deftest agent-shell-anthropic-cli-withdrawn-form-is-not-answered ()
+  "An MCP form Claude Code withdraws before it opens is neither shown nor answered."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let (timer-calls asked)
+      (cl-letf (((symbol-function 'run-at-time)
+                 (lambda (_time _repeat function &rest args) (push (cons function args) timer-calls)))
+                ((symbol-function 'read-string) (lambda (&rest _) (setq asked t) "x")))
+        (agent-shell-anthropic-cli-tests--feed
+         client
+         '((type . "control_request") (request_id . "e-1")
+           (request . ((subtype . "elicitation") (mcp_server_name . "docs")
+                       (requested_schema . ((properties . ((name . ((type . "string"))))))))))
+         '((type . "control_cancel_request") (request_id . "e-1")))
+        (dolist (call timer-calls) (apply (car call) (cdr call))))
+      (should-not asked)
+      (should-not (agent-shell-anthropic-cli-tests--last-written "control_response")))))
 
 (ert-deftest agent-shell-anthropic-cli-joins-chunked-output ()
   "A message split across output chunks is handled once it is complete."
@@ -813,6 +976,18 @@ transcript yet is started under its own ID rather than resumed."
                                         (map-elt response 'sessions))
                               'cwd)
                      "/w")))))
+
+(ert-deftest agent-shell-anthropic-cli-load-bounds-history ()
+  "Loading a transcript larger than the limit replays only its end."
+  (agent-shell-anthropic-cli-tests--with-transcripts
+    (agent-shell-anthropic-cli-tests--conversation dir)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (agent-shell-anthropic-cli-history-max-bytes 300))
+      (agent-shell-anthropic-cli-tests--open
+       client nil "session/load" `((sessionId . ,agent-shell-anthropic-cli-tests--session) (cwd . ,project)))
+      (should (string-prefix-p "Earlier history is not shown"
+                               (map-nested-elt (car (car updates)) '(content text))))
+      (should (< (length (car updates)) 4)))))
 
 (ert-deftest agent-shell-anthropic-cli-load-replays-history ()
   "Loading resumes the session and replays its main conversation in order."
