@@ -38,6 +38,12 @@
 (declare-function agent-shell--dwim "agent-shell")
 (declare-function agent-shell--active-input-accepted "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
+(declare-function agent-shell--prompt-content-blocks "agent-shell")
+(declare-function agent-shell--expand-truncated-regions "agent-shell")
+(declare-function agent-shell--permission-pending-p "agent-shell")
+(declare-function agent-shell-elicitation--pending-p "agent-shell-elicitation")
+(declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
+(declare-function shell-maker-busy "shell-maker")
 
 (defcustom agent-shell-antigravity-acp-command
   '("agy" "acp")
@@ -180,64 +186,121 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :busy-prompt-handler #'agent-shell-antigravity--handle-busy-prompt
    :install-instructions "See https://antigravity.google/docs/ide/extensions/acp for installation."))
 
-(defun agent-shell-antigravity--active-prompt (client)
-  "Return CLIENT's newest in-flight `session/prompt' request entry, or nil."
+(defvar agent-shell-antigravity--unconfirmed-steers (make-hash-table :test #'eq :weakness 'key)
+  "Clients with a steer sent but not yet joined to the running turn.")
+
+(defun agent-shell-antigravity--active-prompt (client session-id)
+  "Return CLIENT's newest in-flight `session/prompt' entry for SESSION-ID, or nil."
   (seq-some (lambda (pending)
-              (and (equal (map-nested-elt (cdr pending) '(:request method)) "session/prompt")
-                   (cdr pending)))
+              (let ((request (map-elt (cdr pending) :request)))
+                (and (equal (map-elt request 'method) "session/prompt")
+                     (equal (map-nested-elt request '(params sessionId)) session-id)
+                     (cdr pending))))
             (map-elt client :pending-requests)))
+
+(defun agent-shell-antigravity--detached-p (result)
+  "Return non-nil when RESULT answers a prompt that a newer one took over.
+Antigravity ends such a prompt with `end_turn' and no usage, while a
+turn that really ended reports its usage."
+  (and (equal (map-elt result 'stopReason) "end_turn")
+       (not (map-elt result 'usage))))
+
+(defun agent-shell-antigravity--content-blocks (buffer prompt)
+  "Return ACP content blocks for PROMPT typed in shell BUFFER."
+  (with-current-buffer buffer
+    (condition-case nil
+        (agent-shell--prompt-content-blocks (agent-shell--expand-truncated-regions prompt))
+      (error (agent-shell--build-content-blocks prompt)))))
 
 (defun agent-shell-antigravity--handle-busy-prompt (event)
   "Steer busy-prompt EVENT into Antigravity's running turn.
 
 Antigravity attaches a `session/prompt' sent during a turn to that
-turn: it answers the running prompt at once, and the new one when the
-turn ends.  So the running prompt's callbacks move to the new prompt,
-and the shell stays busy until the turn really ends.  Return non-nil
-when the prompt was sent; it is accepted once the running prompt
-detaches, and queued for the next turn if the agent refuses it."
+turn: it answers the running prompt at once, without usage, and the new
+one when the turn ends.  So the running prompt's callbacks move to the
+new prompt, and the shell stays busy until the turn really ends.
+
+Return non-nil when the prompt was sent.  It is accepted once the
+running prompt detaches or the new one completes.  A refused prompt is
+queued for the next turn, or submitted at once if the turn has ended,
+unless the turn was cancelled.  One steer is in flight at a time, and
+none while a permission or form waits for the user."
   (when-let* ((state (map-elt event :state))
               (client (map-elt state :client))
+              (buffer (map-elt state :buffer))
+              ((buffer-live-p buffer))
               (session-id (map-nested-elt state '(:session :id)))
               (prompt (map-elt event :prompt))
               ((stringp prompt))
+              ((not (string-empty-p (string-trim prompt))))
               (fallback (map-elt event :fallback))
-              (running (agent-shell-antigravity--active-prompt client)))
+              ((not (gethash client agent-shell-antigravity--unconfirmed-steers)))
+              ((not (with-current-buffer buffer
+                      (or (agent-shell--permission-pending-p)
+                          (agent-shell-elicitation--pending-p)))))
+              (running (agent-shell-antigravity--active-prompt client session-id)))
     (let* ((on-success (map-elt running :on-success))
            (on-failure (map-elt running :on-failure))
            (accepted nil)
+           ;; How the running prompt ended, when it did not detach:
+           ;; (success RESULT) or (failure ERROR RAW).
+           (outcome nil)
            (accept (lambda ()
+                     (remhash client agent-shell-antigravity--unconfirmed-steers)
                      (unless accepted
                        (setq accepted t)
                        (agent-shell--active-input-accepted event)
                        (when-let* ((callback (map-elt event :on-success)))
                          (funcall callback)))))
-           (restore (lambda ()
-                      (map-put! running :on-success on-success)
-                      (map-put! running :on-failure on-failure))))
-      ;; The running prompt now ends with the steered one.
-      (map-put! running :on-success (lambda (_result) (funcall accept)))
-      (map-put! running :on-failure (lambda (&rest _) (funcall accept)))
+           (refuse (lambda ()
+                     (remhash client agent-shell-antigravity--unconfirmed-steers)
+                     (unless (and (eq (car outcome) 'success)
+                                  (equal (map-elt (cadr outcome) 'stopReason) "cancelled"))
+                       (funcall fallback)
+                       (when (and (buffer-live-p buffer)
+                                  (not (with-current-buffer buffer (shell-maker-busy))))
+                         (with-current-buffer buffer
+                           (agent-shell--prompt-queue-process-next))))))
+           (finish-running (lambda ()
+                             (pcase outcome
+                               (`(success ,result) (when on-success (funcall on-success result)))
+                               (`(failure ,error ,raw) (when on-failure (funcall on-failure error raw))))))
+           (blocks (agent-shell-antigravity--content-blocks buffer prompt)))
+      (puthash client t agent-shell-antigravity--unconfirmed-steers)
+      ;; The running prompt now ends with the steered one, unless it ended
+      ;; on its own before the steer joined it.
+      (map-put! running :on-success
+                (lambda (result)
+                  (if (agent-shell-antigravity--detached-p result)
+                      (funcall accept)
+                    (setq outcome (list 'success result)))))
+      (map-put! running :on-failure
+                (lambda (error raw) (setq outcome (list 'failure error raw))))
       (condition-case nil
           (progn
             (acp-send-request
              :client client
              :request `((:method . "session/prompt")
                         (:params . ((sessionId . ,session-id)
-                                    (prompt . ,(vconcat (agent-shell--build-content-blocks prompt))))))
-             :buffer (map-elt state :buffer)
+                                    (prompt . ,(vconcat blocks)))))
+             :buffer buffer
              :on-success (lambda (result)
                            (funcall accept)
                            (when on-success (funcall on-success result)))
              :on-failure (lambda (error raw)
-                           (if accepted
-                               (when on-failure (funcall on-failure error raw))
-                             ;; Refused before it joined the turn.
-                             (funcall restore)
-                             (funcall fallback))))
+                           (cond
+                            (accepted (when on-failure (funcall on-failure error raw)))
+                            ;; The running prompt ended first: report how.
+                            (outcome (funcall finish-running) (funcall refuse))
+                            ;; Still running: it keeps its own callbacks.
+                            (t (map-put! running :on-success on-success)
+                               (map-put! running :on-failure on-failure)
+                               (funcall refuse)))))
             t)
         (error
-         (funcall restore)
+         (remhash client agent-shell-antigravity--unconfirmed-steers)
+         (map-put! running :on-success on-success)
+         (map-put! running :on-failure on-failure)
          nil)))))
 
 (defun agent-shell-antigravity--authenticate-request ()
@@ -280,18 +343,45 @@ Method resolution follows `agent-shell-antigravity-authentication'."
   (agent-shell--dwim :config (agent-shell-antigravity-make-agent-config)
                      :new-shell t))
 
+(defun agent-shell-antigravity--system-prompt-to-meta (request)
+  "Return session REQUEST with its `systemPrompt' moved where Antigravity reads it.
+Antigravity appends `_meta.antigravity.systemPrompt.append' to its own
+system prompt rather than taking the standard `systemPrompt' param."
+  (let ((params (map-elt request :params)))
+    (if-let* (((member (map-elt request :method) '("session/new" "session/load" "session/resume")))
+              (system-prompt (map-elt params 'systemPrompt))
+              (text (mapconcat (lambda (block) (or (map-elt block 'text) ""))
+                               (map-elt system-prompt 'content) "\n\n")))
+        (let* ((meta (map-elt params '_meta))
+               (antigravity (map-elt meta 'antigravity)))
+          (map-insert request :params
+                      (map-insert (map-delete (copy-alist params) 'systemPrompt)
+                                  '_meta
+                                  (map-insert (copy-alist meta) 'antigravity
+                                              (map-insert (copy-alist antigravity) 'systemPrompt
+                                                          `((append . ,text)))))))
+      request)))
+
 (cl-defun agent-shell-antigravity-make-client (&key buffer)
   "Create an Antigravity ACP client with BUFFER as context.
 
 Uses `agent-shell-antigravity-authentication' for authentication configuration."
   (unless buffer
     (error "Missing required argument: :buffer"))
-  (agent-shell--make-acp-client :command (car agent-shell-antigravity-acp-command)
-                                :command-params (cdr agent-shell-antigravity-acp-command)
-                                :environment-variables (append (when-let* ((api-key (agent-shell-antigravity-key)))
-                                                                 (list (format "GEMINI_API_KEY=%s" api-key)))
-                                                               agent-shell-antigravity-environment)
-                                :context-buffer buffer))
+  (let* ((client (agent-shell--make-acp-client :command (car agent-shell-antigravity-acp-command)
+					       :command-params (cdr agent-shell-antigravity-acp-command)
+					       :environment-variables (append (when-let* ((api-key (agent-shell-antigravity-key)))
+										(list (format "GEMINI_API_KEY=%s" api-key)))
+									      agent-shell-antigravity-environment)
+					       :context-buffer buffer))
+         (decorator (map-elt client :outgoing-request-decorator)))
+    ;; Antigravity takes the system prompt in `_meta', composed with any
+    ;; decorator the user configured.
+    (map-put! client :outgoing-request-decorator
+              (lambda (request)
+                (agent-shell-antigravity--system-prompt-to-meta
+                 (if decorator (funcall decorator request) request))))
+    client))
 
 (defun agent-shell-antigravity--welcome-message (config)
   "Return Antigravity ASCII art using `shell-maker' CONFIG."

@@ -283,15 +283,17 @@ Returns nil for an ordinary field.  See
                                agent-shell-elicitation--custom-answer-meta-key
                                'questionId)))
 
-(defun agent-shell-elicitation--custom-suffix-parent (key)
-  "Return the select key KEY names as a `<key>_custom' companion, or nil.
+(defun agent-shell-elicitation--custom-suffix-parent (key &optional antigravity)
+  "Return the select key named by the companion KEY, or nil.
+Use Antigravity's `_other' suffix when ANTIGRAVITY is non-nil.
 
 For example:
 
   (agent-shell-elicitation--custom-suffix-parent \"question_0_custom\")
   => \"question_0\""
-  (when (and (stringp key) (string-suffix-p "_custom" key))
-    (string-remove-suffix "_custom" key)))
+  (let ((suffix (if antigravity "_other" "_custom")))
+    (when (and (stringp key) (string-suffix-p suffix key))
+      (string-remove-suffix suffix key))))
 
 (defun agent-shell-elicitation--link-custom-answers (fields &optional infer-by-name)
   "Fold each free-text companion in FIELDS into the select it answers for.
@@ -304,7 +306,8 @@ decides how a pick and typed text combine.
 
 A companion is found by its `_meta' marker (see
 `agent-shell-elicitation--custom-answer-meta-key') or, with
-INFER-BY-NAME, by name: a text field keyed `<key>_custom' answers for
+INFER-BY-NAME, by name: a text field keyed `<key>_custom' (or
+`<key>_other' when INFER-BY-NAME is `antigravity') answers for
 the select keyed `<key>'.  claude-agent-acp names its \"Other\" fields
 that way but only sends the marker to JetBrains AIR.  Pass INFER-BY-NAME
 only for forms known to come from an ask-the-user tool, where that
@@ -324,7 +327,8 @@ For example, given a select `question_0' and a companion naming it:
                               (parent-key (or (map-elt field :custom-answer-for)
                                               (when infer-by-name
                                                 (agent-shell-elicitation--custom-suffix-parent
-                                                 (map-elt field :key)))))
+                                                 (map-elt field :key)
+                                                 (eq infer-by-name 'antigravity)))))
                               (parent (seq-find (lambda (each)
                                                   (equal (map-elt each :key) parent-key))
                                                 fields))
@@ -1300,8 +1304,10 @@ would claim a capability we do not have."
          (question (map-nested-elt acp-request '(params message)))
          (fields (agent-shell-elicitation--parse-schema
                   :requested-schema (map-nested-elt acp-request '(params requestedSchema))
-                  :infer-custom-by-name (agent-shell-elicitation--ask-tool-call-p
-                                         state tool-call-id))))
+                  :infer-custom-by-name
+                  (if (eq (map-nested-elt state '(:agent-config :identifier)) 'antigravity)
+                      'antigravity
+                    (agent-shell-elicitation--ask-tool-call-p state tool-call-id)))))
     (agent-shell-elicitation--put
      state request-id
      (list (cons :id request-id)

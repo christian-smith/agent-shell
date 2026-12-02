@@ -8487,13 +8487,24 @@ DATA is an optional alist of event-specific data."
 
 (defun agent-shell--active-input-accepted (event)
   "Emit accepted active-turn input from adapter EVENT.
-EVENT carries :state, :prompt, and an optional :source for task ownership."
+EVENT carries :state, :prompt, and an optional :source for task ownership.
+A steered prompt is shown in the shell and transcript, since no agent
+echoes it back; an answer to an agent's question is not a prompt."
   (when-let* ((state (map-elt event :state))
               (buffer (map-elt state :buffer))
               ((buffer-live-p buffer)))
     (with-current-buffer buffer
       (when (derived-mode-p 'agent-shell-mode)
         (let ((agent-shell--state state))
+          ;; Display must not stop the acknowledgement below.
+          (when (and (stringp (map-elt event :prompt))
+                     (not (eq (map-elt event :source) 'codex-question))
+                     (numberp (map-elt state :chunked-group-count)))
+            (condition-case err
+                (agent-shell-experimental--render-steered-prompt
+                 :state state :prompt (map-elt event :prompt))
+              (error (message "Could not show the steered prompt: %s"
+                              (error-message-string err)))))
           (agent-shell--emit-event
            :event 'input-submitted
            :data `((:prompt . ,(map-elt event :prompt))
@@ -8690,9 +8701,14 @@ Must provide ON-INITIATED (lambda ())."
                                     (assq 'title acp-session-capabilities)
                                     t))
                      (map-put! agent-shell--state :supports-system-prompt
-                               (and (listp acp-session-capabilities)
-                                    (assq 'systemPrompt acp-session-capabilities)
-                                    t)))
+                               (or (and (listp acp-session-capabilities)
+                                        (assq 'systemPrompt acp-session-capabilities)
+                                        t)
+                                   ;; Antigravity takes it in `_meta' instead.
+                                   (and (map-nested-elt acp-response
+                                                        '(agentCapabilities _meta antigravity
+                                                                            systemPrompt append))
+                                        t))))
                    (when-let* ((warning (agent-shell--ignored-system-prompt-warning)))
                      (message "%s" warning))
                    ;; Save prompt capabilities from agent, converting to internal symbols
