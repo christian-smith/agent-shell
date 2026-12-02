@@ -64,7 +64,7 @@
             (should (eq (agent-shell-status) 'ready))
             (kill-buffer question)
             (map-put! agent-shell--state :init-finished t)
-            (should (eq (agent-shell-status-display--status) 'ready)))
+            (should (eq (agent-shell-status-display--status) 'seen)))
         (when (buffer-live-p question) (kill-buffer question))))))
 
 (ert-deftest agent-shell-status-display-permissions-forms-and-failures ()
@@ -84,7 +84,7 @@
       (should (eq (agent-shell-status-display--status) 'input))
       (map-put! agent-shell--state :elicitations nil)
       (agent-shell-status-display--on-event '((:event . input-submitted)))
-      (should (eq (agent-shell-status-display--status) 'ready))
+      (should (eq (agent-shell-status-display--status) 'seen))
       (agent-shell-status-display--on-event '((:event . turn-complete) (:data . ((:stop-reason . "refusal")))))
       (should (eq (agent-shell-status-display--status) 'failed))
       (dolist (reason '("end_turn" "cancelled"))
@@ -104,7 +104,7 @@
                          (cons :task-followup nil))))
       (map-put! agent-shell--state :init-finished t)
       (map-put! agent-shell--state :client client)
-      (should (eq (agent-shell-status-display--status) 'ready))
+      (should (eq (agent-shell-status-display--status) 'seen))
       (puthash "a1" "Review" (map-elt client :background-tasks))
       (should (eq (agent-shell-status-display--status) 'waiting))
       (should (eq (get-text-property 0 'face (agent-shell-status-display--name))
@@ -134,6 +134,44 @@
       (agent-shell-codex-app-server--track-agent-item
        client '((type . "collabAgentToolCall") (tool . "wait") (id . "w1")) nil)
       (should (eq (agent-shell-status-display--status) 'active)))))
+
+(ert-deftest agent-shell-status-display-unread-turns ()
+  "A turn ended out of sight stays unread until its shell is selected or used."
+  (let ((shell (generate-new-buffer "*status-unread*")))
+    (unwind-protect
+        (with-current-buffer shell
+          (setq major-mode 'agent-shell-mode)
+          (setq-local agent-shell--state (agent-shell--make-state :buffer shell))
+          (setq-local shell-maker--config (make-shell-maker-config :name "agent"))
+          (setq-local shell-maker--busy nil)
+          (map-put! agent-shell--state :init-finished t)
+          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&rest _) t)))
+            (should (eq (agent-shell-status-display--status) 'seen))
+            ;; The turn ends while another buffer is selected.
+            (agent-shell-status-display--on-event
+             '((:event . turn-complete) (:data . ((:stop-reason . "end_turn")))))
+            (should (eq (agent-shell-status-display--status) 'ready))
+            (should (eq (get-text-property 0 'face (agent-shell-status-display--name))
+                        'agent-shell-status-ready))
+            ;; Using another window leaves it unread.
+            (agent-shell-status-display--mark-read)
+            (should (eq (agent-shell-status-display--status) 'ready))
+            ;; Selecting the shell marks it seen.
+            (save-window-excursion
+              (switch-to-buffer shell)
+              (agent-shell-status-display--mark-read))
+            (should (eq (agent-shell-status-display--status) 'seen))
+            ;; A turn that ends while the user works in the shell is seen at once.
+            (save-window-excursion
+              (switch-to-buffer shell)
+              (agent-shell-status-display--on-event
+               '((:event . turn-complete) (:data . ((:stop-reason . "end_turn")))))
+              (should (eq (agent-shell-status-display--status) 'seen)))
+            ;; Background work ending out of sight counts as a turn ending.
+            (agent-shell-status-display--note-status 'waiting)
+            (should (eq (agent-shell-status-display--note-status 'seen) 'ready))
+            (should (eq (agent-shell-status-display--status) 'ready))))
+      (kill-buffer shell))))
 
 (ert-deftest agent-shell-status-display-does-not-rename-custom-names ()
   "Only the default Codex Agent prefix is shortened in the displayed label."

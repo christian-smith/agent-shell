@@ -20,6 +20,7 @@
 (declare-function agent-shell-elicitation-jump-to-latest-form "agent-shell-elicitation")
 (declare-function agent-shell-jump-to-latest-permission-button-row "agent-shell")
 (declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
+(declare-function agent-shell-viewport--shell-buffer "agent-shell-viewport")
 (declare-function agent-shell-anthropic-cli-background-work "agent-shell-anthropic-cli")
 (declare-function agent-shell-anthropic-cli-client-p "agent-shell-anthropic-cli")
 (declare-function agent-shell-codex-app-server-background-work "agent-shell-codex-app-server")
@@ -49,11 +50,32 @@ select a different window.  Existing draft cursor positions are preserved."
   "Agent name while the agent is working."
   :group 'agent-shell-faces)
 
+(defcustom agent-shell-status-display-read-idle-seconds 30
+  "Seconds without input after which a selected shell no longer counts as read.
+A turn that ends in the selected window of a focused frame is seen at
+once if Emacs was used within this many seconds; otherwise its shell
+stays unread until its window is selected or used."
+  :type 'number
+  :group 'agent-shell)
+
+(defvar-local agent-shell-status-display--unread nil
+  "Non-nil when this shell's last turn ended unseen.")
+
+(defvar-local agent-shell-status-display--last-status nil
+  "Display state the mode line last showed, to notice work ending.")
+
+(defface agent-shell-status-seen
+  '((((class color) (background dark)) :foreground "#8fbc8f")
+    (((class color) (background light)) :foreground "#2e7d32")
+    (t :inherit mode-line-buffer-id))
+  "Agent name when the shell is ready and its last turn has been seen."
+  :group 'agent-shell-faces)
+
 (defface agent-shell-status-ready
   '((((class color) (background dark)) :foreground "white" :background "#165b33")
     (((class color) (background light)) :foreground "white" :background "#006b35")
     (t :inherit mode-line-buffer-id))
-  "Agent name when the shell is ready for input."
+  "Agent name when a turn ended that has not been seen yet."
   :group 'agent-shell-faces)
 
 (defface agent-shell-status-waiting
@@ -113,17 +135,20 @@ background tasks do not, while Codex waiting for its agents does."
    ((shell-maker-busy) (if (agent-shell-status-display--waiting t) 'waiting 'active))
    ((agent-shell-status-display--waiting) 'waiting)
    ((map-elt agent-shell--state :status-display-failed) 'failed)
-   ((map-elt agent-shell--state :init-finished) 'ready)
+   ((map-elt agent-shell--state :init-finished)
+    (if agent-shell-status-display--unread 'ready 'seen))
    (t 'active)))
 
 (defun agent-shell-status-display--name ()
   "Return the color-only mode-line name, without renaming the buffer.
 For example, display `Codex Agent @ app' as `Codex @ app'."
   (let* ((name (buffer-name))
-         (status (agent-shell-status-display--status))
+         (status (agent-shell-status-display--note-status
+                  (agent-shell-status-display--status)))
          (face (pcase status
                  ('active 'agent-shell-status-active)
                  ('ready 'agent-shell-status-ready)
+                 ('seen 'agent-shell-status-seen)
                  ('waiting 'agent-shell-status-waiting)
                  ('input 'agent-shell-status-input)
                  ('failed 'agent-shell-status-failed))))
@@ -133,9 +158,68 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
                 'help-echo (if-let* ((work (and (eq status 'waiting)
                                                 (agent-shell-status-display--waiting (shell-maker-busy)))))
                                (concat "Background work:\n- " (string-join work "\n- "))
-                             "Jump to the pending question or input prompt")
+                             (if (eq status 'ready)
+                                 "Turn ended and not seen yet; select the shell to mark it seen"
+                               "Jump to the pending question or input prompt"))
                 'mouse-face 'mode-line-highlight
                 'local-map agent-shell-status-display--name-map)))
+
+(defun agent-shell-status-display--shell-of (buffer)
+  "Return the shell BUFFER shows: itself, or the shell of its viewport."
+  (cond ((not (buffer-live-p buffer)) nil)
+        ((buffer-local-value 'agent-shell-status-display--unread buffer) buffer)
+        ((fboundp 'agent-shell-viewport--shell-buffer)
+         (agent-shell-viewport--shell-buffer buffer))))
+
+(defun agent-shell-status-display--being-read-p ()
+  "Return non-nil when the user is looking at the current shell right now.
+That is its window, or its viewport's, is selected in a focused frame
+and Emacs was used within `agent-shell-status-display-read-idle-seconds'."
+  (let* ((window (selected-window))
+         (shown (window-buffer window))
+         (idle (current-idle-time)))
+    (and (or (eq shown (current-buffer))
+             (and (fboundp 'agent-shell-viewport--shell-buffer)
+                  (eq (agent-shell-viewport--shell-buffer shown) (current-buffer))))
+         (frame-focus-state (window-frame window))
+         (or (null idle) (< (float-time idle) agent-shell-status-display-read-idle-seconds)))))
+
+(defun agent-shell-status-display--mark-unread ()
+  "Mark the current shell's ended turn unseen unless the user is reading it."
+  (setq agent-shell-status-display--unread
+        (not (agent-shell-status-display--being-read-p)))
+  (force-mode-line-update t))
+
+(defun agent-shell-status-display--mark-read (&rest _)
+  "Mark the shell in the selected window seen, if it had an unseen turn."
+  (when-let* ((window (selected-window))
+              ((frame-focus-state (window-frame window)))
+              (shell (agent-shell-status-display--shell-of (window-buffer window)))
+              ((buffer-local-value 'agent-shell-status-display--unread shell)))
+    (with-current-buffer shell
+      (setq agent-shell-status-display--unread nil))
+    (force-mode-line-update t)))
+
+(defun agent-shell-status-display--note-status (status)
+  "Return STATUS, marking the shell unread when its background work ended.
+An agent's own work after a turn ends without a turn of its own, so the
+end of waiting counts as a turn ending."
+  (let ((previous agent-shell-status-display--last-status))
+    (setq agent-shell-status-display--last-status status)
+    (if (and (eq previous 'waiting) (eq status 'seen)
+             (not (agent-shell-status-display--being-read-p)))
+        (progn (setq agent-shell-status-display--unread t)
+               (setq agent-shell-status-display--last-status 'ready)
+               'ready)
+      status)))
+
+(defun agent-shell-status-display--install-read-tracking ()
+  "Install the global hooks that notice a shell being read."
+  (add-hook 'post-command-hook #'agent-shell-status-display--mark-read)
+  (add-hook 'window-selection-change-functions #'agent-shell-status-display--mark-read)
+  (unless (advice-function-member-p #'agent-shell-status-display--mark-read
+                                    after-focus-change-function)
+    (add-function :after after-focus-change-function #'agent-shell-status-display--mark-read)))
 
 (defun agent-shell-status-display--click (event)
   "Jump to the question or prompt in the window clicked by EVENT."
@@ -162,9 +246,14 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
 (defun agent-shell-status-display--on-event (event)
   "Update display-only failure state after shell EVENT."
   (pcase (map-elt event :event)
-    ('input-submitted (agent-shell-status-display--put :status-display-failed nil))
-    ('turn-failed (agent-shell-status-display--put :status-display-failed t))
+    ('input-submitted
+     (setq agent-shell-status-display--unread nil)
+     (agent-shell-status-display--put :status-display-failed nil))
+    ('turn-failed
+     (agent-shell-status-display--mark-unread)
+     (agent-shell-status-display--put :status-display-failed t))
     ('turn-complete
+     (agent-shell-status-display--mark-unread)
      (agent-shell-status-display--put
       :status-display-failed
       (not (member (map-nested-elt event '(:data :stop-reason))
@@ -178,6 +267,7 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
   "Install display-only status without changing shell identity or events."
   (setq-local mode-line-buffer-identification
               '((:eval (agent-shell-status-display--name))))
+  (agent-shell-status-display--install-read-tracking)
   (unless (map-elt agent-shell--state :status-display-subscription)
     (map-put! agent-shell--state :status-display-subscription
               (agent-shell-subscribe-to :shell-buffer (current-buffer)
