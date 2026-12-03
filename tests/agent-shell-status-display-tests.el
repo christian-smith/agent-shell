@@ -173,6 +173,34 @@
             (should (eq (agent-shell-status-display--status) 'ready))))
       (kill-buffer shell))))
 
+(ert-deftest agent-shell-status-display-overview-and-waiting-label ()
+  "The overview lists shells most urgent first, and waiting is spelled out."
+  (let ((idle (generate-new-buffer "*status-idle*"))
+        (waiting (generate-new-buffer "*status-waiting*")))
+    (unwind-protect
+        (progn
+          (dolist (buffer (list idle waiting))
+            (with-current-buffer buffer
+              (setq major-mode 'agent-shell-mode)
+              (setq-local agent-shell--state (agent-shell--make-state :buffer buffer))
+              (setq-local shell-maker--config (make-shell-maker-config :name "agent"))
+              (setq-local shell-maker--busy nil)
+              (map-put! agent-shell--state :init-finished t)))
+          (with-current-buffer waiting
+            (map-put! agent-shell--state :agent-config
+                      (list (cons :background-work-function
+                                  (lambda (_state _busy) '("Watch r32")))))
+            (should (string-suffix-p " [waiting 1]"
+                                     (substring-no-properties (agent-shell-status-display--name)))))
+          (cl-letf (((symbol-function 'agent-shell-buffers) (lambda () (list idle waiting))))
+            (let ((entries (agent-shell-status-display--overview-entries)))
+              (should (equal (mapcar #'car entries) (list waiting idle)))
+              (should (equal (substring-no-properties (aref (cadr (car entries)) 1)) "waiting"))
+              (should (equal (aref (cadr (car entries)) 3) "Watch r32"))
+              (should (equal (substring-no-properties (aref (cadr (cadr entries)) 1)) "idle")))))
+      (kill-buffer idle)
+      (kill-buffer waiting))))
+
 (ert-deftest agent-shell-status-display-does-not-rename-custom-names ()
   "Only the default Codex Agent prefix is shortened in the displayed label."
   (with-temp-buffer

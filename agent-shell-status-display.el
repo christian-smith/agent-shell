@@ -12,6 +12,7 @@
 (require 'seq)
 (require 'shell-maker)
 (require 'agent-shell-faces)
+(require 'tabulated-list)
 
 (defvar agent-shell--state)
 (declare-function agent-shell-subscribe-to "agent-shell")
@@ -21,6 +22,7 @@
 (declare-function agent-shell-jump-to-latest-permission-button-row "agent-shell")
 (declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
 (declare-function agent-shell-viewport--shell-buffer "agent-shell-viewport")
+(declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell-anthropic-cli-background-work "agent-shell-anthropic-cli")
 (declare-function agent-shell-anthropic-cli-client-p "agent-shell-anthropic-cli")
 (declare-function agent-shell-codex-app-server-background-work "agent-shell-codex-app-server")
@@ -63,6 +65,9 @@ stays unread until its window is selected or used."
 
 (defvar-local agent-shell-status-display--last-status nil
   "Display state the mode line last showed, to notice work ending.")
+
+(defvar-local agent-shell-status-display--since nil
+  "Time the shell entered its current display state.")
 
 (defface agent-shell-status-seen
   '((((class color) (background dark)) :foreground "#8fbc8f")
@@ -114,11 +119,11 @@ during a turn that waits for its agents."
   "Return descriptions of work the agent waits on, or nil.
 When BUSY, only work that blocks the running turn counts: Claude's
 background tasks do not, while Codex waiting for its agents does."
-  (when-let* ((client (map-elt agent-shell--state :client)))
+  (let ((function (map-nested-elt agent-shell--state '(:agent-config :background-work-function)))
+        (client (map-elt agent-shell--state :client)))
     (cond
-     ((functionp (map-nested-elt agent-shell--state '(:agent-config :background-work-function)))
-      (funcall (map-nested-elt agent-shell--state '(:agent-config :background-work-function))
-               agent-shell--state busy))
+     ((functionp function) (funcall function agent-shell--state busy))
+     ((null client) nil)
      ((and (fboundp 'agent-shell-anthropic-cli-client-p)
            (agent-shell-anthropic-cli-client-p client))
       (unless busy (agent-shell-anthropic-cli-background-work client)))
@@ -154,15 +159,20 @@ For example, display `Codex Agent @ app' as `Codex @ app'."
                  ('failed 'agent-shell-status-failed))))
     (when (string-match "\\`Codex Agent\\( @.*\\|<[0-9]+>\\|\\)\\'" name)
       (setq name (concat "Codex" (match-string 1 name))))
-    (propertize (replace-regexp-in-string "%" "%%" name t t) 'face face
-                'help-echo (if-let* ((work (and (eq status 'waiting)
-                                                (agent-shell-status-display--waiting (shell-maker-busy)))))
-                               (concat "Background work:\n- " (string-join work "\n- "))
-                             (if (eq status 'ready)
-                                 "Turn ended and not seen yet; select the shell to mark it seen"
-                               "Jump to the pending question or input prompt"))
-                'mouse-face 'mode-line-highlight
-                'local-map agent-shell-status-display--name-map)))
+    (let ((work (and (eq status 'waiting)
+                     (agent-shell-status-display--waiting (shell-maker-busy)))))
+      (concat
+       (propertize (replace-regexp-in-string "%" "%%" name t t) 'face face
+                   'help-echo (cond
+                               (work (concat "Background work:\n- " (string-join work "\n- ")))
+                               ((eq status 'ready)
+                                "Turn ended and not seen yet; select the shell to mark it seen")
+                               (t "Jump to the pending question or input prompt"))
+                   'mouse-face 'mode-line-highlight
+                   'local-map agent-shell-status-display--name-map)
+       ;; Spelled out, so waiting reads without knowing the colors.
+       (when work
+         (format " [waiting %d]" (length work)))))))
 
 (defun agent-shell-status-display--shell-of (buffer)
   "Return the shell BUFFER shows: itself, or the shell of its viewport."
@@ -205,6 +215,8 @@ and Emacs was used within `agent-shell-status-display-read-idle-seconds'."
 An agent's own work after a turn ends without a turn of its own, so the
 end of waiting counts as a turn ending."
   (let ((previous agent-shell-status-display--last-status))
+    (unless (eq previous status)
+      (setq agent-shell-status-display--since (current-time)))
     (setq agent-shell-status-display--last-status status)
     (if (and (eq previous 'waiting) (eq status 'seen)
              (not (agent-shell-status-display--being-read-p)))
@@ -261,6 +273,9 @@ end of waiting counts as a turn ending."
   (when (memq (map-elt event :event)
               '(input-submitted turn-complete turn-failed permission-request
                 permission-response elicitation-request elicitation-response init-finished))
+    ;; Hidden shells redisplay no mode line, so note the change here.
+    (ignore-errors
+      (agent-shell-status-display--note-status (agent-shell-status-display--status)))
     (force-mode-line-update)))
 
 (defun agent-shell-status-display--setup ()
@@ -318,6 +333,89 @@ Keep destinations outside the original buffer restriction inaccessible."
               (when (<= minimum destination maximum)
                 (set-window-point window destination)
                 (with-selected-window window (recenter -1))))))))))
+
+(defconst agent-shell-status-display--labels
+  '((input . "needs input") (failed . "failed") (ready . "finished, unseen")
+    (waiting . "waiting") (active . "working") (seen . "idle"))
+  "Overview label of each display state, most urgent first.")
+
+(defun agent-shell-status-display--age (time)
+  "Return how long ago TIME was, briefly, for example \"12m\"."
+  (if (null time)
+      ""
+    (let ((seconds (float-time (time-subtract nil time))))
+      (cond ((< seconds 60) (format "%ds" seconds))
+            ((< seconds 3600) (format "%dm" (/ seconds 60)))
+            ((< seconds 86400) (format "%dh" (/ seconds 3600)))
+            (t (format "%dd" (/ seconds 86400)))))))
+
+(defun agent-shell-status-display--overview-entries ()
+  "Return `tabulated-list-entries' for every agent shell, most urgent first."
+  (let ((rank (lambda (status)
+                (or (seq-position (mapcar #'car agent-shell-status-display--labels) status) 99)))
+        rows)
+    (dolist (buffer (agent-shell-buffers))
+      (with-current-buffer buffer
+        (when-let* ((status (ignore-errors
+                              (agent-shell-status-display--note-status
+                               (agent-shell-status-display--status)))))
+          (let ((face (intern (format "agent-shell-status-%s" status)))
+                (details (pcase status
+                           ('waiting (string-join (agent-shell-status-display--waiting
+                                                   (shell-maker-busy))
+                                                  "; "))
+                           ('input "question, approval or form")
+                           (_ ""))))
+            (push (list buffer
+                        (vector (buffer-name)
+                                (propertize (alist-get status agent-shell-status-display--labels)
+                                            'face face)
+                                (agent-shell-status-display--age agent-shell-status-display--since)
+                                (or details ""))
+                        (funcall rank status)
+                        agent-shell-status-display--since)
+                  rows)))))
+    (mapcar (lambda (row) (list (nth 0 row) (nth 1 row)))
+            (sort rows (lambda (a b)
+                         (if (= (nth 2 a) (nth 2 b))
+                             (time-less-p (or (nth 3 b) 0) (or (nth 3 a) 0))
+                           (< (nth 2 a) (nth 2 b))))))))
+
+(defvar agent-shell-status-overview-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map tabulated-list-mode-map)
+    (define-key map (kbd "RET") #'agent-shell-status-overview-visit)
+    map)
+  "Keymap for `agent-shell-status-overview-mode'.")
+
+(define-derived-mode agent-shell-status-overview-mode tabulated-list-mode "Agent Status"
+  "List agent shells by what they need: input, review, waiting or nothing."
+  (setq tabulated-list-format [("Shell" 40 t) ("State" 17 t) ("For" 5 nil) ("Details" 0 nil)]
+        tabulated-list-padding 1)
+  (add-hook 'tabulated-list-revert-hook
+            (lambda () (setq tabulated-list-entries (agent-shell-status-display--overview-entries)))
+            nil t)
+  (tabulated-list-init-header))
+
+(defun agent-shell-status-overview-visit ()
+  "Visit the agent shell on this line."
+  (interactive)
+  (when-let* ((buffer (tabulated-list-get-id))
+              ((buffer-live-p buffer)))
+    (pop-to-buffer buffer)))
+
+;;;###autoload
+(defun agent-shell-status-overview ()
+  "Show every agent shell with its state, how long it has been so, and why.
+Shells needing input come first, then failed and unseen finished
+turns, then those waiting on background work, working, and idle."
+  (interactive)
+  (let ((buffer (get-buffer-create "*Agent Shell Status*")))
+    (with-current-buffer buffer
+      (agent-shell-status-overview-mode)
+      (setq tabulated-list-entries (agent-shell-status-display--overview-entries))
+      (tabulated-list-print))
+    (pop-to-buffer buffer)))
 
 (provide 'agent-shell-status-display)
 
