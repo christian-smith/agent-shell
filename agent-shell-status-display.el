@@ -398,15 +398,15 @@ Keep destinations outside the original buffer restriction inaccessible."
   (tabulated-list-init-header))
 
 (defun agent-shell-status-overview-visit ()
-  "Visit the agent shell on this line."
+  "Visit the agent shell on this line in the overview's window."
   (interactive)
   (when-let* ((buffer (tabulated-list-get-id))
               ((buffer-live-p buffer)))
-    (pop-to-buffer buffer)))
+    (pop-to-buffer-same-window buffer)))
 
 ;;;###autoload
 (defun agent-shell-status-overview ()
-  "Show every agent shell with its state, how long it has been so, and why.
+  "Show every agent shell in the selected window: state, for how long, and why.
 Shells needing input come first, then failed and unseen finished
 turns, then those waiting on background work, working, and idle."
   (interactive)
@@ -415,7 +415,7 @@ turns, then those waiting on background work, working, and idle."
       (agent-shell-status-overview-mode)
       (setq tabulated-list-entries (agent-shell-status-display--overview-entries))
       (tabulated-list-print))
-    (pop-to-buffer buffer)))
+    (pop-to-buffer-same-window buffer)))
 
 (provide 'agent-shell-status-display)
 
