@@ -161,6 +161,8 @@ in.  The process starts when a session is created or resumed."
         (cons :pending-prompt nil)
         (cons :steers (make-hash-table :test #'equal))
         (cons :background-tasks (make-hash-table :test #'equal))
+        (cons :foreground-tasks (make-hash-table :test #'equal))
+        (cons :task-level nil)
         (cons :session-state nil)
         (cons :owed-idles 0)
         (cons :streamed-messages nil)
@@ -291,6 +293,8 @@ on the shell's buffer-local state."
   (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
   (agent-shell-anthropic-cli--ensure-slot client :pending-forms (make-hash-table :test #'equal))
   (agent-shell-anthropic-cli--ensure-slot client :background-tasks (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :foreground-tasks (make-hash-table :test #'equal))
+  (agent-shell-anthropic-cli--ensure-slot client :task-level nil)
   (agent-shell-anthropic-cli--ensure-slot client :session-state nil)
   (agent-shell-anthropic-cli--ensure-slot client :owed-idles 0)
   (agent-shell-anthropic-cli--ensure-slot client :streamed-messages nil)
@@ -390,6 +394,9 @@ An exit of a process CLIENT already replaced is ignored."
         (clrhash (map-elt client :steers))
         ;; Background tasks end with their process.
         (clrhash (agent-shell-anthropic-cli--background-tasks client))
+        (clrhash (map-elt client :foreground-tasks))
+        ;; The task level is per process; a new one starts empty.
+        (map-put! client :task-level nil)
         (agent-shell-anthropic-cli--background-changed client)
         ;; Stderr has its own pipe and may still hold the exit reason.
         (when-let* ((buffer (map-elt client :stderr-buffer))
@@ -511,17 +518,37 @@ An exit of a process CLIENT already replaced is ignored."
      (agent-shell-anthropic-cli--call-error-handlers client "Claude Code compacted the conversation"))
     ("session_state_changed"
      (agent-shell-anthropic-cli--handle-session-state client (map-elt message 'state)))
+    ;; The full set of live background tasks, replacing the last one.
+    ;; Once Claude Code sends it, task events no longer decide the set.
+    ("background_tasks_changed"
+     (let ((tasks (agent-shell-anthropic-cli--background-tasks client)))
+       (map-put! client :task-level t)
+       (clrhash tasks)
+       (dolist (task (map-elt message 'tasks))
+         (unless (map-elt task 'ambient)
+           (puthash (map-elt task 'task_id) (agent-shell-anthropic-cli--task-description task) tasks)))
+       (agent-shell-anthropic-cli--background-changed client)))
     ("task_started"
-     (puthash (map-elt message 'task_id)
-              (or (map-elt message 'description) (map-elt message 'subagent_type)
-                  (map-elt message 'task_type) "background task")
-              (agent-shell-anthropic-cli--background-tasks client))
-     (agent-shell-anthropic-cli--background-changed client))
+     ;; A foreground task blocks the tool call that started it, so it is
+     ;; the turn's own work until it moves to the background.
+     (when-let* ((table (cond ((not (eq (map-elt message 'is_backgrounded) t))
+                               (map-elt (agent-shell-anthropic-cli--upgrade client) :foreground-tasks))
+                              ((not (map-elt client :task-level))
+                               (agent-shell-anthropic-cli--background-tasks client)))))
+       (puthash (map-elt message 'task_id) (agent-shell-anthropic-cli--task-description message) table)
+       (agent-shell-anthropic-cli--background-changed client)))
     ("task_notification"
      (agent-shell-anthropic-cli--end-background-task client (map-elt message 'task_id)))
     ("task_updated"
-     (when (member (map-nested-elt message '(patch status)) '("completed" "failed" "killed" "stopped"))
-       (agent-shell-anthropic-cli--end-background-task client (map-elt message 'task_id))))
+     (let ((task-id (map-elt message 'task_id)))
+       (when (and (eq (map-nested-elt message '(patch is_backgrounded)) t)
+                  (not (map-elt client :task-level)))
+         (when-let* ((description (gethash task-id (map-elt client :foreground-tasks))))
+           (remhash task-id (map-elt client :foreground-tasks))
+           (puthash task-id description (agent-shell-anthropic-cli--background-tasks client))
+           (agent-shell-anthropic-cli--background-changed client)))
+       (when (member (map-nested-elt message '(patch status)) '("completed" "failed" "killed" "stopped"))
+         (agent-shell-anthropic-cli--end-background-task client task-id))))
     ("local_command_output"
      (unless (agent-shell-anthropic-cli--drop-output-p client message)
        (agent-shell-anthropic-cli--render-local-output client (map-elt message 'content))))))
@@ -537,9 +564,16 @@ Clients made by an earlier version of this file lack newer slots, and
   "Return CLIENT's table of running background task descriptions by ID."
   (map-elt (agent-shell-anthropic-cli--upgrade client) :background-tasks))
 
+(defun agent-shell-anthropic-cli--task-description (task)
+  "Return a short description of TASK for the mode line."
+  (or (map-elt task 'description) (map-elt task 'subagent_type)
+      (map-elt task 'task_type) "background task"))
+
 (defun agent-shell-anthropic-cli--end-background-task (client task-id)
-  "Forget CLIENT's finished background task TASK-ID."
-  (when (gethash task-id (agent-shell-anthropic-cli--background-tasks client))
+  "Forget CLIENT's finished task TASK-ID."
+  (remhash task-id (map-elt (agent-shell-anthropic-cli--upgrade client) :foreground-tasks))
+  (when (and (not (map-elt client :task-level))
+             (gethash task-id (agent-shell-anthropic-cli--background-tasks client)))
     (remhash task-id (agent-shell-anthropic-cli--background-tasks client))
     (agent-shell-anthropic-cli--background-changed client)))
 
@@ -854,6 +888,8 @@ Call PROMPT's CALLBACK-KEY callback with VALUE and ARGS."
   (agent-shell-anthropic-cli--upgrade client)
   (map-put! client :streamed-messages nil)
   (map-put! client :turn-text nil)
+  ;; A foreground task cannot outlive the turn whose tool call it blocked.
+  (clrhash (map-elt client :foreground-tasks))
   (clrhash (map-elt client :tool-uses))
   (when-let* ((callback (map-elt prompt callback-key)))
     (apply #'agent-shell-anthropic-cli--call-with-buffer client callback value args)))

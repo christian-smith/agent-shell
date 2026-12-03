@@ -190,9 +190,9 @@ session response."
   (agent-shell-anthropic-cli-tests--with-client
     (agent-shell-anthropic-cli-tests--feed
      client
-     '((type . "system") (subtype . "task_started") (task_id . "a1")
+     '((type . "system") (subtype . "task_started") (task_id . "a1") (is_backgrounded . t)
        (subagent_type . "general-purpose") (description . "Review"))
-     '((type . "system") (subtype . "task_started") (task_id . "b1")
+     '((type . "system") (subtype . "task_started") (task_id . "b1") (is_backgrounded . t)
        (task_type . "local_bash") (description . "Poll migration check")))
     (should (equal (agent-shell-anthropic-cli-background-work client)
                    '("Poll migration check" "Review")))
@@ -210,6 +210,49 @@ session response."
      client '((type . "system") (subtype . "session_state_changed") (state . "idle")))
     (should-not (agent-shell-anthropic-cli-background-work client))))
 
+(ert-deftest agent-shell-anthropic-cli-foreground-tasks-are-turn-work ()
+  "A foreground task is the turn's own work until it moves to the background,
+and it does not outlive its turn."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "task_started") (task_id . "w1")
+                (is_backgrounded . :json-false) (task_type . "local_bash") (description . "Wait")))
+      (should-not (agent-shell-anthropic-cli-background-work client))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "result") (subtype . "success") (is_error . :json-false)))
+      (should (car (cdr sent)))
+      (should-not (agent-shell-anthropic-cli-background-work client)))
+    ;; Moved to the background, it is background work.
+    (agent-shell-anthropic-cli-tests--prompt client)
+    (agent-shell-anthropic-cli-tests--feed
+     client
+     '((type . "system") (subtype . "task_started") (task_id . "w2")
+       (is_backgrounded . :json-false) (description . "Build"))
+     '((type . "system") (subtype . "task_updated") (task_id . "w2") (patch . ((is_backgrounded . t)))))
+    (should (equal (agent-shell-anthropic-cli-background-work client) '("Build")))))
+
+(ert-deftest agent-shell-anthropic-cli-background-task-level ()
+  "Claude Code's full task set replaces the tracked one, without ambient tasks,
+and task events no longer change it."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--feed
+     client
+     '((type . "system") (subtype . "task_started") (task_id . "old") (is_backgrounded . t)
+       (description . "Stale"))
+     '((type . "system") (subtype . "background_tasks_changed")
+       (tasks . [((task_id . "t1") (task_type . "local_bash") (description . "Watch r32"))
+                 ((task_id . "t2") (task_type . "monitor") (description . "Watcher") (ambient . t))])))
+    (should (equal (agent-shell-anthropic-cli-background-work client) '("Watch r32")))
+    (agent-shell-anthropic-cli-tests--feed
+     client '((type . "system") (subtype . "task_started") (task_id . "t3") (is_backgrounded . t)
+              (description . "Not yet in the level")))
+    (should (equal (agent-shell-anthropic-cli-background-work client) '("Watch r32")))
+    (agent-shell-anthropic-cli-tests--feed
+     client '((type . "system") (subtype . "background_tasks_changed") (tasks . [])))
+    (should-not (agent-shell-anthropic-cli-background-work client))))
+
 (ert-deftest agent-shell-anthropic-cli-accepts-clients-without-new-slots ()
   "A client made before a reload of this file gains newer slots on use."
   (let ((client (list (cons :backend 'anthropic-cli) (cons :context-buffer nil)
@@ -221,7 +264,7 @@ session response."
       (agent-shell-anthropic-cli--filter client "\"x\"}\n"))
     (should (equal (map-elt (car seen) 'type) "x"))
     (agent-shell-anthropic-cli--handle-system
-     client '((subtype . "task_started") (task_id . "a1") (subagent_type . "g")))
+     client '((subtype . "task_started") (task_id . "a1") (is_backgrounded . t) (subagent_type . "g")))
     (should (equal (agent-shell-anthropic-cli-background-work client) '("g")))))
 
 (ert-deftest agent-shell-anthropic-cli-streams-and-settles-turn ()
