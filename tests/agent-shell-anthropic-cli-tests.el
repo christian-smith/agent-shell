@@ -904,6 +904,26 @@ settles nothing, and the prompt its completion sends stays running."
       (should (equal (mapcar (lambda (update) (map-nested-elt update '(content text))) (car updates))
                      '("Total cost: $0.01"))))))
 
+(ert-deftest agent-shell-anthropic-cli-setting-confirmation-stays-out-of-shell ()
+  "A model change confirmed outside a prompt goes to the echo area, once,
+rather than after the shell's input prompt."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (put 'agent-shell-anthropic-cli--render-local-output 'last nil)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (messages nil))
+      (cl-letf (((symbol-function 'message)
+                 (lambda (format &rest args) (push (apply #'format format args) messages))))
+        (agent-shell-anthropic-cli-tests--feed
+         client
+         '((type . "system") (subtype . "local_command_output")
+           (content . "Set model to opus (claude-opus-5-5)"))
+         '((type . "assistant") (message . ((model . "<synthetic>")
+                                            (content . [((type . "text")
+                                                         (text . "Set model to opus (claude-opus-5-5)"))]))))))
+      (should-not (car updates))
+      (should (equal messages '("Set model to opus (claude-opus-5-5)"))))))
+
 (ert-deftest agent-shell-anthropic-cli-filter-is-reentrant ()
   "Output arriving while a message is handled keeps its place in line."
   (agent-shell-anthropic-cli-tests--with-client

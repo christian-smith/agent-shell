@@ -635,10 +635,21 @@ assistant message and a replayed user message; each is shown once."
                         (string-match "<local-command-stdout>\\(\\(?:.\\|\n\\)*?\\)</local-command-stdout>" text))
                    (match-string 1 text)
                  (or text "")))))
-    (unless (or (string-empty-p text) (member text (map-elt client :local-output)))
+    (cond
+     ((string-empty-p text))
+     ;; Outside a prompt, this confirms a setting such as the model.
+     ;; Written to the shell it would land after the input prompt, so it
+     ;; goes to the echo area, once however many ways Claude Code says it.
+     ((not (map-elt client :pending-prompt))
+      (let ((last (get 'agent-shell-anthropic-cli--render-local-output 'last)))
+        (unless (and (equal (car last) text)
+                     (< (float-time (time-subtract nil (cdr last))) 2))
+          (put 'agent-shell-anthropic-cli--render-local-output 'last (cons text (current-time)))
+          (agent-shell-anthropic-cli--call-with-buffer client (lambda () (message "%s" text))))))
+     ((not (member text (map-elt client :local-output)))
       (map-put! client :local-output (cons text (map-elt client :local-output)))
       (agent-shell-anthropic-cli--dispatch-update
-       client (agent-shell-anthropic-cli--text-update "agent_message_chunk" text)))))
+       client (agent-shell-anthropic-cli--text-update "agent_message_chunk" text))))))
 
 (defun agent-shell-anthropic-cli--handle-control-response (client message)
   "Resolve CLIENT's pending control request answered by MESSAGE."
