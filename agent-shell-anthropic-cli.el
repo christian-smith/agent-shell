@@ -1379,9 +1379,10 @@ Items containing a comma-space or a double quote are JSON-quoted."
              items ", "))
 
 (defun agent-shell-anthropic-cli--read-question (question)
-  "Read the user's non-empty answer to QUESTION from the minibuffer."
-  (let* ((other "Other (free-form)")
-         (options (seq-filter (lambda (option) (stringp (map-elt option 'label)))
+  "Read the user's non-empty answer to QUESTION from the minibuffer.
+The answer may be one of the options, an option followed by the user's
+own words, or entirely the user's own text: Claude reads it as written."
+  (let* ((options (seq-filter (lambda (option) (stringp (map-elt option 'label)))
                               (map-elt question 'options)))
          (labels (mapcar (lambda (option) (map-elt option 'label)) options))
          (prompt (agent-shell-anthropic-cli--question-prompt question))
@@ -1409,8 +1410,7 @@ Items containing a comma-space or a double quote are JSON-quoted."
                                       (format "%s(%s-separated, any text allowed) "
                                               prompt (if semicolons "semicolon" "comma"))
                                       labels))))))
-             (t (let ((choice (completing-read prompt (append labels (list other)) nil t)))
-                  (if (equal choice other) (read-string prompt) choice))))))
+             (t (completing-read (concat prompt "(pick or type your own) ") labels nil nil)))))
     (string-trim answer)))
 
 (defun agent-shell-anthropic-cli--question-buffer-killed ()

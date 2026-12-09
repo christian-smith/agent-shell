@@ -584,7 +584,7 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
              (list (lambda (context)
                      (setq shown (with-current-buffer (map-elt context :buffer) (buffer-string)))))))
         (agent-shell-anthropic-cli-tests--with-question-ui
-            (list "Other (free-form)" "Zig" '("A" "B, C"))
+            (list "Zig" '("A" "B, C"))
           (agent-shell-anthropic-cli-tests--ask client agent-shell-anthropic-cli-tests--questions)))
       (should (string-match-p "Rust: Fast" shown))
       (should (string-match-p "(Select one or more)" shown))
@@ -596,6 +596,24 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
         (should (equal (map-nested-elt reply '(updatedInput metadata source)) "x"))
         (should (= (length (map-nested-elt reply '(updatedInput questions))) 2)))
       (should (= (hash-table-count (map-elt client :async-questions)) 0)))))
+
+(ert-deftest agent-shell-anthropic-cli-questions-take-typed-answers ()
+  "A single-choice answer can be an option with the user's own words added."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let (require-match)
+      (agent-shell-anthropic-cli-tests--with-question-ui
+          (list "Rust, but only stable features" '("A"))
+        (cl-letf* ((read (symbol-function 'completing-read))
+                   ((symbol-function 'completing-read)
+                    (lambda (prompt collection predicate match &rest rest)
+                      (setq require-match match)
+                      (apply read prompt collection predicate match rest))))
+          (agent-shell-anthropic-cli-tests--ask client agent-shell-anthropic-cli-tests--questions)))
+      (should-not require-match)
+      (should (equal (map-nested-elt (agent-shell-anthropic-cli-tests--last-written "control_response")
+                                     '(response response updatedInput answers Which\ language\?))
+                     "Rust, but only stable features")))))
 
 (ert-deftest agent-shell-anthropic-cli-questions-survive-quit ()
   "Quitting the prompt keeps the questions open; dismissing sends no answers."
