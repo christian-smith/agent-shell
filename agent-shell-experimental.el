@@ -176,8 +176,8 @@ ERROR is an optional error object if the push prompt was rejected."
   "Instantiate a \"_session/steering\" request for SESSION-ID carrying PROMPT.
 
 Not part of the ACP spec -- the leading underscore marks it as an
-extension -- but implemented under this name by the Claude and Codex
-adapters, which advertise it as `_meta.steering.supported' in their
+extension -- but implemented under this name by the Claude, Codex and
+OpenCode adapters, which advertise it as `_meta.steering.supported' in their
 `initialize' response.  The ACP proposal that would standardise this is
 `session/inject' (RFD 1261), still unmerged and targeting v2.
 
@@ -211,41 +211,37 @@ For example:
                 (prompt . ,(vconcat prompt))
                 (_meta . ((steering . ((idleBehavior . "promptRequired")))))))))
 
-(cl-defun agent-shell-experimental--send-steering (&key state prompt)
+(cl-defun agent-shell-experimental--send-steering (&key state prompt on-declined)
   "Steer PROMPT into the turn STATE's session is currently running.
 
-Must be called from the shell buffer: PROMPT is converted with
-`agent-shell--prompt-content-blocks', which reads the buffer's prompt
-capabilities.
-
-Acts on the `outcome' the agent answers with:
-
-  \"injected\"        - the prompt joined the turn that was running, so
-                      render it as the user prompt it is.  Claude and
-                      Codex.
-  \"startedNewTurn\"  - no turn was running and the agent started one of
-                      its own, which we did not ask for and cannot track.
-                      Claude and Codex.
-  \"promptRequired\"  - no turn was running and the agent left the prompt
-                      with us to submit normally.  Claude only, and only
-                      because the request opts into it; Codex ignores the
-                      opt-in, though codex-acp#363 would bring it in line.
-  \"failed\"          - the agent could not apply the steer.  Codex only.
-
-Agents differ on which they answer with, so an unrecognised outcome, and
-a request that fails outright, are treated as a steer that did not land:
-reported in the shell, and the running turn interrupted.
+Call from the shell buffer so content blocks use its capabilities.
+An injected prompt is rendered in the running turn.  If the agent asks
+for an ordinary prompt and the shell is idle, submit it normally.
 
 PROMPT goes into the input history first, as a submitted prompt does,
 so it can be recalled with \\[comint-previous-input] whatever the agent
 answers.
 
-Nothing here queues.  Queueing is `agent-shell-prompt-queue', and a steer
-turned into a queued prompt would reach the agent long after the user
-asked for it."
+On refusal or request failure, call ON-DECLINED with no arguments when
+provided.  Otherwise report the refusal and interrupt the turn so the
+agent cannot continue in a direction the user believes they corrected."
   (comint-add-to-input-history (substring-no-properties prompt))
   (let ((content-blocks (agent-shell--prompt-content-blocks
-                         (agent-shell--expand-truncated-regions prompt))))
+                         (agent-shell--expand-truncated-regions prompt)))
+        (decline (lambda (reason)
+                   (if on-declined
+                       (funcall on-declined)
+                     (agent-shell--update-fragment
+                      :state state
+                      :block-id (format "%s-steer-declined" (map-elt state :request-count))
+                      :body (agent-shell--make-boxed-message
+                             :text (if reason
+                                       (format "Note: Steered prompt declined (%s)." reason)
+                                     "Note: Steered prompt declined."))
+                      :create-new t
+                      :above-last-prompt (not (agent-shell--active-requests-p state)))
+                     (map-put! state :last-entry-type "steering_declined")
+                     (agent-shell-interrupt t)))))
     (agent-shell--send-request
      :state state
      :client (map-elt state :client)
@@ -254,40 +250,14 @@ asked for it."
                :prompt content-blocks)
      :buffer (current-buffer)
      :on-failure (lambda (acp-error _raw-message)
-                   (agent-shell--update-fragment
-                    :state (agent-shell--state)
-                    :block-id (format "%s-steer-declined"
-                                      (map-elt (agent-shell--state) :request-count))
-                    :body (agent-shell--make-boxed-message
-                           ;; Unlike an agent answering with an outcome, a
-                           ;; request that failed outright says nothing about
-                           ;; why, so carry its error text.
-                           :text (if (map-elt acp-error 'message)
-                                     (format "Note: Steered prompt declined (%s)."
-                                             (map-elt acp-error 'message))
-                                   "Note: Steered prompt declined."))
-                    :create-new t
-                    :above-last-prompt (not (agent-shell--active-requests-p
-                                             (agent-shell--state))))
-                   (map-put! (agent-shell--state) :last-entry-type "steering_declined")
-                   ;; Interrupted so the agent does not carry on for a long
-                   ;; while in a direction the user believes they already
-                   ;; corrected.  A declined steer does not say whether
-                   ;; continuing is harmless, and the cost of guessing wrong
-                   ;; is far higher one way than interrupting current work.
-                   (agent-shell-interrupt t))
+                   (funcall decline (map-elt acp-error 'message)))
      :on-success
      (lambda (acp-response)
        (pcase (map-elt acp-response 'outcome)
-         ;; Claude and Codex both answer with this one.
          ("injected"
           (agent-shell-experimental--render-steered-prompt
            :state (agent-shell--state) :prompt prompt))
-         ;; Claude only, and only because the request opts into it with
-         ;; _meta.steering.idleBehavior set to "promptRequired".  A shell
-         ;; that has not yet processed its own `session/prompt' response is
-         ;; still busy, where submitting errors ("Busy, try later") without
-         ;; inserting, so that case falls through to declined.
+         ;; OpenCode may have finished before the prompt response reaches us.
          ((and "promptRequired" (guard (not (shell-maker-busy))))
           (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t))
          ;; Claude and Codex both answer with this one.  No `session/prompt'
@@ -315,27 +285,7 @@ asked for it."
           ;; `session/prompt' response there will never be.  A permission
           ;; request during the turn still arms it on its own.
           (agent-shell--cancel-idle-timer))
-         ;; Codex's "failed", a "promptRequired" this shell is too busy to
-         ;; act on, and anything an agent we do not know about answers with.
-         (_
-          (agent-shell--update-fragment
-           :state (agent-shell--state)
-           :block-id (format "%s-steer-declined"
-                             (map-elt (agent-shell--state) :request-count))
-           :body (agent-shell--make-boxed-message
-                  :text (if (map-elt acp-response 'outcome)
-                            (format "Note: Steered prompt declined (%s)."
-                                    (map-elt acp-response 'outcome))
-                          "Note: Steered prompt declined."))
-           :create-new t
-           :above-last-prompt (not (agent-shell--active-requests-p
-                                    (agent-shell--state))))
-          (map-put! (agent-shell--state) :last-entry-type "steering_declined")
-          ;; Interrupted so the agent does not carry on for hours in a
-          ;; direction the user believes they already corrected.  A declined
-          ;; steer does not say whether continuing is harmless, and the cost
-          ;; of guessing wrong is far higher one way than the other.
-          (agent-shell-interrupt t)))))))
+         (_ (funcall decline (map-elt acp-response 'outcome))))))))
 
 (cl-defun agent-shell-experimental--render-steered-prompt (&key state prompt)
   "Render PROMPT into STATE's shell as the user prompt it is.

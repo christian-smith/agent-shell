@@ -577,8 +577,8 @@ commands when the agent has reported them."
   "Send PROMPT immediately to the current project's agent.
 
 Read PROMPT from the minibuffer, including outside a shell buffer.
-When busy, use the agent's active-turn handler.  If the handler cannot
-deliver the input, preserve PROMPT in the pending queue.  When idle,
+When busy, use the agent's active-turn handler or advertised ACP
+steering.  Keep undelivered input in the pending queue.  When idle,
 submit PROMPT as a new turn.  For example, sending \"Use the other file\"
 while Codex is working delivers that instruction through `turn/steer'.
 
@@ -590,10 +590,18 @@ commands when the agent has reported them."
   (when (string-empty-p (string-trim prompt))
     (user-error "No prompt given"))
   (with-current-buffer (agent-shell--shell-buffer :no-create t)
-    (if (shell-maker-busy)
-        (unless (agent-shell--prompt-queue-handle-busy prompt)
-          (agent-shell--prompt-queue-enqueue :prompt prompt))
-      (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t))))
+    (cond
+     ((not (shell-maker-busy))
+      (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t))
+     ((functionp (map-nested-elt agent-shell--state '(:agent-config :busy-prompt-handler)))
+      (unless (agent-shell--prompt-queue-handle-busy prompt)
+        (agent-shell--prompt-queue-enqueue :prompt prompt)))
+     ((and (map-elt agent-shell--state :supports-steering)
+           (not (eq (agent-shell-status) 'blocked)))
+      (agent-shell-experimental--send-steering
+       :state agent-shell--state :prompt prompt
+       :on-declined (lambda () (agent-shell--prompt-queue-enqueue :prompt prompt))))
+     (t (agent-shell--prompt-queue-enqueue :prompt prompt)))))
 
 (defun agent-shell-prompt-queue-resume ()
   "Resume processing pending prompts in the queue.

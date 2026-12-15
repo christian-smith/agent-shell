@@ -1901,12 +1901,13 @@ straight to the shell."
 
 (ert-deftest agent-shell-prompt-send-immediately-delivers-active-input-test ()
   "Busy input should reach the adapter immediately or queue if unclaimed."
-  (dolist (outcome '(accepted declined unsupported idle))
+  (dolist (outcome '(accepted declined unsupported blocked idle))
     (let (received queued submitted)
       (let ((agent-shell--state
-             `((:agent-config
+             `((:supports-steering . ,(not (eq outcome 'unsupported)))
+               (:agent-config
                 . ((:busy-prompt-handler
-                    . ,(unless (eq outcome 'unsupported)
+                    . ,(unless (memq outcome '(unsupported blocked))
                          (lambda (event)
                            (setq received (map-elt event :prompt))
                            (eq outcome 'accepted)))))))))
@@ -1914,6 +1915,7 @@ straight to the shell."
                    (lambda (&rest _) (current-buffer)))
                   ((symbol-function 'shell-maker-busy)
                    (lambda (&rest _) (not (eq outcome 'idle))))
+                  ((symbol-function 'agent-shell-status) (lambda (&rest _) outcome))
                   ((symbol-function 'agent-shell--echo) #'ignore)
                   ((symbol-function 'agent-shell--prompt-queue-enqueue)
                    (lambda (&rest args) (setq queued (plist-get args :prompt))))
@@ -1923,8 +1925,53 @@ straight to the shell."
           (should (equal received
                          (when (memq outcome '(accepted declined)) "deliver now")))
           (should (equal queued
-                         (when (memq outcome '(declined unsupported)) "deliver now")))
+                         (when (memq outcome '(declined unsupported blocked)) "deliver now")))
           (should (equal submitted (when (eq outcome 'idle) "deliver now"))))))))
+
+(ert-deftest agent-shell-prompt-send-immediately-acp-steering-test ()
+  "OpenCode advertises steering even with a DeepSeek shell configuration."
+  (dolist (outcome '("injected" "promptRequired" "failed" error))
+    (with-temp-buffer
+      (setq-local major-mode 'agent-shell-mode)
+      (let* ((config (agent-shell-deepseek-make-agent-config))
+             (agent-shell--state
+              `((:agent-config . ,config)
+                (:buffer . ,(current-buffer))
+                (:session . ((:id . "private-session")))
+                (:supports-steering . t)
+                (:active-requests . (((:method . "session/prompt"))))
+                (:pending-prompts . ,(list "already queued"))))
+             sent rendered)
+        (cl-letf (((symbol-function 'agent-shell--shell-buffer)
+                   (lambda (&rest _) (current-buffer)))
+                  ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+                  ((symbol-function 'agent-shell-status) (lambda (&rest _) 'busy))
+                  ((symbol-function 'acp-send-request)
+                   (lambda (&rest args) (setq sent args)))
+                  ((symbol-function 'agent-shell-experimental--render-steered-prompt)
+                   (lambda (&rest args) (push (plist-get args :prompt) rendered)))
+                  ((symbol-function 'agent-shell--prompt-queue-echo) #'ignore)
+                  ((symbol-function 'comint-add-to-input-history) #'ignore)
+                  ((symbol-function 'agent-shell-interrupt)
+                   (lambda (&rest _) (ert-fail "Interrupted the running turn"))))
+          (agent-shell-prompt-send-immediately "change course")
+          (let ((request (plist-get sent :request)))
+            (should (equal (map-elt request :method) "_session/steering"))
+            (should (equal (map-nested-elt request '(:params sessionId)) "private-session"))
+            (should (equal (map-nested-elt request '(:params prompt))
+                           [((type . "text") (text . "change course"))])))
+          (should-not rendered)
+          (should (equal (map-elt agent-shell--state :pending-prompts) '("already queued")))
+          (if (eq outcome 'error)
+              (funcall (plist-get sent :on-failure) '((message . "Declined")) nil)
+            (funcall (plist-get sent :on-success) `((outcome . ,outcome))))
+          (should (equal (map-elt agent-shell--state :active-requests)
+                         '(((:method . "session/prompt")))))
+          (should (equal rendered (when (equal outcome "injected") '("change course"))))
+          (should (equal (map-elt agent-shell--state :pending-prompts)
+                         (if (equal outcome "injected")
+                             '("already queued")
+                           '("already queued" "change course")))))))))
 
 (ert-deftest agent-shell-prompt-send-immediately-sends-codex-steer-test ()
   "Immediate input should send a Codex steer before the turn ends."
