@@ -154,22 +154,6 @@ Only confirmed names update matching live shells.  Never submit a prompt."
         (error (if finished (signal (car err) (cdr err))
                  (funcall failure (error-message-string err))))))))
 
-;;;###autoload
-(defun agent-shell-rename-session (&optional name)
-  "Persist NAME for the current session and update its live buffer label.
-Unlike `agent-shell-rename-buffer', this name is shown when resuming later.
-For example, use `opp-ts' for a scoped session in a shared workspace root."
-  (interactive)
-  (unless (and (derived-mode-p 'agent-shell-mode)
-               (agent-shell-session-name--handler))
-    (user-error "Use this command in a shell supporting persistent names"))
-  (let ((session-id (map-nested-elt agent-shell--state '(:session :id))))
-    (unless session-id (user-error "No initialized session to rename"))
-    (agent-shell-session-name--request
-     session-id
-     (or name (read-string "Session name: "
-                           (map-nested-elt agent-shell--state '(:session :title)))))))
-
 (defun agent-shell-session-name--rename-saved (sessions on-complete)
   "Choose one of SESSIONS to rename without resuming, then call ON-COMPLETE."
   (let* ((choices (seq-map

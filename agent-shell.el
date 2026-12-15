@@ -2324,12 +2324,13 @@ Works from both shell and viewport buffers."
            :shell-buffer new-shell-buffer)
         (agent-shell--display-buffer new-shell-buffer)))))
 
-(defun agent-shell-rename-session ()
-  "Rename the current session, prompting for its new title.
+;;;###autoload
+(defun agent-shell-rename-session (&optional name)
+  "Rename the current session to NAME, prompting when omitted.
 
 The agent stores the title with the session, so it shows up wherever
-the session is listed.  Requires an agent advertising the
-`sessionCapabilities.title' capability.
+the session is listed.  Requires a persistent naming handler or an
+agent advertising the `sessionCapabilities.title' capability.
 
 Works from both shell and viewport buffers."
   (declare (modes agent-shell-mode
@@ -2338,28 +2339,30 @@ Works from both shell and viewport buffers."
   (interactive)
   (with-current-buffer (or (agent-shell--current-shell)
                            (user-error "Not in a shell or viewport buffer"))
-    (unless (map-nested-elt agent-shell--state '(:session :id))
-      (user-error "No active session to rename"))
-    (unless (map-elt agent-shell--state :supports-session-set-title)
-      (user-error "Agent does not support renaming sessions"))
-    (let ((title (read-string "Rename session: "
-                              (map-nested-elt agent-shell--state '(:session :title)))))
-      (when (string-blank-p title)
-        (user-error "Session title must not be empty"))
-      (agent-shell--send-request
-       :state agent-shell--state
-       :client (map-elt agent-shell--state :client)
-       :request (acp-make-session-set-title-request
-                 :session-id (map-nested-elt agent-shell--state '(:session :id))
-                 :title title)
-       :on-success (lambda (acp-response)
-                     (agent-shell--set-session-title
-                      (or (map-elt acp-response 'title) title))
-                     (message "Renamed session: %s"
-                              (map-nested-elt agent-shell--state '(:session :title))))
-       :on-failure (lambda (acp-error _raw-message)
-                     (message "Could not rename session: %s"
-                              (or (map-elt acp-error 'message) acp-error)))))))
+    (let ((session-id (or (map-nested-elt agent-shell--state '(:session :id))
+                          (user-error "No active session to rename")))
+          (handler (agent-shell-session-name--handler)))
+      (unless (or handler (map-elt agent-shell--state :supports-session-set-title))
+        (user-error "Agent does not support renaming sessions"))
+      (let ((title (or name
+                       (read-string "Rename session: "
+                                    (map-nested-elt agent-shell--state '(:session :title))))))
+        (if handler
+            (agent-shell-session-name--request session-id title)
+          (when (string-blank-p title)
+            (user-error "Session title must not be empty"))
+          (agent-shell--send-request
+           :state agent-shell--state
+           :client (map-elt agent-shell--state :client)
+           :request (acp-make-session-set-title-request :session-id session-id :title title)
+           :on-success (lambda (acp-response)
+                         (agent-shell--set-session-title
+                          (or (map-elt acp-response 'title) title))
+                         (message "Renamed session: %s"
+                                  (map-nested-elt agent-shell--state '(:session :title))))
+           :on-failure (lambda (acp-error _raw-message)
+                         (message "Could not rename session: %s"
+                                  (or (map-elt acp-error 'message) acp-error)))))))))
 
 ;;;###autoload
 (defun agent-shell-resume-session (session-id)

@@ -47,7 +47,7 @@
       (should (equal (plist-get request :params) '((threadId . "thread-1") (name . "opp-ts"))))
       (funcall (plist-get request :on-success) nil)
       (should (equal (buffer-name) "Codex @ OppFinderRust / opp-ts"))
-      (should (equal shell-maker--buffer-name-override (buffer-name)))
+      (should (equal (shell-maker-buffer-name shell-maker--config) (buffer-name)))
       (should (equal (map-nested-elt agent-shell--state '(:session :title)) "opp-ts"))
       (should (equal (map-nested-elt agent-shell--state '(:session :id)) "thread-1"))
       (should (eq (map-elt agent-shell--state :client) client))
