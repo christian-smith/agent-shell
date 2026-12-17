@@ -974,12 +974,18 @@ held up or dropped by the PTY line discipline."
                     (:on-success . ,on-success)
                     (:on-failure . ,on-failure))))
     (puthash id pending (map-elt client :pending-requests))
-    (agent-shell-codex-app-server--write-message
-     client
-     `((jsonrpc . ,agent-shell-codex-app-server--jsonrpc-version)
-       (id . ,id)
-       (method . ,method)
-       (params . ,(or params '()))))))
+    (condition-case err
+        (agent-shell-codex-app-server--write-message
+         client
+         `((jsonrpc . ,agent-shell-codex-app-server--jsonrpc-version)
+           (id . ,id)
+           (method . ,method)
+           (params . ,(or params '()))))
+      ((error quit)
+       ;; A process filter can resolve this request during the write.
+       (when (eq pending (gethash id (map-elt client :pending-requests)))
+         (remhash id (map-elt client :pending-requests)))
+       (signal (car err) (cdr err))))))
 
 (cl-defun agent-shell-codex-app-server--send-rpc-response (&key client
                                                                 request-id
@@ -2940,6 +2946,8 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
        (agent-shell-codex-app-server--update-session-title
         client
         (or (map-elt notification 'params) '())))
+      ((or "thread/goal/updated" "thread/goal/cleared")
+       (agent-shell-codex-app-server--goal-notification client (map-elt notification 'params)))
       ("thread/settings/updated"
        (let* ((settings (map-nested-elt notification '(params threadSettings)))
               (model (or (map-elt settings 'model) (map-elt client :current-model-id)))
@@ -3453,6 +3461,231 @@ Call ON-FAILURE when supplied if `model/list' fails."
       (user-error "Wait for the current reconnect to finish"))
     client))
 
+;;; Thread goals
+
+(defvar-local agent-shell-codex-app-server--goal-buffer nil
+  "Goal view belonging to this shell, if open.")
+
+(defvar-local agent-shell-codex-app-server--goal-client nil)
+(defvar-local agent-shell-codex-app-server--goal-thread nil)
+(defvar-local agent-shell-codex-app-server--goal-value nil)
+(defvar-local agent-shell-codex-app-server--goal-pending nil)
+(defvar-local agent-shell-codex-app-server--goal-error nil)
+
+(defconst agent-shell-codex-app-server--goal-actions
+  '(("s" edit "Save paused objective") ("b" budget "Token budget")
+    ("r" start "Start or resume") ("p" pause "Pause")
+    ("c" clear "Clear") ("g" refresh "Refresh")))
+
+(defvar agent-shell-codex-app-server-goal-mode-map
+  (let ((map (make-sparse-keymap)))
+    (dolist (entry agent-shell-codex-app-server--goal-actions)
+      (let ((action (cadr entry)))
+        (define-key map (kbd (car entry))
+                    (lambda () (interactive)
+                      (agent-shell-codex-app-server--goal-action action)))))
+    map))
+
+(define-derived-mode agent-shell-codex-app-server-goal-mode special-mode "Codex Goal"
+  "Manage the saved goal for a Codex thread.  Use g to refresh and q to quit."
+  (buffer-disable-undo)
+  (setq-local truncate-lines nil))
+
+(defun agent-shell-codex-app-server--goal-current-p (client thread)
+  "Return non-nil if CLIENT still owns THREAD in its original shell."
+  (when-let* ((shell (map-elt client :context-buffer))
+              ((buffer-live-p shell)))
+    (with-current-buffer shell
+      (and (eq client (map-elt (bound-and-true-p agent-shell--state) :client))
+           (equal thread (map-elt client :thread-id))
+           (equal thread (map-nested-elt agent-shell--state '(:session :id)))
+           (not (map-elt client :reconnecting))
+           (not (map-elt client :shutting-down))))))
+
+(defun agent-shell-codex-app-server--goal-render ()
+  "Render the last server-confirmed goal without selecting a window."
+  (let* ((inhibit-read-only t)
+         (pos (point))
+         (goal agent-shell-codex-app-server--goal-value)
+         (status (map-elt goal 'status))
+         (shell (map-elt agent-shell-codex-app-server--goal-client :context-buffer)))
+    (erase-buffer)
+    (insert (propertize (agent-shell-ui--question-source shell "Codex") 'face 'bold) "\n\n")
+    (cond
+     (agent-shell-codex-app-server--goal-error
+      (insert (propertize agent-shell-codex-app-server--goal-error 'face 'error) "\n\n"))
+     (goal
+      (insert (propertize (pcase status
+                            ("usageLimited" "Usage limit reached")
+                            ("budgetLimited" "Token budget reached")
+                            (_ (capitalize (or status "unknown"))))
+                          'face 'bold)
+              (format "    %s / %s tokens    %ss elapsed\n\n"
+                      (or (map-elt goal 'tokensUsed) 0)
+                      (or (map-elt goal 'tokenBudget) "unlimited")
+                      (or (map-elt goal 'timeUsedSeconds) 0))
+              (map-elt goal 'objective) "\n\n"))
+     ((not agent-shell-codex-app-server--goal-pending)
+      (insert "No saved goal. New goals start paused.\n\n")))
+    (if agent-shell-codex-app-server--goal-pending
+        (insert "Waiting for Codex…")
+      (dolist (entry agent-shell-codex-app-server--goal-actions)
+        (let ((action (cadr entry)))
+          (when (pcase action
+                  ('refresh t)
+                  (_ (and (not agent-shell-codex-app-server--goal-error)
+                          (pcase action
+                            ('edit t)
+                            ('pause (equal status "active"))
+                            ('start (and goal (not (equal status "active"))))
+                            (_ goal)))))
+            (insert-text-button
+             (format "[%s] %s" (car entry) (nth 2 entry))
+             'follow-link t 'action (lambda (_) (agent-shell-codex-app-server--goal-action action)))
+            (insert "   ")))))
+    (insert "\n\nStarting a goal can immediately run Codex. Pausing or clearing it does not cancel an ongoing turn.\n")
+    (goto-char (min pos (point-max)))))
+
+(defun agent-shell-codex-app-server--goal-notification (client params)
+  "Apply a goal update or clear from CLIENT with PARAMS to its open view."
+  (let ((thread (map-elt params 'threadId))
+        (goal (map-elt params 'goal)))
+    (when (and thread (or (null goal) (equal thread (map-elt goal 'threadId)))
+               (agent-shell-codex-app-server--goal-current-p client thread))
+      (when-let* ((view (buffer-local-value 'agent-shell-codex-app-server--goal-buffer
+                                            (map-elt client :context-buffer)))
+                  ((buffer-live-p view)))
+        (with-current-buffer view
+          (when (and (eq client agent-shell-codex-app-server--goal-client)
+                     (equal thread agent-shell-codex-app-server--goal-thread))
+            (setq agent-shell-codex-app-server--goal-value goal
+                  agent-shell-codex-app-server--goal-error nil)
+            ;; A queued snapshot response must not overwrite a newer notification.
+            (when agent-shell-codex-app-server--goal-pending
+              (setcdr agent-shell-codex-app-server--goal-pending t))
+            (agent-shell-codex-app-server--goal-render)))))))
+
+(defun agent-shell-codex-app-server--goal-request (method fields)
+  "Send goal METHOD with FIELDS from the current goal view.
+Only an explicit action in the view supplies user provenance."
+  (let* ((view (current-buffer))
+         (client agent-shell-codex-app-server--goal-client)
+         (thread agent-shell-codex-app-server--goal-thread)
+         (pending (cons method nil))
+         (finish
+          (lambda (goal error)
+            (when (buffer-live-p view)
+              (with-current-buffer view
+                (when (eq pending agent-shell-codex-app-server--goal-pending)
+                  (setq agent-shell-codex-app-server--goal-pending nil)
+                  (cond
+                   ((not (agent-shell-codex-app-server--goal-current-p client thread))
+                    (setq agent-shell-codex-app-server--goal-error "Connection changed. Reopen the goal from its shell."))
+                   (error (setq agent-shell-codex-app-server--goal-error error))
+                   ((and goal (not (equal thread (map-elt goal 'threadId))))
+                    (setq agent-shell-codex-app-server--goal-error "Goal belongs to another thread"))
+                   ((not (and (equal method "thread/goal/get") (cdr pending)))
+                    (setq agent-shell-codex-app-server--goal-value goal
+                          agent-shell-codex-app-server--goal-error nil)))
+                  (agent-shell-codex-app-server--goal-render)))))))
+    (unless (and (agent-shell-codex-app-server--goal-current-p client thread)
+                 (agent-shell-codex-app-server--client-started-p client))
+      (user-error "Reopen the goal from the connected Codex shell"))
+    (when agent-shell-codex-app-server--goal-pending
+      (user-error "Wait for Codex to finish the goal request"))
+    (setq agent-shell-codex-app-server--goal-pending pending)
+    (agent-shell-codex-app-server--goal-render)
+    (condition-case err
+        (agent-shell-codex-app-server--send-rpc-request
+         :client client :buffer view :method method
+         :params `((threadId . ,thread)
+                   ,@(unless (equal method "thread/goal/get") '((origin . "user")))
+                   ,@fields)
+         :on-success (lambda (result)
+                       (funcall finish (map-elt result 'goal) nil))
+         :on-failure (lambda (error _raw)
+                       (funcall finish nil (or (map-elt error 'message) "Goal request failed"))))
+      (quit (funcall finish nil "Request interrupted. Refresh to check the goal.")
+            (signal (car err) (cdr err)))
+      (error (funcall finish nil (error-message-string err))))))
+
+(defun agent-shell-codex-app-server--goal-action (action)
+  "Perform ACTION on the displayed Codex goal."
+  (let* ((goal agent-shell-codex-app-server--goal-value)
+         (client agent-shell-codex-app-server--goal-client)
+         (thread agent-shell-codex-app-server--goal-thread)
+         (prefix (agent-shell-ui--make-question-prefix (map-elt client :context-buffer) "Codex"))
+         (method "thread/goal/set")
+         fields)
+    (when agent-shell-codex-app-server--goal-pending (user-error "Goal request pending"))
+    (when (and agent-shell-codex-app-server--goal-error (not (eq action 'refresh)))
+      (user-error "Refresh the goal first"))
+    (unless (or goal (memq action '(edit refresh))) (user-error "Set an objective first"))
+    (when (and (eq action 'start) (equal (map-elt goal 'status) "active"))
+      (user-error "Goal already active"))
+    (when (and (eq action 'pause) (not (equal (map-elt goal 'status) "active")))
+      (user-error "Goal is not active"))
+    (pcase action
+      ('refresh (setq method "thread/goal/get"))
+      ('clear
+       (unless (yes-or-no-p (concat prefix "Clear the saved goal? ")) (user-error "Goal kept"))
+       (setq method "thread/goal/clear"))
+      ('edit
+       (let ((text (string-trim (read-string (concat prefix "Objective: ") (map-elt goal 'objective)))))
+         (unless (<= 1 (length text) 4000) (user-error "Enter 1 to 4000 characters"))
+         ;; Codex defaults to active if a concurrent clear removed the goal.
+         (setq fields `((objective . ,text) (status . "paused")))))
+      ('budget
+       (let ((text (string-trim
+                    (read-string (concat prefix "Token budget (blank to remove): ")
+                                 (when-let* ((budget (map-elt goal 'tokenBudget)))
+                                   (number-to-string budget))))))
+         (unless (or (string-empty-p text) (string-match-p "\\`[1-9][0-9]*\\'" text))
+           (user-error "Enter a positive whole number or leave blank"))
+         ;; Omission preserves the budget.  JSON null removes it.
+         (setq fields `((tokenBudget . ,(unless (string-empty-p text) (string-to-number text)))))))
+      ('start (setq fields '((status . "active"))))
+      ('pause (setq fields '((status . "paused"))))
+      (_ (user-error "Unknown goal action")))
+    ;; Reading input can run filters, including a goal change or reconnect.
+    (unless (and (eq client agent-shell-codex-app-server--goal-client)
+                 (equal thread agent-shell-codex-app-server--goal-thread)
+                 (equal (map-elt goal 'objective) (map-elt agent-shell-codex-app-server--goal-value 'objective))
+                 (equal (map-elt goal 'status) (map-elt agent-shell-codex-app-server--goal-value 'status))
+                 (equal (map-elt goal 'tokenBudget) (map-elt agent-shell-codex-app-server--goal-value 'tokenBudget)))
+      (user-error "Goal changed while reading input.  Review it and try again"))
+    (agent-shell-codex-app-server--goal-request method fields)))
+
+(defun agent-shell-codex-app-server--close-goal ()
+  "Release the current shell's goal view when the shell exits."
+  (when (buffer-live-p agent-shell-codex-app-server--goal-buffer)
+    (kill-buffer agent-shell-codex-app-server--goal-buffer)))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-goal ()
+  "View and manage the current Codex thread's saved goal and token budget."
+  (interactive)
+  (let* ((client (agent-shell-codex-app-server--running-client))
+         (thread (map-elt client :thread-id))
+         (shell (current-buffer))
+         (view (or (and (buffer-live-p agent-shell-codex-app-server--goal-buffer)
+                        agent-shell-codex-app-server--goal-buffer)
+                   (setq agent-shell-codex-app-server--goal-buffer
+                         (generate-new-buffer (format "*Codex goal: %s*" (buffer-name shell)))))))
+    (with-current-buffer view
+      (unless (and (eq client agent-shell-codex-app-server--goal-client)
+                   (equal thread agent-shell-codex-app-server--goal-thread))
+        (agent-shell-codex-app-server-goal-mode)
+        (setq agent-shell-codex-app-server--goal-client client
+              agent-shell-codex-app-server--goal-thread thread))
+      (unless agent-shell-codex-app-server--goal-pending
+        (agent-shell-codex-app-server--goal-action 'refresh)))
+    (add-hook 'kill-buffer-hook #'agent-shell-codex-app-server--close-goal nil t)
+    (if (called-interactively-p 'interactive)
+        (pop-to-buffer view)
+      (display-buffer view))))
+
+
 (defun agent-shell-codex-app-server--persistent-models (client)
   "Return the visible model IDs available for Persistent mode on CLIENT."
   (unless (equal (map-elt client :current-model-id) "gpt-reserve")
@@ -3573,21 +3806,24 @@ reasoning effort when supported, keeping the selected model."
        :on-failure #'agent-shell-codex-app-server--settings-failed))))
 
 (defun agent-shell-codex-app-server-local-command (client text)
-  "Return the local effort operation for CLIENT's bare command TEXT.
+  "Return the local operation for CLIENT's bare command TEXT.
 Only a single command is local.  Additional text is ordinary model input."
   (when (and (stringp text) (string-prefix-p "/" text)
              (consp client) (agent-shell-codex-app-server-client-p client))
     (pcase (downcase (string-trim-right text))
+      ("/thread-goal" 'manage)
       ("/persistent" 'toggle)
       ("/goal" 'enable))))
 
 (defun agent-shell-codex-app-server--announce-commands (client)
   "Advertise local Codex commands to CLIENT's shell."
   (let ((commands
-         (when (or (agent-shell-codex-app-server--persistent-models client)
-                   (equal (map-elt client :reasoning-effort) "persistent"))
-           '(((name . "persistent") (description . "Toggle Persistent mode"))
-             ((name . "goal") (description . "Enable Persistent mode")))))
+         (append
+          (when (or (agent-shell-codex-app-server--persistent-models client)
+                    (equal (map-elt client :reasoning-effort) "persistent"))
+            '(((name . "persistent") (description . "Toggle Persistent mode"))
+              ((name . "goal") (description . "Enable Persistent mode"))))
+          '(((name . "thread-goal") (description . "Manage the saved goal and token budget")))))
         ;; Settings notifications arrive in whichever buffer is current.
         (state (when-let* ((shell (map-elt client :context-buffer))
                            ((buffer-live-p shell))
@@ -3885,14 +4121,21 @@ pages are loaded."
             (guard command))
        (let ((failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
          (condition-case err
-             (agent-shell-codex-app-server--persistent
-              client (eq command 'enable)
-              buffer
-              (lambda ()
-                (message "Codex: %s (%s)" (map-elt client :current-model-id)
-                         (map-elt client :reasoning-effort))
-                (when on-success (funcall on-success '((stopReason . "end_turn")))))
-              failure)
+             (if (eq command 'manage)
+                 (progn
+                   (unless (agent-shell-codex-app-server--goal-current-p client (map-elt client :thread-id))
+                     (user-error "Codex session changed"))
+                   (with-current-buffer (map-elt client :context-buffer)
+                     (agent-shell-codex-app-server-goal))
+                   (when on-success (funcall on-success '((stopReason . "end_turn")))))
+               (agent-shell-codex-app-server--persistent
+                client (eq command 'enable)
+                buffer
+                (lambda ()
+                  (message "Codex: %s (%s)" (map-elt client :current-model-id)
+                           (map-elt client :reasoning-effort))
+                  (when on-success (funcall on-success '((stopReason . "end_turn")))))
+                failure))
            (quit (when on-success (funcall on-success '((stopReason . "cancelled")))))
            (error
             (funcall failure (agent-shell-codex-app-server--make-error

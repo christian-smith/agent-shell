@@ -1448,6 +1448,185 @@ which is not the reset's `new_conversation_id'."
     (should (equal (agent-shell-anthropic-cli--result-end (car case))
                    (list 'error (cadr case))))))
 
+(ert-deftest agent-shell-anthropic-cli-refusal-fallback-scope ()
+  "Only session retry/sticky fallbacks change the model and restart choice."
+  (dolist (case '(("retry" nil t) ("sticky" "session" t)
+                  ("retry" "local" nil) ("revert" "session" nil)))
+    (agent-shell-anthropic-cli-tests--with-client
+      (with-temp-buffer
+        (let ((session (list (cons :id "s") (cons :model-id "opus")))
+              (updates (agent-shell-anthropic-cli-tests--updates client))
+              errors)
+          (setq-local agent-shell--state `((:client . ,client) (:session . ,session)))
+          (map-put! client :context-buffer (current-buffer))
+          (map-put! client :session-id "s")
+          (map-put! client :current-model-id "opus")
+          (map-put! client :chosen-model-id "opus")
+          (agent-shell-anthropic-cli-subscribe-to-errors
+           :client client :on-error (lambda (error) (push (map-elt error 'message) errors)))
+          (agent-shell-anthropic-cli-tests--feed
+           client `((type . "system") (subtype . "model_refusal_fallback")
+                     (session_id . "s") (direction . ,(car case))
+                     ,@(when (cadr case) `((scope . ,(cadr case))))
+                     (original_model . "opus") (fallback_model . "sonnet")
+                     (api_refusal_category . "category")
+                     (api_refusal_explanation . "Provider explanation")))
+          (should (equal (map-elt session :model-id) (if (nth 2 case) "sonnet" "opus")))
+          (should (equal (map-elt client :current-model-id) (map-elt session :model-id)))
+          (should (equal (map-elt client :chosen-model-id) (map-elt session :model-id)))
+          (should (= (length (car updates)) (if (nth 2 case) 1 0)))
+          (should (string-match-p "Provider explanation" (car errors)))
+          (should (string-match-p "category" (car errors))))))))
+
+(ert-deftest agent-shell-anthropic-cli-fallback-ignores-other-sessions-and-subagent-init ()
+  "Other sessions and subagent init frames cannot replace session settings."
+  (agent-shell-anthropic-cli-tests--with-client
+    (map-put! client :session-id "s")
+    (map-put! client :current-model-id "opus")
+    (map-put! client :current-mode-id "plan")
+    (let (errors)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (error) (push error errors)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "model_refusal_fallback") (session_id . "old")
+         (direction . "retry") (original_model . "opus") (fallback_model . "sonnet"))
+       '((type . "system") (subtype . "init") (parent_tool_use_id . "subagent")
+         (session_id . "child") (model . "haiku") (permissionMode . "default")))
+      (should-not errors)
+      (should (equal (map-elt client :current-model-id) "opus"))
+      (should (equal (map-elt client :current-mode-id) "plan"))
+      (should (equal (map-elt client :session-id) "s")))))
+
+(ert-deftest agent-shell-anthropic-cli-fallback-does-not-mutate-replaced-shell ()
+  "A stale client must not change another client's shell session model."
+  (agent-shell-anthropic-cli-tests--with-client
+    (with-temp-buffer
+      (let ((session (list (cons :id "s") (cons :model-id "haiku")))
+            errors)
+        (setq-local agent-shell--state `((:client . other-client) (:session . ,session)))
+        (map-put! client :context-buffer (current-buffer))
+        (map-put! client :session-id "s")
+        (agent-shell-anthropic-cli-subscribe-to-errors
+         :client client :on-error (lambda (error) (push error errors)))
+        (agent-shell-anthropic-cli-tests--feed
+         client '((type . "system") (subtype . "model_refusal_fallback") (session_id . "s")
+                   (direction . "retry") (original_model . "opus") (fallback_model . "sonnet")))
+        (should (equal (map-elt session :model-id) "haiku"))
+        (should-not errors)))))
+
+(ert-deftest agent-shell-anthropic-cli-rate-limits-report-changes ()
+  "Limits show quota and reset details, suppress repeats, and report recovery."
+  (agent-shell-anthropic-cli-tests--with-client
+    (map-put! client :session-id "s")
+    (let ((event '((type . "rate_limit_event") (session_id . "s")
+                   (rate_limit_info . ((status . "allowed_warning") (rateLimitType . "five_hour")
+                                       (utilization . 0.85) (resetsAt . 1893456000)))))
+          errors)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (error) (push error errors)))
+      (agent-shell-anthropic-cli-tests--feed client event event)
+      (map-put! (map-elt event 'rate_limit_info) 'utilization 0.9)
+      (agent-shell-anthropic-cli-tests--feed client event)
+      (should (= (length errors) 1))
+      (should (string-match-p "85% used, resets 2030-01-01 00:00 UTC" (map-elt (car errors) 'message)))
+      (should (equal (map-nested-elt (car errors) '(data rateLimitType)) "five_hour"))
+      (map-put! (map-elt event 'rate_limit_info) 'status "rejected")
+      (agent-shell-anthropic-cli-tests--feed client event)
+      (should (= (length errors) 2))
+      (should (string-match-p "blocked" (map-elt (car errors) 'message)))
+      (map-put! (map-elt event 'rate_limit_info) 'status "allowed")
+      (agent-shell-anthropic-cli-tests--feed client event event)
+      (should (= (length errors) 3))
+      (should (string-match-p "allowed again" (map-elt (car errors) 'message)))
+      (map-put! (map-elt event 'rate_limit_info) 'status "allowed_warning")
+      (agent-shell-anthropic-cli-tests--feed client event)
+      (should (= (length errors) 4))
+      (map-put! event 'session_id "stale")
+      (map-put! (map-elt event 'rate_limit_info) 'status "rejected")
+      (agent-shell-anthropic-cli-tests--feed client event)
+      (should (= (length errors) 4))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "api_retry") (error_status . 429)
+                 (attempt . 2) (max_retries . 5) (retry_delay_ms . 1500)))
+      (should (string-match-p "429. Retrying in 1.5 seconds (attempt 2 of 5)"
+                              (map-elt (car errors) 'message))))))
+
+(ert-deftest agent-shell-anthropic-cli-rate-limits-upgrade-and-clear ()
+  "Old clients accept rate events, extra usage details, and conversation resets."
+  (agent-shell-anthropic-cli-tests--with-client
+    (setq client (assq-delete-all :rate-limits client))
+    (let ((event '((type . "rate_limit_event")
+                   (rate_limit_info . ((status . "rejected") (rateLimitType . "seven_day")
+                                       (overageStatus . "rejected") (overageResetsAt . 1893456000)
+                                       (overageDisabledReason . "out_of_credits") (limitScope . "group_pool")))))
+          errors)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (error) (push (map-elt error 'message) errors)))
+      (agent-shell-anthropic-cli-tests--feed client event)
+      (should (string-match-p "out_of_credits" (car errors)))
+      (should (string-match-p "group_pool" (car errors)))
+      (should (string-match-p "extra usage resets 2030" (car errors)))
+      (agent-shell-anthropic-cli-tests--feed client '((type . "conversation_reset")) event)
+      (should (= (length errors) 2)))))
+
+(ert-deftest agent-shell-anthropic-cli-permission-denial-notices ()
+  "Advisory denials and authoritative result denials report each call once."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let (errors)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (error) (push (map-elt error 'message) errors)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "permission_denied") (tool_use_id . "t1")
+         (tool_name . "Bash") (decision_reason . "Denied by rule"))
+       '((type . "result") (subtype . "success")
+         (permission_denials . [((tool_use_id . "t1") (tool_name . "Bash"))
+                                ((tool_use_id . "t2") (tool_name . "Write")
+                                 (auto_mode_unchecked . "no_verdict"))])))
+      (should (= (length errors) 2))
+      (should (string-match-p "Write, the safety check gave no verdict" (car errors)))
+      (should (string-match-p "Bash: Denied by rule" (cadr errors))))))
+
+(ert-deftest agent-shell-anthropic-cli-retracted-and-denied-tools-settle-once ()
+  "A replacement can retain a call, and a denial can precede a late result."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "assistant") (uuid . "a")
+         (message (content . [((type . "tool_use") (id . "keep") (name . "Read"))
+                              ((type . "tool_use") (id . "lost") (name . "Read"))])))
+       '((type . "assistant") (uuid . "b") (supersedes . ["a"])
+         (message (content . [((type . "tool_use") (id . "keep") (name . "Read"))])))
+       '((type . "assistant") (uuid . "c")
+         (message (content . [((type . "tool_use") (id . "deny") (name . "Bash"))])))
+       '((type . "system") (subtype . "permission_denied") (tool_use_id . "deny")
+         (tool_name . "Bash") (decision_reason . "Denied by rule"))
+       '((type . "user") (message (content . [((type . "tool_result") (tool_use_id . "deny")
+                                               (is_error . t) (content . "Denied"))])))
+       '((type . "system") (subtype . "model_refusal_fallback")
+         (original_model . "opus") (fallback_model . "sonnet") (retracted_message_uuids . ["b"])))
+      (should (equal (mapcar (lambda (entry) (map-elt entry 'toolCallId))
+                             (seq-filter (lambda (entry) (equal "failed" (map-elt entry 'status)))
+                                         (car updates)))
+                     '("lost" "deny" "keep")))
+      (should (zerop (hash-table-count (map-elt client :tool-uses)))))))
+
+(ert-deftest agent-shell-anthropic-cli-no-fallback-explanation ()
+  "Only user-directed refusal notices are shown."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let (notices)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (err) (push (map-elt err 'message) notices)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "model_refusal_no_fallback")
+         (refused_user_message_uuid . :null) (content . "Background"))
+       '((type . "system") (subtype . "model_refusal_no_fallback")
+         (refused_user_message_uuid . "user") (api_refusal_explanation . "Reason")))
+      (should (equal notices '("Reason"))))))
+
 (provide 'agent-shell-anthropic-cli-tests)
 
 ;;; agent-shell-anthropic-cli-tests.el ends here

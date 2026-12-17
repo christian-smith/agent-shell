@@ -155,6 +155,8 @@ Alternatively, drive the installed [[https://code.claude.com/docs/en/overview][C
 
 The CLI transport refreshes slash commands as Claude reports changes and shows reported session costs when =agent-shell-show-cost-indicator= is enabled. It supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown.
 
+Claude CLI notices explain when a model declines a request and Claude retries with a different model. A session-wide switch updates the model shown in the shell and the choice used on restart. A single-response retry leaves the session model unchanged. Rate-limit notices show reported usage, reset times in UTC, extra usage and recovery. Repeated warnings stay quiet when only the utilization percentage changes. Tool denials and API retry delays also appear in Notices.
+
 When Claude asks questions, they pop up in a =*Claude questions*= buffer and the minibuffer prompts for the answers right away. Quitting the minibuffer keeps the questions open: press =a= in their buffer to answer later, or =q= to dismiss them, which tells Claude they went unanswered. =agent-shell-anthropic-cli-question-hook= runs when questions appear, for example to send a notification. MCP servers that ask for input are answered in the minibuffer.
 
 *** Codex
@@ -164,6 +166,8 @@ For OpenAI's Codex, install [[https://github.com/agentclientprotocol/codex-acp][
 Alternatively, install the [[https://developers.openai.com/codex/cli/][Codex CLI]] and use its native app-server transport. Set =(setq agent-shell-openai-codex-transport 'app-server)= before starting Codex. The default remains =acp=.
 
 In a native app-server shell, enter =/persistent= by itself or run =M-x agent-shell-codex-app-server-toggle-persistent= to toggle Codex Persistent mode for subsequent turns. Codex can follow up on unfinished work after answering. Agent Shell sends no extra prompts to keep it running. If the current model lacks Persistent mode, choose a compatible model when prompted. Turning it off keeps that model and restores the previous reasoning effort when supported, otherwise the model default or another advertised effort. Bare =/goal= enables Persistent mode without toggling it off. Queued commands run separately in order, even when prompt merging is enabled. A command with additional text, such as =/goal review this patch=, goes to Codex as ordinary input.
+
+To manage a saved objective for the current Codex thread, enter =/thread-goal= or run =M-x agent-shell-codex-app-server-goal=. The goal buffer shows the status, tokens used and elapsed time. Press =s= to save a new or edited objective in the paused state. Press =b= to set a token budget or leave the input blank to remove the budget. Press =r= to start or resume the goal, which can immediately start a turn. Use =p= to pause, =c= to clear, =g= to refresh or =q= to leave the view. Pausing or clearing a goal leaves any running turn alone. These controls require Codex thread goal support and leave your reasoning effort unchanged.
 
 Use =C-c C-m= to select an effort supported by the current model. To start in Persistent mode, set =agent-shell-openai-default-session-mode-id= to ="reasoning:persistent"= and choose a compatible =agent-shell-openai-default-model-id=. Availability depends on the model list returned by your Codex account.
 
@@ -407,6 +411,10 @@ curl -fsSL https://opencode.ai/install | bash
 #+end_src
 
 OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. Scheduled retries and context compactions appear in Emacs messages. OpenCode manages retries itself.
+
+Run =M-x agent-shell-opencode-show-children= to see child sessions reported by OpenCode. Select a child to follow its output separately from the parent conversation. The view keeps the 32 most recent children and up to 32,768 characters per child. Start a new shell after updating to negotiate child updates. This also works with DeepSeek running through OpenCode.
+
+Run =M-x agent-shell-opencode-compact= to submit the built-in =/compact= command when OpenCode advertises it. Wait until the shell is idle and the input area is empty so the command leaves your draft alone.
 
 See https://opencode.ai/ for details.
 

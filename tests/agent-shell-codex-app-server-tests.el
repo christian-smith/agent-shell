@@ -1192,7 +1192,7 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
     (should (equal errors '("Codex withheld an answer after moderation")))))
 
 (ert-deftest agent-shell-codex-app-server-commands-follow-the-model ()
-  "Local commands leave completion on Reserve and return with another model,
+  "Effort commands leave completion on Reserve and return with another model,
 whichever buffer is current when the settings notification arrives."
   (with-temp-buffer
     (let ((client (agent-shell-codex-app-server-tests--persistent-client))
@@ -1217,7 +1217,8 @@ whichever buffer is current when the settings notification arrives."
         (dolist (model '("ordinary" "ordinary" "gpt-reserve" "capable"))
           (funcall set-model model)))
       (should (equal (nreverse announced)
-                     '(("persistent" "goal") nil ("persistent" "goal")))))))
+                     '(("persistent" "goal" "thread-goal") ("thread-goal")
+                       ("persistent" "goal" "thread-goal")))))))
 
 (ert-deftest agent-shell-codex-app-server-sleep-wait-lifecycle ()
   "A late completion cannot clear a newer sleep, and interrupt ends the wait."
@@ -3351,6 +3352,120 @@ Sending them as empty strings would fail the server's typed schema."
     (agent-shell-codex-app-server--session-response
      client '((thread . ((id . "thread"))) (model . "ordinary") (reasoningEffort . "high")))
     client))
+
+(ert-deftest agent-shell-codex-app-server-thread-goal ()
+  "The local goal command and its controls send only thread goal requests."
+  (with-temp-buffer
+    (let* ((client (agent-shell-codex-app-server-tests--persistent-client))
+           (saved '((threadId . "thread") (objective . "Fix tests") (status . "paused")
+                    (tokensUsed . 5) (timeUsedSeconds . 7)))
+           requests stop view
+           (reply (lambda (goal)
+                    (agent-shell-codex-app-server--handle-response
+                     client `((id . ,(map-elt (car requests) 'id)) (result (goal . ,goal)))))))
+      (setq-local agent-shell--state (list (cons :client client) (cons :session '((:id . "thread")))))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--client-started-p) (lambda (_) t))
+                ((symbol-function 'agent-shell-codex-app-server--ensure-started) #'ignore)
+                ((symbol-function 'agent-shell-codex-app-server--write-message)
+                 (lambda (_ message) (push message requests)))
+                ((symbol-function 'display-buffer) (lambda (buffer &rest _) (setq view buffer))))
+        (agent-shell-codex-app-server-send-request
+         :client client
+         :request (acp-make-session-prompt-request
+                   :session-id "thread" :prompt '(((type . "text") (text . "/thread-goal"))))
+         :on-success (lambda (result) (setq stop (map-elt result 'stopReason))))
+        (should (equal stop "end_turn"))
+        (should (equal (map-elt (car requests) 'params) '((threadId . "thread"))))
+        (funcall reply nil)
+        (with-current-buffer view
+          (should (derived-mode-p 'agent-shell-codex-app-server-goal-mode))
+          (should (string-match-p "No saved goal" (buffer-string)))
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) " Fix tests ")))
+            (call-interactively (key-binding (kbd "s"))))
+          (should (equal (map-elt (car requests) 'params)
+                         '((threadId . "thread") (origin . "user")
+                           (objective . "Fix tests") (status . "paused"))))
+          (should-error (agent-shell-codex-app-server--goal-action 'start) :type 'user-error)
+          (funcall reply saved)
+          (should (string-match-p "5 / unlimited tokens" (buffer-string)))
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "0")))
+            (should-error (agent-shell-codex-app-server--goal-action 'budget) :type 'user-error))
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "40")))
+            (agent-shell-codex-app-server--goal-action 'budget))
+          (should (equal (map-nested-elt (car requests) '(params tokenBudget)) 40))
+          (funcall reply (cons '(tokenBudget . 40) saved))
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "")))
+            (agent-shell-codex-app-server--goal-action 'budget))
+          (should (string-match-p "\"tokenBudget\":null" (json-encode (car requests))))
+          (funcall reply saved)
+          (agent-shell-codex-app-server--goal-action 'start)
+          (should (equal (map-elt (car requests) 'params)
+                         '((threadId . "thread") (origin . "user") (status . "active"))))
+          (funcall reply (map-insert saved 'status "active"))
+          (agent-shell-codex-app-server--goal-action 'pause)
+          (should (equal (map-nested-elt (car requests) '(params status)) "paused"))
+          (funcall reply saved)
+          (cl-letf (((symbol-function 'read-string) (lambda (&rest _) "Updated")))
+            (agent-shell-codex-app-server--goal-action 'edit))
+          (should (equal (map-nested-elt (car requests) '(params status)) "paused"))
+          (should-not (assq 'tokenBudget (map-elt (car requests) 'params)))
+          (funcall reply (map-insert saved 'objective "Updated"))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+            (agent-shell-codex-app-server--goal-action 'clear))
+          (should (equal (map-elt (car requests) 'params) '((threadId . "thread") (origin . "user"))))
+          (funcall reply nil)
+          (should (string-match-p "No saved goal" (buffer-string))))
+        (should (equal (mapcar (lambda (r) (map-elt r 'method)) (reverse requests))
+                       '("thread/goal/get" "thread/goal/set" "thread/goal/set" "thread/goal/set"
+                         "thread/goal/set" "thread/goal/set" "thread/goal/set" "thread/goal/clear")))
+        (should (equal "high" (map-elt client :reasoning-effort)))
+        (agent-shell-codex-app-server--close-goal)
+        (should-not (buffer-live-p view))))))
+
+(ert-deftest agent-shell-codex-app-server-goal-notifications ()
+  "A late snapshot, another thread or a stale view cannot change a goal."
+  (with-temp-buffer
+    (let* ((shell (current-buffer))
+           (client (agent-shell-codex-app-server-tests--persistent-client))
+           (update '((method . "thread/goal/updated")
+                     (params (threadId . "thread") (goal (threadId . "thread")
+                                                        (status . "blocked") (objective . "Ship")))))
+           (clear (lambda (id)
+                    (agent-shell-codex-app-server--handle-notification
+                     client `((method . "thread/goal/cleared") (params (threadId . ,id))))))
+           requests)
+      (setq-local agent-shell--state (list (cons :client client) (cons :session '((:id . "thread")))))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--client-started-p) (lambda (_) t))
+                ((symbol-function 'agent-shell-codex-app-server--ensure-started) #'ignore)
+                ((symbol-function 'agent-shell-codex-app-server--write-message)
+                 (lambda (_ message) (push message requests)))
+                ((symbol-function 'display-buffer) #'ignore))
+        (agent-shell-codex-app-server-goal)
+        (with-current-buffer agent-shell-codex-app-server--goal-buffer
+          (agent-shell-codex-app-server--handle-notification client update)
+          (funcall clear "other-thread")
+          (agent-shell-codex-app-server--handle-response
+           client `((id . ,(map-elt (car requests) 'id)) (result (goal . nil))))
+          (should (string-match-p "Blocked" (buffer-string)))
+          (should (string-match-p "Ship" (buffer-string)))
+          (cl-letf (((symbol-function 'read-string)
+                     (lambda (&rest _) (funcall clear "thread") "Other")))
+            (should-error (agent-shell-codex-app-server--goal-action 'edit) :type 'user-error))
+          (should (string-match-p "No saved goal" (buffer-string)))
+          (should (= (length requests) 1))
+          (cl-letf (((symbol-function 'agent-shell-codex-app-server--write-message)
+                     (lambda (&rest _) (error "Write failed"))))
+            (agent-shell-codex-app-server--goal-action 'refresh))
+          (should (string-match-p "Write failed" (buffer-string)))
+          (should (zerop (hash-table-count (map-elt client :pending-requests))))
+          (agent-shell-codex-app-server--goal-action 'refresh)
+          (agent-shell-codex-app-server--handle-response
+           client `((id . ,(map-elt (car requests) 'id)) (error (message . "Goals disabled"))))
+          (should (string-match-p "Goals disabled" (buffer-string)))
+          (with-current-buffer shell (map-put! agent-shell--state :client nil))
+          (should-error (agent-shell-codex-app-server--goal-action 'refresh) :type 'user-error)
+          (should (= (length requests) 2)))
+        (agent-shell-codex-app-server--close-goal)))))
 
 (ert-deftest agent-shell-codex-app-server-persistent-toggle ()
   "Pick a supported model atomically and restore the earlier effort once."

@@ -170,6 +170,8 @@ in.  The process starts when a session is created or resumed."
         (cons :owed-idles 0)
         (cons :streamed-messages nil)
         (cons :turn-text nil)
+        (cons :rate-limits (make-hash-table :test #'equal))
+        (cons :permission-denials (make-hash-table :test #'equal))
         (cons :draining-cancelled nil)
         (cons :shutting-down nil)))
 
@@ -203,10 +205,14 @@ For example, (agent-shell-anthropic-cli--version< \"1.9.0\" \"2.0.0\") is t."
 
 (defun agent-shell-anthropic-cli--call-with-buffer (client callback &rest args)
   "Invoke CALLBACK with ARGS in CLIENT's live context buffer.
-Callbacks of a client whose shell was killed are dropped: they depend
+Callbacks whose shell was killed or replaced are dropped: they depend
 on the shell's buffer-local state."
   (let ((buffer (map-elt client :context-buffer)))
-    (cond ((buffer-live-p buffer) (with-current-buffer buffer (apply callback args)))
+    (cond ((buffer-live-p buffer)
+           (with-current-buffer buffer
+             (unless (and (local-variable-p 'agent-shell--state)
+                          (not (eq (map-elt agent-shell--state :client) client)))
+               (apply callback args))))
           ((null buffer) (apply callback args)))))
 
 (defun agent-shell-anthropic-cli--call-error-handlers (client message &optional data)
@@ -293,10 +299,10 @@ on the shell's buffer-local state."
 
 (defun agent-shell-anthropic-cli--upgrade (client)
   "Add slots newer than CLIENT, which an earlier version of this file made."
+  (dolist (key '(:pending-forms :background-tasks :foreground-tasks :rate-limits :permission-denials))
+    (unless (assq key client)
+      (nconc client (list (cons key (make-hash-table :test #'equal))))))
   (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
-  (agent-shell-anthropic-cli--ensure-slot client :pending-forms (make-hash-table :test #'equal))
-  (agent-shell-anthropic-cli--ensure-slot client :background-tasks (make-hash-table :test #'equal))
-  (agent-shell-anthropic-cli--ensure-slot client :foreground-tasks (make-hash-table :test #'equal))
   (agent-shell-anthropic-cli--ensure-slot client :task-level nil)
   (agent-shell-anthropic-cli--ensure-slot client :session-state nil)
   (agent-shell-anthropic-cli--ensure-slot client :owed-idles 0)
@@ -492,6 +498,7 @@ An exit of a process CLIENT already replaced is ignored."
     ("assistant" (agent-shell-anthropic-cli--handle-assistant client message))
     ("user" (agent-shell-anthropic-cli--handle-user client message))
     ("result" (agent-shell-anthropic-cli--handle-result client message))
+    ("rate_limit_event" (agent-shell-anthropic-cli--handle-rate-limit client message))
     ("system" (agent-shell-anthropic-cli--handle-system client message))
     (_ nil)))
 
@@ -504,7 +511,8 @@ names the new session in its next `init' message."
                                ;; A restart must not fork the discarded conversation again.
                                :fork-source))
     (map-put! client key nil))
-  (dolist (key '(:background-tasks :foreground-tasks :tool-uses :hidden-tool-uses :pending-forms))
+  (dolist (key '(:background-tasks :foreground-tasks :tool-uses :hidden-tool-uses :pending-forms
+                                  :rate-limits :permission-denials))
     (clrhash (map-elt client key)))
   (agent-shell-anthropic-cli--withdraw-questions client)
   (let ((permissions (map-elt client :pending-permissions)))
@@ -525,6 +533,9 @@ or forking with the old ID would bring back the old conversation."
     (when (and (stringp session-id) (not (string-empty-p session-id))
                (not (equal session-id previous)))
       (map-put! client :session-id session-id)
+      (agent-shell-anthropic-cli--upgrade client)
+      (clrhash (map-elt client :rate-limits))
+      (clrhash (map-elt client :permission-denials))
       (when-let* ((buffer (map-elt client :context-buffer))
                   ((buffer-live-p buffer))
                   ((local-variable-p 'agent-shell--state buffer))
@@ -541,15 +552,164 @@ or forking with the old ID would bring back the old conversation."
     (agent-shell-anthropic-cli--dispatch-update
      client `((sessionUpdate . "current_mode_update") (currentModeId . ,mode)))))
 
+(defun agent-shell-anthropic-cli--session-message-p (client message)
+  "Return non-nil when MESSAGE belongs to CLIENT's current session.
+Older messages without a session_id are accepted."
+  (equal (map-elt message 'session_id (map-elt client :session-id))
+         (map-elt client :session-id)))
+
+(defun agent-shell-anthropic-cli--fail-open-tool (client id reason)
+  "Close CLIENT's open tool ID with REASON even if no tool result follows."
+  (when (gethash id (map-elt client :tool-uses))
+    (remhash id (map-elt client :tool-uses))
+    ;; Ignore a later result for the tool we just closed.
+    (puthash id t (map-elt client :hidden-tool-uses))
+    (agent-shell-anthropic-cli--dispatch-update
+     client `((sessionUpdate . "tool_call_update") (toolCallId . ,id) (status . "failed")
+              (content . (((type . "content") (content (type . "text") (text . ,reason)))))))))
+
+(defun agent-shell-anthropic-cli--retract-tools (client uuids &optional replacement)
+  "Close CLIENT's calls from UUIDS except those retained by REPLACEMENT."
+  (when uuids
+    (let (ids)
+      (maphash
+       (lambda (id tool)
+         (when (and (member (map-elt tool :message-uuid) uuids)
+                    (not (seq-some (lambda (block)
+                                     (and (equal "tool_use" (map-elt block 'type))
+                                          (equal id (map-elt block 'id))))
+                                   replacement)))
+           (push id ids)))
+       (map-elt client :tool-uses))
+      (dolist (id ids)
+        (agent-shell-anthropic-cli--fail-open-tool client id "Claude withdrew this tool call")))))
+
+(defun agent-shell-anthropic-cli--model-fallback (client message)
+  "Report CLIENT's refusal fallback MESSAGE and preserve its scope.
+A local retry or legacy revert does not change the session model."
+  (when (agent-shell-anthropic-cli--session-message-p client message)
+    (agent-shell-anthropic-cli--retract-tools client (map-elt message 'retracted_message_uuids))
+    (let* ((original (map-elt message 'original_model))
+           (fallback (map-elt message 'fallback_model))
+           (local (or (equal (map-elt message 'scope) "local")
+                      (map-elt message 'parent_tool_use_id)))
+           (persistent (and (not local)
+                            (member (map-elt message 'scope) '(nil "session"))
+                            (member (map-elt message 'direction) '("retry" "sticky")))))
+      (when (and persistent (stringp fallback) (not (string-empty-p fallback)))
+        (map-put! client :chosen-model-id fallback)
+        (agent-shell-anthropic-cli--model-changed client fallback))
+      (agent-shell-anthropic-cli--call-error-handlers
+       client
+       (concat
+        (format "%s declined the request%s. Claude retried with %s. %s"
+                original
+                (if-let* ((category (map-elt message 'api_refusal_category)))
+                    (format " (%s)" category) "")
+                fallback
+                (cond (persistent (format "The session will continue on %s." fallback))
+                      (local (format "Only this response uses %s." fallback))
+                      (t (format "The session stays on %s." original))))
+        (when-let* ((explanation (map-elt message 'api_refusal_explanation))
+                    ((not (string-empty-p explanation))))
+          (concat "\n\n" explanation)))
+       message))))
+
+(defun agent-shell-anthropic-cli--rate-reset (seconds)
+  "Format rate limit reset SECONDS since the epoch, or return nil."
+  (when (numberp seconds)
+    (format-time-string "%Y-%m-%d %H:%M UTC" (seconds-to-time seconds) t)))
+
+(defun agent-shell-anthropic-cli--handle-rate-limit (client message)
+  "Report meaningful changes in CLIENT's rate limit MESSAGE.
+Utilization changes alone do not repeat a warning.  An allowed event
+clears the warning so a later limit can be reported again."
+  (when-let* (((agent-shell-anthropic-cli--session-message-p client message))
+              (info (map-elt message 'rate_limit_info))
+              (status (map-elt info 'status))
+              ((member status '("allowed" "allowed_warning" "rejected"))))
+    (let* ((table (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits))
+           (kind (map-elt info 'rateLimitType "usage"))
+           (previous (gethash kind table))
+           (limited (or (not (equal status "allowed"))
+                        (member (map-elt info 'overageStatus) '("allowed_warning" "rejected"))))
+           (signature (mapcar (lambda (key) (map-elt info key))
+                              '(status resetsAt overageStatus overageResetsAt
+                                overageDisabledReason isUsingOverage overageInUse limitScope errorCode))))
+      (if (not limited)
+          (when previous
+            (remhash kind table)
+            (agent-shell-anthropic-cli--call-error-handlers
+             client (format "Claude rate limit (%s): requests allowed again" kind) info))
+        (unless (equal previous signature)
+          (puthash kind signature table)
+          (agent-shell-anthropic-cli--call-error-handlers
+           client
+           (concat
+            (format "Claude rate limit (%s): %s" kind
+                    (pcase status
+                      ("rejected" "requests blocked")
+                      ("allowed_warning" "approaching limit")
+                      (_ "requests allowed")))
+            (when-let* ((used (map-elt info 'utilization)) ((numberp used)))
+              (format ", %.0f%% used" (* 100 used)))
+            (when-let* ((reset (agent-shell-anthropic-cli--rate-reset (map-elt info 'resetsAt))))
+              (concat ", resets " reset))
+            (when-let* ((overage (map-elt info 'overageStatus)))
+              (format ", extra usage %s" overage))
+            (when (or (eq (map-elt info 'isUsingOverage) t) (eq (map-elt info 'overageInUse) t))
+              ", using extra usage")
+            (when-let* ((reason (map-elt info 'overageDisabledReason)))
+              (format ", extra usage unavailable: %s" reason))
+            (when-let* ((reset (agent-shell-anthropic-cli--rate-reset (map-elt info 'overageResetsAt))))
+              (concat ", extra usage resets " reset))
+            (when-let* ((scope (map-elt info 'limitScope))) (format ", scope %s" scope))
+            (when-let* ((code (map-elt info 'errorCode))) (format ", %s" code)))
+           info))))))
+
+(defun agent-shell-anthropic-cli--permission-denied (client denial)
+  "Report CLIENT's tool DENIAL once, including result-only denials.
+For example a Bash denial with auto_mode_unchecked no_verdict explains
+that the safety check gave no verdict rather than judging it unsafe."
+  (let* ((table (map-elt (agent-shell-anthropic-cli--upgrade client) :permission-denials))
+         (id (map-elt denial 'tool_use_id)))
+    (unless (and id (gethash id table))
+      (when id
+        (puthash id t table)
+        (agent-shell-anthropic-cli--fail-open-tool
+         client id (or (map-elt denial 'decision_reason) (map-elt denial 'message) "Permission denied")))
+      (agent-shell-anthropic-cli--call-error-handlers
+       client
+       (concat (format "Claude permission denied: %s" (map-elt denial 'tool_name "tool"))
+               (when-let* ((reason (or (map-elt denial 'decision_reason) (map-elt denial 'message))))
+                 (concat ": " reason))
+               (pcase (map-elt denial 'auto_mode_unchecked)
+                 ("no_verdict" ", the safety check gave no verdict")
+                 ("no_check_in_session" ", the safety check does not run in this session")))
+       denial))))
+
 (defun agent-shell-anthropic-cli--handle-system (client message)
   "Handle CLIENT's system MESSAGE: session metadata, mode and retries."
   (pcase (map-elt message 'subtype)
+    ("model_refusal_fallback"
+     (agent-shell-anthropic-cli--model-fallback client message))
+    ("model_refusal_no_fallback"
+     (when-let* (((agent-shell-anthropic-cli--session-message-p client message))
+                 ((not (agent-shell-anthropic-cli--drop-output-p client message)))
+                 ;; An explicit null denotes an autonomous follow-up.
+                 ((map-elt message 'refused_user_message_uuid t))
+                 (text (or (map-elt message 'api_refusal_explanation) (map-elt message 'content)))
+                 ((stringp text)) ((not (string-empty-p text))))
+       (agent-shell-anthropic-cli--call-error-handlers client text message)))
+    ("permission_denied"
+     (when (agent-shell-anthropic-cli--session-message-p client message)
+       (agent-shell-anthropic-cli--permission-denied client message)))
     ("init"
      (unless (map-elt message 'parent_tool_use_id)
-       (agent-shell-anthropic-cli--adopt-session client (map-elt message 'session_id)))
-     (when-let* ((model (map-elt message 'model)))
-       (agent-shell-anthropic-cli--model-changed client model))
-     (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
+       (agent-shell-anthropic-cli--adopt-session client (map-elt message 'session_id))
+       (when-let* ((model (map-elt message 'model)))
+         (agent-shell-anthropic-cli--model-changed client model))
+       (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode))))
     ("status"
      (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
     ("session_title_changed"
@@ -568,12 +728,15 @@ or forking with the old ID would bring back the old conversation."
      (agent-shell-anthropic-cli--update-commands client (map-elt message 'commands)))
     ("api_retry"
      (agent-shell-anthropic-cli--call-error-handlers
-      client (format "Claude API request failed%s; retrying (attempt %s of %s)"
+      client (format "Claude API request failed%s. Retrying%s (attempt %s of %s)"
                      (if-let* ((status (map-elt message 'error_status)))
                          (format " with status %s" status)
                        "")
+                     (if-let* ((delay (map-elt message 'retry_delay_ms)) ((numberp delay)))
+                         (format " in %.1f seconds" (/ delay 1000.0)) "")
                      (or (map-elt message 'attempt) "?")
-                     (or (map-elt message 'max_retries) "?"))))
+                     (or (map-elt message 'max_retries) "?"))
+      message))
     ("compact_boundary"
      (agent-shell-anthropic-cli--call-error-handlers client "Claude Code compacted the conversation"))
     ("session_state_changed"
@@ -834,8 +997,8 @@ For example, a Read of /tmp/a.el is titled \"Read /tmp/a.el\"."
       ("ExitPlanMode" (when-let* ((plan (map-elt input 'plan)))
                         `(((type . "content") (content . ((type . "text") (text . ,plan))))))))))
 
-(defun agent-shell-anthropic-cli--render-tool-use (client block)
-  "Render CLIENT's tool_use BLOCK as a tool call, or TodoWrite as a plan."
+(defun agent-shell-anthropic-cli--render-tool-use (client block &optional uuid)
+  "Render CLIENT's tool use BLOCK from assistant message UUID."
   (let ((id (map-elt block 'id))
         (name (map-elt block 'name))
         (input (map-elt block 'input)))
@@ -849,7 +1012,8 @@ For example, a Read of /tmp/a.el is titled \"Read /tmp/a.el\"."
                                             (status . ,(or (map-elt todo 'status) "pending"))
                                             (priority . "medium")))
                                         (map-elt input 'todos))))))
-      (puthash id `((:name . ,name) (:input . ,input)) (map-elt client :tool-uses))
+      (remhash id (map-elt client :hidden-tool-uses))
+      (puthash id `((:name . ,name) (:input . ,input) (:message-uuid . ,uuid)) (map-elt client :tool-uses))
       (agent-shell-anthropic-cli--dispatch-update
        client `((sessionUpdate . "tool_call")
                 (toolCallId . ,id)
@@ -904,12 +1068,14 @@ Text and thinking were already rendered from stream events."
     (when-let* ((usage (map-nested-elt message '(message usage))))
       (map-put! client :context-used (agent-shell-anthropic-cli--context-tokens usage))))
   (unless (agent-shell-anthropic-cli--drop-output-p client message)
+    (agent-shell-anthropic-cli--retract-tools
+     client (map-elt message 'supersedes) (map-nested-elt message '(message content)))
     (let* ((id (map-nested-elt message '(message id)))
            (streamed (and id (member id (map-elt (agent-shell-anthropic-cli--upgrade client)
                                                  :streamed-messages)))))
       (dolist (block (map-nested-elt message '(message content)))
         (pcase (map-elt block 'type)
-          ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block))
+          ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block (map-elt message 'uuid)))
           ("text"
            (cond
             ;; Synthetic messages (local command output) are not streamed.
@@ -986,6 +1152,7 @@ Call PROMPT's CALLBACK-KEY callback with VALUE and ARGS."
   ;; A foreground task cannot outlive the turn whose tool call it blocked.
   (clrhash (map-elt client :foreground-tasks))
   (clrhash (map-elt client :tool-uses))
+  (clrhash (map-elt client :hidden-tool-uses))
   (when-let* ((callback (map-elt prompt callback-key)))
     (apply #'agent-shell-anthropic-cli--call-with-buffer client callback value args)))
 
@@ -1017,6 +1184,9 @@ the earlier message, so the turn waits for the result naming the steer.
 Older Claude Code without message names settles on the first result."
   (agent-shell-anthropic-cli--upgrade client)
   (agent-shell-anthropic-cli--report-usage client result)
+  (when (agent-shell-anthropic-cli--session-message-p client result)
+    (dolist (denial (map-elt result 'permission_denials))
+      (agent-shell-anthropic-cli--permission-denied client denial)))
   (agent-shell-anthropic-cli--persist-pending-name client)
   ;; Claude Code reports idle after each result, possibly much later.
   (map-put! client :owed-idles (1+ (map-elt client :owed-idles)))
@@ -1131,6 +1301,7 @@ If Claude Code exited since the last turn, resume the session first."
       (map-put! client :pending-prompt prompt)
       (map-put! client :streamed-messages nil)
       (map-put! client :turn-text nil)
+      (clrhash (map-elt client :permission-denials))
       (condition-case err
           (agent-shell-anthropic-cli--write-user
            client uuid (agent-shell-anthropic-cli--translate-prompt (map-elt params 'prompt)))
@@ -2130,10 +2301,19 @@ appending to its transcript."
 
 (defun agent-shell-anthropic-cli--model-changed (client model)
   "Refresh CLIENT's effort picker after Claude selects MODEL."
-  (let ((before (agent-shell-anthropic-cli--config-options client)))
+  (let ((before (agent-shell-anthropic-cli--config-options client))
+        (previous (map-elt client :current-model-id)))
     (map-put! client :current-model-id model)
+    (when-let* ((buffer (map-elt client :context-buffer))
+                ((buffer-live-p buffer))
+                ((local-variable-p 'agent-shell--state buffer))
+                (state (buffer-local-value 'agent-shell--state buffer))
+                ((eq (map-elt state :client) client))
+                (session (map-elt state :session))
+                ((equal (map-elt session :id) (map-elt client :session-id))))
+      (map-put! session :model-id model))
     (let ((after (agent-shell-anthropic-cli--config-options client)))
-      (unless (equal before after)
+      (unless (and (equal previous model) (equal before after))
         (agent-shell-anthropic-cli--dispatch-update
          client `((sessionUpdate . "config_option_update") (configOptions . ,(or after []))))))))
 

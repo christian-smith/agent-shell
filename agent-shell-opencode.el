@@ -30,6 +30,10 @@
 (require 'agent-shell-ui)
 (require 'shell-maker)
 (require 'acp)
+(require 'button)
+(require 'map)
+(require 'seq)
+(require 'subr-x)
 
 (declare-function agent-shell--indent-string "agent-shell")
 (declare-function agent-shell-welcome-message "agent-shell")
@@ -37,6 +41,26 @@
 (autoload 'agent-shell-make-agent-config "agent-shell")
 (declare-function agent-shell--make-acp-client "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
+(declare-function agent-shell-shell-buffer "agent-shell")
+(declare-function agent-shell-initialized-p "agent-shell")
+(declare-function agent-shell-insert "agent-shell")
+(declare-function agent-shell--prompt-input "agent-shell")
+(declare-function agent-shell--state "agent-shell")
+(declare-function agent-shell--save-tool-call "agent-shell")
+
+(defvar agent-shell-outgoing-request-decorator-functions)
+
+(defconst agent-shell-opencode--child-limit 32
+  "Maximum number of recently observed children retained per shell.")
+
+(defconst agent-shell-opencode--history-limit 32768
+  "Maximum number of recent history characters retained per child.")
+
+(defvar-local agent-shell-opencode--view-state nil
+  "Shell state displayed by an OpenCode child view.")
+
+(defvar-local agent-shell-opencode--view-child-id nil
+  "Child displayed by this view, or nil for the overview.")
 
 (cl-defun agent-shell-opencode-make-authentication (&key api-key none)
   "Create OpenCode authentication configuration.
@@ -167,10 +191,39 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :default-config-options (lambda () agent-shell-opencode-default-config-options)
    :install-instructions "See https://opencode.ai/docs for installation."))
 
+(defun agent-shell-opencode--decorate-request (event)
+  "Negotiate isolated child notifications in an initialize request EVENT.
+OpenCode's dedicated child stream includes text and lifecycle updates.
+Keep compaction markers until the shell supports ACP's preview updates."
+  (let ((request (map-elt event :acp-request)))
+    (when (and (equal (map-elt request :method) "initialize")
+               (memq (map-nested-elt event '(:state :agent-config :identifier)) '(opencode deepseek)))
+      (setq request (copy-tree request))
+      (let* ((params (map-elt request :params))
+             (capabilities (map-elt params 'clientCapabilities))
+             (meta (map-elt capabilities '_meta)))
+        (setf (map-elt meta 'opencode/child-session-updates) t)
+        (setf (map-elt capabilities '_meta) meta)
+        (setf (map-elt params 'clientCapabilities) capabilities)
+        (setf (map-elt request :params) params)))
+    request))
+
+(add-hook 'agent-shell-outgoing-request-decorator-functions #'agent-shell-opencode--decorate-request)
+
 (defun agent-shell-opencode--observe-notification (event)
-  "Report OpenCode retry and compaction notices from EVENT.
-OpenCode also serves custom profiles.  Only inspect its namespaced
-metadata, leaving ordinary session updates to the shell."
+  "Observe OpenCode retry, compaction and child session EVENT.
+Consume dedicated child notifications so they cannot change the parent
+conversation.  Leave ordinary session updates to the shell."
+  (if (equal (map-nested-elt event '(:acp-notification method))
+             "opencode/session/child_update")
+      (progn
+        (agent-shell-opencode--observe-child event)
+        t)
+    (agent-shell-opencode--observe-status event)
+    nil))
+
+(defun agent-shell-opencode--observe-status (event)
+  "Report retry and compaction markers in EVENT without provider errors."
   (let* ((notification (map-elt event :acp-notification))
          (update (map-nested-elt notification '(params update)))
          (meta (map-elt update '_meta)))
@@ -188,8 +241,261 @@ metadata, leaving ordinary session updates to the shell."
           (message "%s scheduled retry %s at %s" source
                    (map-elt retry 'attempt) (map-elt retry 'nextRetryAt)))
         (when-let* ((status (map-nested-elt meta '(opencode/compaction status))))
-          (message "%s context compaction %s" source status)))))
-  nil)
+          (message "%s context compaction %s" source status))))))
+
+(defun agent-shell-opencode--children (state)
+  "Return STATE's bounded child cache for its current session."
+  (unless (assq :opencode-children state)
+    (nconc state (list (cons :opencode-children nil))))
+  (let ((cache (map-elt state :opencode-children))
+        (session-id (map-nested-elt state '(:session :id))))
+    (unless (and cache (equal (map-elt cache :session-id) session-id))
+      (setq cache (list (cons :session-id session-id)
+                        (cons :children nil)
+                        (cons :overview (map-elt cache :overview))
+                        (cons :detail (map-elt cache :detail))))
+      (map-put! state :opencode-children cache))
+    cache))
+
+(defun agent-shell-opencode--child-status (value)
+  "Convert the external lifecycle VALUE into an internal status symbol."
+  (pcase value
+    ("created" 'created)
+    ("running" 'running)
+    ("completed" 'completed)
+    ("failed" 'failed)
+    ("interrupted" 'interrupted)))
+
+(defun agent-shell-opencode--history-append (child text)
+  "Append TEXT to CHILD's bounded recent history."
+  (when (and (stringp text) (not (string-empty-p text)))
+    (let* ((old (map-elt child :history))
+           (room (- agent-shell-opencode--history-limit (length text))))
+      (when (< room (length old))
+        (map-put! child :truncated t))
+      (map-put! child :history
+                (if (<= room 0)
+                    (substring-no-properties text (- room))
+                  (concat (if (> (length old) room) (substring old (- room)) old)
+                          (substring-no-properties text)))))))
+
+(defun agent-shell-opencode--record-child-update (child update)
+  "Record a safe display subset of UPDATE in CHILD.
+Tool input, output, attachments and provider error objects are not retained."
+  (let ((kind (map-elt update 'sessionUpdate)))
+    (pcase kind
+      ((or "agent_message_chunk" "agent_thought_chunk" "user_message_chunk")
+       (when (equal (map-nested-elt update '(content type)) "text")
+         (let ((message-key (cons kind (map-elt update 'messageId))))
+           (unless (equal message-key (map-elt child :message-key))
+             (agent-shell-opencode--history-append
+              child (format "\n\n%s:\n" (pcase kind
+                                           ("agent_message_chunk" "Assistant")
+                                           ("agent_thought_chunk" "Thought")
+                                           (_ "User"))))
+             (map-put! child :message-key message-key))
+           (agent-shell-opencode--history-append child (map-nested-elt update '(content text))))))
+      ((or "tool_call" "tool_call_update")
+       (map-put! child :message-key nil)
+       (agent-shell-opencode--history-append
+        child (format "\nTool %s: %s [%s]\n"
+                      (or (map-elt update 'toolCallId) "")
+                      (or (map-elt update 'title) "update")
+                      (or (map-elt update 'status) "pending"))))
+      ("session_info_update"
+       (when-let* ((status (map-nested-elt update '(_meta opencode/compaction status))))
+         (agent-shell-opencode--history-append child (format "\nContext compaction: %s\n" status)))
+       (when-let* ((retry (map-nested-elt update '(_meta opencode/retry))))
+         (agent-shell-opencode--history-append
+          child (format "\nRetry %s scheduled at %s\n"
+                        (map-elt retry 'attempt) (map-elt retry 'nextRetryAt))))))))
+
+(defun agent-shell-opencode--observe-child (event)
+  "Record a dedicated child EVENT belonging to the shell's active session."
+  (let* ((state (map-elt event :state))
+         (params (map-nested-elt event '(:acp-notification params)))
+         (root-id (map-elt params 'rootSessionId))
+         (id (map-elt params 'childSessionId)))
+    (when (and (stringp root-id) (stringp id)
+               (equal root-id (map-nested-elt state '(:session :id)))
+               (not (equal root-id id))
+               (not (map-elt state :pending-restore)))
+      (let* ((cache (agent-shell-opencode--children state))
+             (children (map-elt cache :children))
+             (child (or (map-elt children id)
+                        (list (cons :id id) (cons :parent-id nil) (cons :depth nil)
+                              (cons :title nil) (cons :status 'created) (cons :history "")
+                              (cons :message-key nil) (cons :truncated nil)))))
+        (map-put! child :parent-id (map-elt params 'parentSessionId))
+        (map-put! child :depth (map-elt params 'depth))
+        (when-let* ((title (map-elt params 'title))
+                    ((stringp title)))
+          (map-put! child :title (substring-no-properties title 0 (min 512 (length title)))))
+        (pcase (map-elt params 'type)
+          ("status"
+           (when-let* ((status (agent-shell-opencode--child-status (map-elt params 'status))))
+             (map-put! child :status status)
+             (agent-shell-opencode--history-append child (format "\nStatus: %s\n" status))))
+          ("update"
+           (let* ((update (map-elt params 'update))
+                  (tool-id (map-elt update 'toolCallId))
+                  (status (map-elt update 'status)))
+             (agent-shell-opencode--record-child-update child update)
+             ;; Permission requests still enter the parent shell.  Settle
+             ;; their existing tool records so end-of-turn cleanup can
+             ;; discard them, without rendering child activity there.
+             (when (and (member (map-elt update 'sessionUpdate) '("tool_call" "tool_call_update"))
+                        (member status '("completed" "failed"))
+                        (stringp tool-id) (string-prefix-p (concat id ":") tool-id)
+                        (map-nested-elt state (list :tool-calls tool-id)))
+               (agent-shell--save-tool-call state tool-id (list (cons :status status)))))))
+        (map-put! cache :children
+                  (seq-take (cons (cons id child)
+                                  (seq-remove (lambda (entry) (equal (car entry) id)) children))
+                            agent-shell-opencode--child-limit))
+        (dolist (buffer (list (map-elt cache :overview) (map-elt cache :detail)))
+          (when (buffer-live-p buffer)
+            (with-current-buffer buffer
+              (when (and (derived-mode-p 'agent-shell-opencode-children-mode)
+                         (eq agent-shell-opencode--view-state state))
+                (agent-shell-opencode--refresh-view (equal (map-elt params 'type) "status"))))))))))
+
+(defvar-local agent-shell-opencode--refresh-timer nil)
+
+(defun agent-shell-opencode--refresh-view (immediate)
+  "Coalesce streamed redraws in this view unless IMMEDIATE is non-nil."
+  (cond
+   (immediate (agent-shell-opencode-refresh-children))
+   ((not agent-shell-opencode--refresh-timer)
+    (let ((view (current-buffer)))
+      (setq agent-shell-opencode--refresh-timer
+            (run-at-time 0.15 nil
+                         (lambda ()
+                           (when (buffer-live-p view)
+                             (with-current-buffer view
+                               (when (derived-mode-p 'agent-shell-opencode-children-mode)
+                                 (agent-shell-opencode-refresh-children)))))))))))
+
+(defun agent-shell-opencode--close-views (state)
+  "Release child views that would otherwise retain the closed shell's STATE."
+  (let ((cache (map-elt state :opencode-children)))
+    (dolist (key '(:overview :detail))
+      (when-let* ((view (map-elt cache key))
+                  ((buffer-live-p view))
+                  ((eq (buffer-local-value 'agent-shell-opencode--view-state view) state)))
+        (kill-buffer view)))))
+
+(defvar agent-shell-opencode-children-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map (kbd "g") #'agent-shell-opencode-refresh-children)
+    map)
+  "Keymap for OpenCode child views.")
+
+(define-derived-mode agent-shell-opencode-children-mode special-mode "Agent Children"
+  "Display observed OpenCode child sessions without changing the parent.
+Use RET on a child to inspect its history, and g to refresh the cache view."
+  (buffer-disable-undo))
+
+(defun agent-shell-opencode-refresh-children ()
+  "Refresh the current child view from its shell's bounded in-memory history."
+  (interactive)
+  (unless agent-shell-opencode--view-state
+    (user-error "Not an OpenCode child view"))
+  (when agent-shell-opencode--refresh-timer
+    (cancel-timer agent-shell-opencode--refresh-timer)
+    (setq agent-shell-opencode--refresh-timer nil))
+  (let* ((state agent-shell-opencode--view-state)
+         (children (map-elt (agent-shell-opencode--children state) :children))
+         (child (map-elt children agent-shell-opencode--view-child-id))
+         (saved-point (point))
+         (inhibit-read-only t))
+    (erase-buffer)
+    (insert (format "Child sessions for %s\nSession: %s\n\n"
+                    (or (buffer-name (map-elt state :buffer)) "closed shell")
+                    (map-nested-elt state '(:session :id))))
+    (if agent-shell-opencode--view-child-id
+        (if child
+            (insert (format "%s\nID: %s\nParent: %s\nDepth: %s\nStatus: %s\n\n%s%s"
+                            (or (map-elt child :title) "Untitled child")
+                            (map-elt child :id) (map-elt child :parent-id)
+                            (map-elt child :depth) (map-elt child :status)
+                            (if (map-elt child :truncated) "[Earlier history discarded]\n" "")
+                            (map-elt child :history)))
+          (insert "This child is no longer in the recent history cache.\n"))
+      (insert "Select a child to see its recent history.\n\n")
+      (dolist (entry children)
+        (let ((id (car entry)) (info (cdr entry)))
+          (insert-text-button
+           (format "%s [%s] (depth %s)" (or (map-elt info :title) id)
+                   (map-elt info :status) (map-elt info :depth))
+           'follow-link t
+           'action (lambda (_button) (agent-shell-opencode--show-child-view state id)))
+          (insert (format "\n  %s\n" id))))
+      (unless children (insert "No child updates observed in this session.\n")))
+    (insert "\nHistory includes only recent updates received by this shell.\n")
+    (goto-char (min saved-point (point-max)))
+    (set-buffer-modified-p nil)))
+
+(defun agent-shell-opencode--show-child-view (state &optional child-id)
+  "Display STATE's child overview, or the history of CHILD-ID."
+  (let* ((cache (agent-shell-opencode--children state))
+         (key (if child-id :detail :overview))
+         (buffer (map-elt cache key)))
+    (unless (or (buffer-live-p (map-elt cache :overview)) (buffer-live-p (map-elt cache :detail)))
+      (with-current-buffer (map-elt state :buffer)
+        (add-hook 'kill-buffer-hook (lambda () (agent-shell-opencode--close-views state)) nil t)))
+    (unless (buffer-live-p buffer)
+      (setq buffer (generate-new-buffer
+                    (format "*%s %s*" (buffer-name (map-elt state :buffer))
+                            (if child-id "Child History" "Children"))))
+      (map-put! cache key buffer))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'agent-shell-opencode-children-mode)
+        (agent-shell-opencode-children-mode))
+      (setq agent-shell-opencode--view-state state
+            agent-shell-opencode--view-child-id child-id)
+      (agent-shell-opencode-refresh-children))
+    (pop-to-buffer buffer)))
+
+(defun agent-shell-opencode--shell-state ()
+  "Return the current OpenCode or DeepSeek shell state, or signal an error."
+  (let* ((buffer (or (and agent-shell-opencode--view-state
+                          (map-elt agent-shell-opencode--view-state :buffer))
+                     (agent-shell-shell-buffer :no-create t)))
+         (state (and (buffer-live-p buffer)
+                     (with-current-buffer buffer (agent-shell--state)))))
+    (unless (memq (map-nested-elt state '(:agent-config :identifier)) '(opencode deepseek))
+      (user-error "Select an OpenCode or DeepSeek shell"))
+    state))
+
+;;;###autoload
+(defun agent-shell-opencode-show-children ()
+  "Show live child progress and recent history for OpenCode or DeepSeek.
+The view retains up to 32 recently observed children and 32768 history
+characters per child.  It never loads or resumes a child session."
+  (interactive)
+  (agent-shell-opencode--show-child-view (agent-shell-opencode--shell-state)))
+
+;;;###autoload
+(defun agent-shell-opencode-compact ()
+  "Manually compact the current OpenCode or DeepSeek session.
+Submit the server's advertised /compact command through the normal prompt
+lifecycle.  Refuse active turns and nonempty drafts."
+  (interactive)
+  (let* ((state (agent-shell-opencode--shell-state))
+         (buffer (map-elt state :buffer)))
+    (with-current-buffer buffer
+      (unless (agent-shell-initialized-p)
+        (user-error "Starting agent, please wait"))
+      (when (shell-maker-busy)
+        (user-error "Wait for the current turn before compacting"))
+      (unless (seq-some (lambda (command) (equal (map-elt command 'name) "compact"))
+                        (map-elt state :available-commands))
+        (user-error "This server has not advertised /compact"))
+      (when (agent-shell--prompt-input)
+        (user-error "Submit or clear the current draft before compacting"))
+      (agent-shell-insert :text "/compact" :submit t :no-focus t :shell-buffer buffer))))
 
 ;;;###autoload
 (defun agent-shell-opencode-start-agent ()
