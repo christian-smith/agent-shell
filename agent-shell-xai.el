@@ -36,8 +36,8 @@
   "Icon name for xAI / Grok Build (from lobe-icons).")
 
 (eval-when-compile
-  (require 'agent-shell-ui)
-(require 'cl-lib))
+  (require 'cl-lib))
+(require 'agent-shell-ui)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -219,8 +219,13 @@ ACP over stdio: grok agent stdio"))
 `x.ai/interject' is fire-and-forget from the model's perspective: Grok
 adds the text to its pending interjection buffer and applies it at its next
 safe point.  The RPC response is still the only acknowledgement that the
-server accepted that buffer entry."
-  (equal (map-elt result 'status) "queued"))
+server accepted that buffer entry.  Grok wraps extension replies in a
+`result' of their own, inside the JSON-RPC one:
+
+  (agent-shell-xai--interjection-queued-p
+   \='((result . ((status . \"queued\")))))
+  => t"
+  (equal (map-nested-elt result '(result status)) "queued"))
 
 (defun agent-shell-xai--handle-busy-prompt (event)
   "Send busy-prompt EVENT to Grok as a mid-turn interjection."

@@ -27,6 +27,7 @@
 
 (eval-when-compile
   (require 'cl-lib))
+(require 'agent-shell-ui)
 (require 'shell-maker)
 (require 'acp)
 
@@ -176,7 +177,12 @@ metadata, leaving ordinary session updates to the shell."
     (when (and (equal (map-elt notification 'method) "session/update")
                (equal (map-elt update 'sessionUpdate) "session_info_update")
                (not (map-nested-elt event '(:state :pending-restore))))
-      (let ((source (or (map-nested-elt meta '(opencode/child-session title)) "OpenCode")))
+      (let ((source (concat (agent-shell-ui--question-source
+                             (map-nested-elt event '(:state :buffer))
+                             (or (map-nested-elt event '(:state :agent-config :mode-line-name)) "OpenCode"))
+                            (when-let* ((title (map-nested-elt meta '(opencode/child-session title))))
+                              (format " (%s)" title))
+                            ":")))
         ;; Don't echo provider error bodies or trigger another retry.
         (when-let* ((retry (map-elt meta 'opencode/retry)))
           (message "%s scheduled retry %s at %s" source

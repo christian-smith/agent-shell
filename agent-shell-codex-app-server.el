@@ -26,9 +26,9 @@
 ;;; Code:
 
 (eval-when-compile
-  (require 'agent-shell-ui)
-(require 'cl-lib))
+  (require 'cl-lib))
 (require 'acp)
+(require 'agent-shell-ui)
 (require 'agent-shell-session-name)
 (require 'agent-shell-status-display)
 (require 'button)
@@ -1152,6 +1152,8 @@ held up or dropped by the PTY line discipline."
     (map-put! client :current-model-id model-id)
     (map-put! client :reasoning-effort effort)
     (agent-shell-codex-app-server--synchronize-models client)
+    ;; Availability depends on the model: Reserve offers no Persistent mode.
+    (agent-shell-codex-app-server--announce-commands client)
     (unless (equal previous effort)
       (agent-shell-codex-app-server--dispatch-current-mode-update client effort))))
 
@@ -1937,7 +1939,7 @@ An optional `:on-success' callback runs after Codex accepts the input."
               ((equal turn-id pending-turn-id))
               (prompt (map-elt event :prompt))
               ;; Local settings commands must never become turn/steer input.
-              ((not (member (string-trim-right prompt) '("/persistent" "/goal"))))
+              ((not (agent-shell-codex-app-server-local-command client prompt)))
               (fallback (map-elt event :fallback)))
     (condition-case nil
         (progn
@@ -2725,13 +2727,21 @@ return any incomplete trailing text unchanged and discard the buffer."
   "Show ITEM's unstreamed text and structured questions once for CLIENT."
   (let* ((id (map-elt item 'id))
          (streamed (agent-shell-codex-app-server--state-table client :streamed-messages))
-         (display (map-nested-elt item '(moderation display mode))))
-    (unless (or (member display '("hide" "block"))
-                (and (map-nested-elt item '(moderation moderated)) (not (equal display "show"))))
-      (unless (gethash id streamed)
-        (agent-shell-codex-app-server--dispatch-agent-message
-         client id (agent-shell-codex-app-server--resolve-citation-text
-                    client id (or (map-elt item 'text) "") t)))
+         (display (map-nested-elt item '(moderation display mode)))
+         (withheld (or (member display '("hide" "block"))
+                       (and (map-nested-elt item '(moderation moderated))
+                            (not (equal display "show"))))))
+    (cond
+     ((gethash id streamed))
+     ;; Say so, or the turn would end with no answer and no reason.
+     (withheld
+      (agent-shell-codex-app-server--call-error-handlers
+       client "Codex withheld an answer after moderation"))
+     (t
+      (agent-shell-codex-app-server--dispatch-agent-message
+       client id (agent-shell-codex-app-server--resolve-citation-text
+                  client id (or (map-elt item 'text) "") t))))
+    (unless withheld
       (agent-shell-codex-app-server--show-async-questions client item))
     (remhash id streamed)))
 
@@ -3495,7 +3505,12 @@ Call SUCCESS or FAILURE in BUFFER.  Never send a prompt to change settings."
              (model (unless (or active (member current models))
                       (unless models
                         (user-error "No available Codex model advertises Persistent mode"))
-                      (completing-read "Switch to a Persistent model: " models nil t)))
+                      ;; A queued command can ask while another shell has focus.
+                      (completing-read
+                       (concat (agent-shell-ui--make-question-prefix
+                                (map-elt client :context-buffer) "Codex")
+                               "Switch to a Persistent model: ")
+                       models nil t)))
              (effort (if active
                          (agent-shell-codex-app-server--effort-after-persistent client)
                        "persistent")))
@@ -3538,7 +3553,11 @@ reasoning effort when supported, keeping the selected model."
          (choices (mapcar (lambda (option) (map-elt option 'reasoningEffort))
                           (agent-shell-codex-app-server--efforts model))))
     (unless choices (user-error "No reasoning efforts advertised for this turn"))
-    (let ((effort (completing-read "Effort for this turn only: " choices nil t)))
+    (let ((effort (completing-read
+                   (concat (agent-shell-ui--make-question-prefix
+                            (map-elt client :context-buffer) "Codex")
+                           "Effort for this turn only: ")
+                   choices nil t)))
       (unless (and (member effort choices)
                    (eq client (agent-shell-codex-app-server--running-client))
                    (equal turn (agent-shell-codex-app-server--current-turn-id client)))
@@ -3553,15 +3572,14 @@ reasoning effort when supported, keeping the selected model."
                        (_ (message "Codex did not confirm the effort change"))))
        :on-failure #'agent-shell-codex-app-server--settings-failed))))
 
-(defun agent-shell-codex-app-server--persistent-command (params)
-  "Return a bare Persistent command in PARAMS, preserving other input."
-  (let* ((blocks (map-elt params 'prompt))
-         (block (and (= (length blocks) 1) (seq-first blocks)))
-         (text (and (equal (map-elt block 'type) "text") (map-elt block 'text))))
-    (when (stringp text)
-      (pcase (string-trim-right text)
-        ("/persistent" 'toggle)
-        ("/goal" 'enable)))))
+(defun agent-shell-codex-app-server-local-command (client text)
+  "Return the local effort operation for CLIENT's bare command TEXT.
+Only a single command is local.  Additional text is ordinary model input."
+  (when (and (stringp text) (string-prefix-p "/" text)
+             (consp client) (agent-shell-codex-app-server-client-p client))
+    (pcase (downcase (string-trim-right text))
+      ("/persistent" 'toggle)
+      ("/goal" 'enable))))
 
 (defun agent-shell-codex-app-server--announce-commands (client)
   "Advertise local Codex commands to CLIENT's shell."
@@ -3569,8 +3587,13 @@ reasoning effort when supported, keeping the selected model."
          (when (or (agent-shell-codex-app-server--persistent-models client)
                    (equal (map-elt client :reasoning-effort) "persistent"))
            '(((name . "persistent") (description . "Toggle Persistent mode"))
-             ((name . "goal") (description . "Enable Persistent mode"))))))
-    (unless (equal commands (map-elt (bound-and-true-p agent-shell--state) :available-commands))
+             ((name . "goal") (description . "Enable Persistent mode")))))
+        ;; Settings notifications arrive in whichever buffer is current.
+        (state (when-let* ((shell (map-elt client :context-buffer))
+                           ((buffer-live-p shell))
+                           ((local-variable-p 'agent-shell--state shell)))
+                 (buffer-local-value 'agent-shell--state shell))))
+    (unless (equal commands (map-elt state :available-commands))
       (agent-shell-codex-app-server--dispatch-notification
        client
        `((method . "session/update")
@@ -3678,7 +3701,13 @@ pages are loaded."
   (when sync
     (error "Synchronous requests are not supported by codex app-server transport"))
   (let* ((method (map-elt request :method))
-         (params (or (map-elt request :params) '())))
+         (params (or (map-elt request :params) '()))
+         (command (when-let* (((equal method "session/prompt"))
+                              (blocks (map-elt params 'prompt))
+                              ((= (length blocks) 1))
+                              (block (seq-first blocks))
+                              ((equal (map-elt block 'type) "text")))
+                    (agent-shell-codex-app-server-local-command client (map-elt block 'text)))))
     (pcase method
       ((and _ (guard (map-elt client :reconnecting)))
        (when on-failure
@@ -3853,18 +3882,19 @@ pages are loaded."
                           (when on-success (funcall on-success `((modeId . ,mode-id)))))
             :on-failure on-failure)))))
       ((and "session/prompt" (guard (not (map-elt client :pending-prompt)))
-            (guard (agent-shell-codex-app-server--persistent-command params)))
+            (guard command))
        (let ((failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
          (condition-case err
              (agent-shell-codex-app-server--persistent
-              client (eq (agent-shell-codex-app-server--persistent-command params) 'enable)
+              client (eq command 'enable)
               buffer
               (lambda ()
                 (message "Codex: %s (%s)" (map-elt client :current-model-id)
                          (map-elt client :reasoning-effort))
                 (when on-success (funcall on-success '((stopReason . "end_turn")))))
               failure)
-           ((quit error)
+           (quit (when on-success (funcall on-success '((stopReason . "cancelled")))))
+           (error
             (funcall failure (agent-shell-codex-app-server--make-error
                               (error-message-string err)) nil)))))
       ("session/prompt"

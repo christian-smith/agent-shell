@@ -102,6 +102,13 @@ Claude Code still resumes the whole conversation."
   :type 'number
   :group 'agent-shell)
 
+(defconst agent-shell-anthropic-cli--autonomous-origins
+  '("task-notification" "peer" "coordinator" "observer" "observer-activity")
+  "Result origins of cycles Claude Code starts on its own.
+Matches the Claude ACP adapter's `AUTONOMOUS_RESULT_ORIGINS'.  Any other
+origin ends the user's turn: `auto-continuation' continues it, and
+waiting on an unknown kind would leave the prompt running forever.")
+
 (defvar agent-shell-anthropic-cli--instance-count 0
   "Counter used to name Claude Code processes.")
 
@@ -489,10 +496,13 @@ An exit of a process CLIENT already replaced is ignored."
     (_ nil)))
 
 (defun agent-shell-anthropic-cli--reset-conversation (client)
-  "Start a fresh conversation in CLIENT's ongoing session.
-Keep the prompt callbacks, session ID, and previous scrollback intact."
+  "Start a fresh conversation in CLIENT's running process.
+Keep the prompt callbacks and previous scrollback intact.  Claude Code
+names the new session in its next `init' message."
   (agent-shell-anthropic-cli--upgrade client)
-  (dolist (key '(:pending-name :context-used :message-id :streamed-messages :turn-text))
+  (dolist (key '(:pending-name :context-used :message-id :streamed-messages :turn-text
+                               ;; A restart must not fork the discarded conversation again.
+                               :fork-source))
     (map-put! client key nil))
   (dolist (key '(:background-tasks :foreground-tasks :tool-uses :hidden-tool-uses :pending-forms))
     (clrhash (map-elt client key)))
@@ -507,6 +517,23 @@ Keep the prompt callbacks, session ID, and previous scrollback intact."
   (agent-shell-anthropic-cli--dispatch-update client '((sessionUpdate . "plan") (entries . [])))
   (agent-shell-anthropic-cli--dispatch-update client '((sessionUpdate . "usage_update") (used . 0))))
 
+(defun agent-shell-anthropic-cli--adopt-session (client session-id)
+  "Follow CLIENT's Claude Code process to SESSION-ID.
+Commands such as /clear move the process to a new session.  Restarting
+or forking with the old ID would bring back the old conversation."
+  (let ((previous (map-elt client :session-id)))
+    (when (and (stringp session-id) (not (string-empty-p session-id))
+               (not (equal session-id previous)))
+      (map-put! client :session-id session-id)
+      (when-let* ((buffer (map-elt client :context-buffer))
+                  ((buffer-live-p buffer))
+                  ((local-variable-p 'agent-shell--state buffer))
+                  (state (buffer-local-value 'agent-shell--state buffer))
+                  ((eq (map-elt state :client) client))
+                  (session (map-elt state :session))
+                  ((equal (map-elt session :id) previous)))
+        (map-put! session :id session-id)))))
+
 (defun agent-shell-anthropic-cli--set-mode (client mode)
   "Record CLIENT's permission MODE and tell the shell when it changed."
   (when (and (stringp mode) (not (equal mode (map-elt client :current-mode-id))))
@@ -518,11 +545,25 @@ Keep the prompt callbacks, session ID, and previous scrollback intact."
   "Handle CLIENT's system MESSAGE: session metadata, mode and retries."
   (pcase (map-elt message 'subtype)
     ("init"
+     (unless (map-elt message 'parent_tool_use_id)
+       (agent-shell-anthropic-cli--adopt-session client (map-elt message 'session_id)))
      (when-let* ((model (map-elt message 'model)))
        (agent-shell-anthropic-cli--model-changed client model))
      (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
     ("status"
      (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
+    ("session_title_changed"
+     (let ((title (map-elt message 'title))
+           (session (map-elt client :session-id)))
+       (when (and (not (map-elt message 'parent_tool_use_id))
+                  (equal session (map-elt message 'session_id session))
+                  (stringp title) (not (string-empty-p (string-trim title)))
+                  (not (string-match-p "[[:cntrl:]]" title)))
+         (map-put! client :pending-name nil)
+         (agent-shell-anthropic-cli--apply-session-name client session title))))
+    ((or "mirror_error" "session_writes_lost")
+     (agent-shell-anthropic-cli--call-error-handlers
+      client "Claude Code could not save session data. Resuming may omit recent messages."))
     ("commands_changed"
      (agent-shell-anthropic-cli--update-commands client (map-elt message 'commands)))
     ("api_retry"
@@ -731,7 +772,8 @@ turn arrives until that turn's result."
                        "agent_thought_chunk" (map-elt delta 'thinking)))))))))))
 
 (defun agent-shell-anthropic-cli--note-text (client message-id)
-  "Record that CLIENT showed text of MESSAGE-ID in the current turn."
+  "Record that CLIENT showed text of MESSAGE-ID in the current turn.
+MESSAGE-ID is (ID . TEXT) for one block of a message that never streamed."
   (agent-shell-anthropic-cli--upgrade client)
   (map-put! client :turn-text t)
   (when (and message-id (not (member message-id (map-elt client :streamed-messages))))
@@ -877,8 +919,13 @@ Text and thinking were already rendered from stream events."
             ;; arrives only here.
             ((and (stringp (map-elt block 'text))
                   (not (string-empty-p (map-elt block 'text)))
-                  (not streamed))
-             (agent-shell-anthropic-cli--note-text client id)
+                  (not streamed)
+                  (not (and id (member (cons id (map-elt block 'text))
+                                       (map-elt client :streamed-messages)))))
+             ;; Claude Code sends each block as a message with the same ID,
+             ;; so record the block rather than the whole message.
+             (agent-shell-anthropic-cli--note-text
+              client (and id (cons id (map-elt block 'text))))
              (agent-shell-anthropic-cli--dispatch-update
               client (agent-shell-anthropic-cli--text-update
                       "agent_message_chunk" (map-elt block 'text) id))))))))))
@@ -989,8 +1036,8 @@ Older Claude Code without message names settles on the first result."
   (progn
     (when-let* ((prompt (map-elt client :pending-prompt)))
       (let* ((waiting (map-elt prompt :waiting))
-             (origin (map-nested-elt result '(origin kind)))
-             (autonomous (and origin (not (equal origin "human")))))
+             (autonomous (member (map-nested-elt result '(origin kind))
+                                 agent-shell-anthropic-cli--autonomous-origins)))
         (setq waiting
               (cond
                ;; A cycle Claude Code started itself (a background task

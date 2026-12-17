@@ -10966,7 +10966,8 @@ reads the buffer's prompt capabilities."
     ;; Seed the session title with the first user prompt so consumers
     ;; (e.g. agent-shell-manager) have something to display before any
     ;; agent-supplied title arrives.
-    (unless (map-nested-elt agent-shell--state '(:session :title))
+    (unless (or (map-nested-elt agent-shell--state '(:session :title))
+                (agent-shell--local-command-p expanded-prompt))
       (agent-shell--set-session-title (substring-no-properties prompt)))
 
     (agent-shell--append-transcript
@@ -12006,7 +12007,11 @@ ACTIONS as per `agent-shell--make-permission-action'."
                                  (agent-shell-interrupt t))))
                 :on-exit (lambda ()
                            (if-let* ((choice (condition-case nil
-                                                 (if (y-or-n-p "Accept changes?")
+                                                 (if (y-or-n-p
+                                                      (concat (agent-shell-ui--make-question-prefix
+                                                               shell-buffer
+                                                               (map-nested-elt state '(:agent-config :mode-line-name)))
+                                                              "Accept changes?"))
                                                      'accept
                                                    'reject)
                                                (quit 'ignore)))

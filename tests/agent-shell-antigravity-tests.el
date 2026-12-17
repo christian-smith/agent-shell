@@ -158,6 +158,21 @@ and a cancelled one does not queue the refused steer."
        client 1 '((stopReason . "end_turn") (usage . ((totalTokens . 5)))))
       (should (equal (map-nested-elt turn-result '(usage totalTokens)) 5)))))
 
+(ert-deftest agent-shell-antigravity-turn-ending-during-failed-steer-write ()
+  "A turn that ends while its steer is being written still finishes the shell."
+  (agent-shell-antigravity-tests--with-client
+    (let (turn-result)
+      (agent-shell-antigravity-tests--start-turn client (lambda (result) (setq turn-result result)))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (&rest _)
+                   (agent-shell-antigravity-tests--respond
+                    client 1 '((stopReason . "end_turn") (usage . ((totalTokens . 5)))))
+                   (error "Process write failed"))))
+        (should-not (agent-shell-antigravity--handle-busy-prompt
+                     (agent-shell-antigravity-tests--event client shell #'ignore))))
+      (should (equal (map-nested-elt turn-result '(usage totalTokens)) 5))
+      (should-not (map-elt client :pending-requests)))))
+
 (ert-deftest agent-shell-antigravity-busy-prompt-declines ()
   "Without a running prompt, with a blank prompt, or while the user is
 asked something, the input is left to the next-turn queue."

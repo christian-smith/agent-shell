@@ -72,8 +72,11 @@
                         (:acp-notification
                          (method . "session/update")
                          (params (update (sessionUpdate . "session_info_update") (_meta . ,meta)))))))))
-        (should (equal notices '("Research context compaction completed"
-                                 "OpenCode scheduled retry 2 at 12:00Z")))))))
+        ;; Name the shell, since it need not be the one with focus.
+        (let ((source (agent-shell-ui--question-source (current-buffer) (map-elt config :mode-line-name))))
+          (should (string-prefix-p (map-elt config :mode-line-name) source))
+          (should (equal notices (list (concat source " (Research): context compaction completed")
+                                       (concat source ": scheduled retry 2 at 12:00Z")))))))))
 
 (provide 'agent-shell-opencode-tests)
 ;;; agent-shell-opencode-tests.el ends here

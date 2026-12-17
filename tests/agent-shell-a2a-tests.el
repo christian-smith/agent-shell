@@ -1055,7 +1055,7 @@
                      (pcase provider
                        ('codex '((turnId . "turn")))
                        ('claude '((outcome . "injected")))
-                       ('grok '((status . "queued")))))
+                       ('grok '((result . ((status . "queued")))))))
             (should accepted)
             (should (equal (map-nested-elt event '(:data :prompt)) "Update the plan"))
             (should (eq (map-nested-elt event '(:data :source)) 'a2a))))))))

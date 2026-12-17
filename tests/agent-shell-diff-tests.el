@@ -339,6 +339,34 @@ point."
       (when (buffer-live-p shell-buf)
         (kill-buffer shell-buf)))))
 
+(ert-deftest agent-shell-diff-approval-names-its-shell-test ()
+  "Closing a diff asks for approval by shell, and still answers the request."
+  (let* ((shell-buf (generate-new-buffer "Codex Agent @ checkout / deploy"))
+         (state (list (cons :buffer shell-buf)
+                      (cons :agent-config '((:mode-line-name . "Codex")))
+                      (cons :tool-calls
+                            (list (cons "tc-1" (list (cons :status "pending")))))))
+         (view-fn (with-current-buffer shell-buf
+                    (setq major-mode 'agent-shell-mode)
+                    (agent-shell--make-diff-viewing-function
+                     :diffs '(((:old . "hello\n") (:new . "world\n") (:file . "test.el")))
+                     :actions '(((:kind . "allow_once") (:option . "Allow") (:option-id . "allow")))
+                     :client nil
+                     :request-id "req-1"
+                     :state state
+                     :tool-call-id "tc-1")))
+         asked sent)
+    (unwind-protect
+        (cl-letf (((symbol-function 'y-or-n-p) (lambda (prompt) (setq asked prompt) t))
+                  ((symbol-function 'agent-shell--send-permission-response)
+                   (lambda (&rest args) (setq sent args))))
+          (funcall view-fn)
+          (kill-buffer (map-nested-elt state '(:tool-calls "tc-1" :diff-buffer)))
+          (should (equal asked "[Codex Agent @ checkout / deploy] Accept changes?"))
+          (should (equal (plist-get sent :option-id) "allow")))
+      (when (buffer-live-p shell-buf)
+        (kill-buffer shell-buf)))))
+
 (ert-deftest agent-shell-diff-reuses-existing-buffer-test ()
   "Test that invoking the diff viewer twice reuses the same buffer."
   (let* ((shell-buf (generate-new-buffer " *test-shell*"))

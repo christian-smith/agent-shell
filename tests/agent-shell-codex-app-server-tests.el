@@ -11,6 +11,10 @@
 (defvar agent-shell--stream-render-interval)
 (defvar agent-shell--transcript-file)
 (defvar agent-shell-persistent-prompt-enabled)
+(defvar agent-shell-prompt-queue-merge)
+(defvar agent-shell-show-busy-indicator)
+(declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
+(declare-function agent-shell--send-command "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell--flush-stream-render "agent-shell")
 (declare-function agent-shell--make-state "agent-shell")
@@ -1169,10 +1173,12 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
 
 (ert-deftest agent-shell-codex-app-server-completed-message-without-deltas ()
   "Show unstreamed completions without repeating streamed or hidden text."
-  (let ((client (agent-shell-codex-app-server-make-client :command "sh")) messages)
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")) messages errors)
     (agent-shell-codex-app-server-subscribe-to-notifications
      :client client :on-notification
      (lambda (event) (push (map-nested-elt event '(params update content text)) messages)))
+    (agent-shell-codex-app-server-subscribe-to-errors
+     :client client :on-error (lambda (err) (push (map-elt err 'message) errors)))
     (agent-shell-codex-app-server--handle-notification
      client '((method . "item/agentMessage/delta") (params (itemId . "a") (delta . "First"))))
     (dolist (item '(((type . "agentMessage") (id . "b") (text . "Second"))
@@ -1181,7 +1187,37 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                      (moderation (display (mode . "hide"))))))
       (agent-shell-codex-app-server--handle-notification
        client `((method . "item/completed") (params (item . ,item)))))
-    (should (equal messages '("Second" "First")))))
+    (should (equal messages '("Second" "First")))
+    ;; Without a word the turn would seem to end with no answer.
+    (should (equal errors '("Codex withheld an answer after moderation")))))
+
+(ert-deftest agent-shell-codex-app-server-commands-follow-the-model ()
+  "Local commands leave completion on Reserve and return with another model,
+whichever buffer is current when the settings notification arrives."
+  (with-temp-buffer
+    (let ((client (agent-shell-codex-app-server-tests--persistent-client))
+          announced)
+      (setq-local agent-shell--state
+                  (list (cons :client client) (cons :session nil) (cons :available-commands nil)))
+      (agent-shell-codex-app-server-subscribe-to-notifications
+       :client client :on-notification
+       (lambda (event)
+         (let ((update (map-nested-elt event '(params update))))
+           (when (equal (map-elt update 'sessionUpdate) "available_commands_update")
+             (map-put! agent-shell--state :available-commands (map-elt update 'availableCommands))
+             (push (mapcar (lambda (command) (map-elt command 'name))
+                           (map-elt update 'availableCommands))
+                   announced)))))
+      (let ((set-model (lambda (model)
+                         (with-temp-buffer
+                           (agent-shell-codex-app-server--handle-notification
+                            client `((method . "thread/settings/updated")
+                                     (params (threadId . "thread")
+                                             (threadSettings (model . ,model) (effort . "high")))))))))
+        (dolist (model '("ordinary" "ordinary" "gpt-reserve" "capable"))
+          (funcall set-model model)))
+      (should (equal (nreverse announced)
+                     '(("persistent" "goal") nil ("persistent" "goal")))))))
 
 (ert-deftest agent-shell-codex-app-server-sleep-wait-lifecycle ()
   "A late completion cannot clear a newer sleep, and interrupt ends the wait."
@@ -3337,7 +3373,8 @@ Sending them as empty strings would fail the server's typed schema."
                                (map-nested-elt agent-shell--state '(:session :modes)))
                        '("reasoning:high")))
         (cl-letf (((symbol-function 'completing-read)
-                   (lambda (_prompt choices &rest _)
+                   (lambda (prompt choices &rest _)
+                     (should (string-prefix-p (format "[Codex · %s] " (buffer-name)) prompt))
                      (should (equal choices '("capable"))) "capable"))
                   ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
                    (lambda (&rest args) (push args requests))))
@@ -3374,21 +3411,60 @@ Sending them as empty strings would fail the server's typed schema."
           (funcall (plist-get (car requests) :on-success) nil)
           (should (equal (map-elt client :reasoning-effort) "high")))))))
 
+(ert-deftest agent-shell-codex-app-server-queue-keeps-commands-separate ()
+  "Merge adjacent tasks without ever appending them to local commands."
+  (require 'agent-shell)
+  (with-temp-buffer
+    (let* ((major-mode 'agent-shell-mode)
+           (agent-shell-persistent-prompt-enabled nil)
+           (agent-shell-prompt-queue-merge t)
+           (client (agent-shell-codex-app-server-tests--persistent-client))
+           (agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+           submitted)
+      (map-put! agent-shell--state :client client)
+      (map-put! agent-shell--state :pending-prompts
+                '("one" "two" "/persistent " "/GOAL" "three" "/goal with text"))
+      (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+                 (lambda (&rest args) (push (plist-get args :text) submitted))))
+        (dotimes (_ 4) (agent-shell--prompt-queue-process-next)))
+      (should-not (map-elt agent-shell--state :pending-prompts))
+      (should (equal (nreverse submitted)
+                     '("one\n\ntwo" "/persistent " "/GOAL" "three\n\n/goal with text"))))))
+
+(ert-deftest agent-shell-codex-app-server-first-command-does-not-name-session ()
+  "Only an actual prompt should supply the session title."
+  (require 'agent-shell)
+  (with-temp-buffer
+    (let* ((major-mode 'agent-shell-mode)
+           (agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+           (agent-shell-show-busy-indicator nil)
+           (agent-shell--transcript-file nil))
+      (map-put! agent-shell--state :client (agent-shell-codex-app-server-tests--persistent-client))
+      (map-put! agent-shell--state :session (list (cons :id "thread") (cons :title nil)))
+      (cl-letf (((symbol-function 'agent-shell--send-request) #'ignore)
+                ((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+        (agent-shell--send-command :prompt "/goal" :shell-buffer (current-buffer))
+        (should-not (map-nested-elt agent-shell--state '(:session :title)))
+        (agent-shell--send-command :prompt "Build" :shell-buffer (current-buffer))
+        (should (equal (map-nested-elt agent-shell--state '(:session :title)) "Build"))))))
+
 (ert-deftest agent-shell-codex-app-server-persistent-cancel-and-unsupported ()
   "Cancellation and missing catalog support never start a model turn."
   (let ((client (agent-shell-codex-app-server-tests--persistent-client))
-        failures requests)
+        failures stops requests)
     (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) (signal 'quit nil)))
               ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
                (lambda (&rest args) (push args requests))))
-      (dolist (command '("/persistent" "/goal"))
+      (dolist (command '("/persistent" "/GOAL"))
         (agent-shell-codex-app-server-send-request
          :client client
          :request (acp-make-session-prompt-request
                    :session-id "thread" :prompt `(((type . "text") (text . ,command))))
+         :on-success (lambda (reply) (push (map-elt reply 'stopReason) stops))
          :on-failure (lambda (err _raw) (push err failures)))
         (map-put! client :available-models nil))
-      (should (= 2 (length failures)))
+      (should (equal stops '("cancelled")))
+      (should (= 1 (length failures)))
       (should-not requests)
       (should (equal (map-elt client :reasoning-effort) "high"))
       (agent-shell-codex-app-server-send-request

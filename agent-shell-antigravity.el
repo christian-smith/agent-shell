@@ -298,6 +298,8 @@ none while a permission or form waits for the user."
          (remhash client agent-shell-antigravity--unconfirmed-steers)
          (map-put! running :on-success on-success)
          (map-put! running :on-failure on-failure)
+         ;; The running prompt can end while the steer is being written.
+         (funcall finish-running)
          nil)))))
 
 (defun agent-shell-antigravity--authenticate-request ()

@@ -468,6 +468,18 @@ and task events no longer change it."
       (should (member "Only result" (mapcar (lambda (update) (map-nested-elt update '(content text)))
                                             (car updates)))))))
 
+(ert-deftest agent-shell-anthropic-cli-renders-every-unstreamed-block ()
+  "Claude Code sends each block as its own message sharing the reply's ID."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (first '((type . "assistant") (message . ((id . "m1") (content . [((type . "text") (text . "One"))])))))
+          (second '((type . "assistant") (message . ((id . "m1") (content . [((type . "text") (text . "Two"))]))))))
+      (agent-shell-anthropic-cli-tests--prompt client)
+      (agent-shell-anthropic-cli-tests--feed client first second second)
+      (should (equal (mapcar (lambda (update) (map-nested-elt update '(content text))) (car updates))
+                     '("One" "Two"))))))
+
 (ert-deftest agent-shell-anthropic-cli-maps-result-ends ()
   "Results end turns as the Claude ACP adapter's resultEnd does."
   (dolist (case '((((subtype . "success") (stop_reason . "refusal")) stop "refusal")
@@ -757,6 +769,30 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
       (agent-shell-anthropic-cli-tests--reply client)
       (should (equal (map-elt (cadar updates) 'configOptions) [])))))
 
+(ert-deftest agent-shell-anthropic-cli-notices-respect-session-identity ()
+  "Only the shell's own title changes it.  Persistence warnings leave the turn open."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((id (map-elt client :session-id))
+          (sent (agent-shell-anthropic-cli-tests--prompt client))
+          titles errors)
+      (agent-shell-anthropic-cli-subscribe-to-errors
+       :client client :on-error (lambda (err) (push (map-elt err 'message) errors)))
+      (cl-letf (((symbol-function 'agent-shell-anthropic-cli--apply-session-name)
+                 (lambda (_client session name) (push (list session name) titles))))
+        (agent-shell-anthropic-cli-tests--feed
+         client
+         '((type . "system") (subtype . "init") (session_id . "child") (parent_tool_use_id . "sub"))
+         '((type . "system") (subtype . "session_title_changed") (title . "Late") (session_id . "old"))
+         `((type . "system") (subtype . "session_title_changed") (title . "Build") (session_id . ,id))
+         '((type . "system") (subtype . "session_writes_lost") (error_code . "ENOSPC"))
+         '((type . "system") (subtype . "mirror_error") (error . "private details"))))
+      (should (equal titles (list (list id "Build"))))
+      (should (= (length errors) 2))
+      (should (seq-every-p (lambda (message) (and (string-search "save" message)
+                                                 (not (string-search "private" message)))) errors))
+      (should-not (cadr sent)))))
+
 (ert-deftest agent-shell-anthropic-cli-reset-keeps-session-and-pending-prompt ()
   "A conversation reset clears the old tasks and usage without losing /clear."
   (agent-shell-anthropic-cli-tests--with-client
@@ -950,8 +986,8 @@ settles nothing, and the prompt its completion sends stays running."
       (should (eq (car (cadr next)) :success)))))
 
 (ert-deftest agent-shell-anthropic-cli-autonomous-results-answer-no-prompt ()
-  "Only a human result or a matching message ID can finish the user's turn."
-  (dolist (origin '("task-notification" "channel" "auto-continuation" "unclassified" "future-origin"))
+  "Claude's own cycles leave the user's turn running."
+  (dolist (origin '("task-notification" "peer" "coordinator" "observer" "observer-activity"))
     (agent-shell-anthropic-cli-tests--with-client
       (agent-shell-anthropic-cli-tests--open client)
       (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
@@ -963,6 +999,21 @@ settles nothing, and the prompt its completion sends stays running."
          client '((type . "result") (subtype . "success") (is_error . :json-false)
                   (origin . ((kind . "human")))))
         (should (eq (car (car (cdr sent))) :success))))))
+
+(ert-deftest agent-shell-anthropic-cli-other-origins-end-the-turn ()
+  "An unnamed result of any other origin is the user's, as a continued turn's is.
+Waiting on it would leave the prompt running forever, since the idle
+that follows a result is expected."
+  (dolist (origin '("human" "channel" "auto-continuation" "unclassified" "future-origin"))
+    (agent-shell-anthropic-cli-tests--with-client
+      (agent-shell-anthropic-cli-tests--open client)
+      (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
+        (agent-shell-anthropic-cli-tests--feed
+         client
+         `((type . "result") (subtype . "success") (is_error . :json-false)
+           (origin . ((kind . ,origin))))
+         '((type . "system") (subtype . "session_state_changed") (state . "idle")))
+        (should (eq (car (cadr sent)) :success))))))
 
 (ert-deftest agent-shell-anthropic-cli-renders-local-command-output-once ()
   "Slash command output is shown once whichever way Claude Code reports it."
@@ -1105,6 +1156,37 @@ rather than after the shell's input prompt."
   (with-temp-file file
     (dolist (entry entries)
       (insert (json-serialize entry :null-object :null :false-object :json-false) "\n"))))
+
+(ert-deftest agent-shell-anthropic-cli-clear-moves-to-the-new-session ()
+  "After /clear, the shell and a restart follow Claude Code's new session.
+The frames are those of Claude Code 2.1.351: `init' names the session,
+which is not the reset's `new_conversation_id'."
+  (agent-shell-anthropic-cli-tests--with-transcripts
+    (with-temp-buffer
+      (agent-shell-anthropic-cli-tests--open client nil "session/new" `((cwd . ,project)))
+      (let ((old (map-elt client :session-id))
+            (new "ee17b85d-2b5f-432a-aac2-b6339a73e846"))
+        (map-put! client :context-buffer (current-buffer))
+        (map-put! client :fork-source "source-session")
+        (setq-local agent-shell--state (list (cons :client client)
+                                             (cons :session (list (cons :id old)))))
+        (agent-shell-anthropic-cli-tests--write-transcript
+         (expand-file-name (concat old ".jsonl") dir) '((type . "user") (uuid . "u1")))
+        (let ((sent (agent-shell-anthropic-cli-tests--prompt client "/clear")))
+          (agent-shell-anthropic-cli-tests--feed
+           client
+           `((type . "conversation_reset") (session_id . ,old) (trigger . "clear")
+             (new_conversation_id . "8004cba3-2432-4523-b2e5-465222761e2f"))
+           `((type . "system") (subtype . "init") (session_id . ,new))
+           `((type . "result") (subtype . "success") (session_id . ,new)
+             (user_message_uuid . ,(map-elt (car sent) 'uuid))))
+          (should (eq (car (cadr sent)) :success)))
+        (should (equal (map-nested-elt agent-shell--state '(:session :id)) new))
+        (agent-shell-anthropic-cli-tests--write-transcript
+         (expand-file-name (concat new ".jsonl") dir) '((type . "user") (uuid . "u2")))
+        (map-put! client :process nil)
+        (agent-shell-anthropic-cli-tests--prompt client "Again")
+        (should (equal agent-shell-anthropic-cli-tests--start-args (list "--resume" new)))))))
 
 (defconst agent-shell-anthropic-cli-tests--session "11111111-2222-4333-8444-555555555555"
   "Session ID of the test transcript.")

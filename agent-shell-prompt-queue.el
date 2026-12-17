@@ -33,8 +33,9 @@
 (require 'ring)
 (require 'agent-shell-faces)
 (require 'agent-shell-prompt)
-(eval-when-compile (require 'cl-lib))
+(require 'cl-lib)
 
+(declare-function agent-shell-codex-app-server-local-command "agent-shell-codex-app-server")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function agent-shell--update-fragment "agent-shell")
 (declare-function agent-shell--shell-buffer "agent-shell")
@@ -82,17 +83,22 @@ TODO: Remove after 2026-08-28."
 
 Prompts queued while a turn runs are typically follow-ups to the same
 instruction.  When non-nil, they are joined (separated by blank lines)
-and sent as one turn.  When nil, they are sent one turn each, in the
-order they were queued."
+and sent as one turn.  Local commands always run separately, in order.
+When nil, prompts are sent one turn each, in the order they were queued."
   :type 'boolean
   :group 'agent-shell)
+
+(defun agent-shell--local-command-p (prompt)
+  "Return non-nil if PROMPT controls this shell without starting a model turn."
+  (and (fboundp 'agent-shell-codex-app-server-local-command)
+       (agent-shell-codex-app-server-local-command (map-elt agent-shell--state :client) prompt)))
 
 (cl-defun agent-shell--prompt-queue-process-next ()
   "Submit the next pending prompt, or all of them merged into one.
 
-Merges every pending prompt into a single prompt when
-`agent-shell-prompt-queue-merge' is non-nil, otherwise takes just the
-first.
+With `agent-shell-prompt-queue-merge' merge adjacent prompts up to
+the next local command.  Submit a local command by itself so that
+it takes effect before later prompts.  Otherwise take just the first.
 
 For example, given:
 
@@ -111,7 +117,8 @@ and leaves :pending-prompts empty.  With merging off, submits
   (agent-shell--prompt-queue-migrate)
   (when-let* ((pending (map-elt agent-shell--state :pending-prompts))
               (count (if agent-shell-prompt-queue-merge
-                         (seq-length pending)
+                         (max 1 (or (cl-position-if #'agent-shell--local-command-p pending)
+                                    (length pending)))
                        1)))
     (map-put! agent-shell--state :pending-prompts (seq-drop pending count))
     ;; The turn just ended, so the persistent prompt may hold text the user

@@ -125,11 +125,19 @@
                                '(:params interjectionId))))
       (should-not (map-nested-elt (plist-get request-args :request)
                                   '(:params content)))
+      ;; Grok wraps extension replies: {"result": {"result": {"status": ...}}}.
       (funcall (plist-get request-args :on-success)
-               '((status . "queued")))
+               '((result . ((status . "queued")))))
       (should accepted)
       (should completed)
       (should-not fallback-called))))
+
+(ert-deftest agent-shell-xai-interjection-reply-shapes-test ()
+  "Only an acknowledgement in Grok's extension result counts."
+  (should (agent-shell-xai--interjection-queued-p '((result . ((status . "queued"))))))
+  (dolist (reply '(nil ((status . "queued")) ((result . nil)) ((result . ((status . "dropped"))))
+                       ((result . nil) (error . ((message . "no turn"))))))
+    (should-not (agent-shell-xai--interjection-queued-p reply))))
 
 (ert-deftest agent-shell-xai-busy-prompt-queues-unacknowledged-interjection-test ()
   "An unacknowledged Grok interjection should fall back to the next turn."
