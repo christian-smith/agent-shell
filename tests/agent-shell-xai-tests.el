@@ -92,17 +92,22 @@
                   (:session . ((:id . "session-1")))
                   (:active-requests . (((:method . "session/prompt"))))))
          request-args
-         fallback-called)
+         fallback-called
+         accepted
+         completed)
     (cl-letf (((symbol-function 'agent-shell--build-content-blocks)
                (lambda (_prompt)
                  '(((type . "text") (text . "look here")))))
               ((symbol-function 'acp-send-request)
                (lambda (&rest args)
-                 (setq request-args args))))
+                 (setq request-args args)))
+              ((symbol-function 'agent-shell--active-input-accepted)
+               (lambda (_event) (setq accepted t))))
       (should
        (agent-shell-xai--handle-busy-prompt
         `((:state . ,state)
           (:prompt . "look here")
+          (:on-success . ,(lambda () (setq completed t)))
           (:fallback . ,(lambda ()
                           (setq fallback-called t))))))
       (should (eq (plist-get request-args :client) client))
@@ -121,7 +126,9 @@
       (should-not (map-nested-elt (plist-get request-args :request)
                                   '(:params content)))
       (funcall (plist-get request-args :on-success)
-               '((result . ((status . "queued")))))
+               '((status . "queued")))
+      (should accepted)
+      (should completed)
       (should-not fallback-called))))
 
 (ert-deftest agent-shell-xai-busy-prompt-queues-unacknowledged-interjection-test ()
@@ -145,6 +152,29 @@
                           (setq fallback-called t))))))
       (funcall (plist-get request-args :on-success) '((status . "ignored")))
       (should fallback-called))))
+
+(ert-deftest agent-shell-xai-busy-prompt-preserves-image-content-test ()
+  "A Grok interjection retains image data and rewritten text blocks."
+  (let* ((state `((:buffer . ,(current-buffer))
+                  (:client . test-client)
+                  (:session . ((:id . "session-1")))
+                  (:active-requests . (((:method . "session/prompt"))))))
+         (content '(((type . "text") (text . "look at [Image #1]"))
+                    ((type . "image") (data . "aGVsbG8=")
+                     (mimeType . "image/png"))))
+         request)
+    (cl-letf (((symbol-function 'agent-shell--build-content-blocks)
+               (lambda (_prompt) content))
+              ((symbol-function 'acp-send-request)
+               (lambda (&rest args)
+                 (setq request (plist-get args :request)))))
+      (should
+       (agent-shell-xai--handle-busy-prompt
+        `((:state . ,state)
+          (:prompt . "look at [Image #1: /tmp/example.png]")
+          (:fallback . ,#'ignore)))))
+    (should (equal (map-nested-elt request '(:params content))
+                   (vconcat content)))))
 
 (ert-deftest agent-shell-xai-busy-prompt-requires-text-test ()
   "A non-text busy prompt must remain available to the normal queue."
@@ -409,6 +439,34 @@ survive the wire."
                      (:labels . ("Redis"))
                      (:annotation . ((preview . "Fast cache"))))))))
 
+(ert-deftest agent-shell-xai-read-question-shows-choice-descriptions-test ()
+  "Question choices expose their descriptions before an answer is selected."
+  (dolist (multi-select '(nil t))
+    (let (annotation)
+      (cl-letf (((symbol-function 'completing-read)
+                 (lambda (&rest _)
+                   (setq annotation
+                         (funcall (plist-get completion-extra-properties
+                                             :annotation-function)
+                                  "Redis"))
+                   "Redis"))
+                ((symbol-function 'completing-read-multiple)
+                 (lambda (&rest _)
+                   (setq annotation
+                         (funcall (plist-get completion-extra-properties
+                                             :annotation-function)
+                                  "Redis"))
+                   '("Redis"))))
+        (should
+         (equal (map-elt (agent-shell-xai--read-question
+                         `((question . "Which database?")
+                           (multiSelect . ,multi-select)
+                           (options . (((label . "Redis")
+                                        (description . "In-memory store"))))))
+                        :labels)
+                '("Redis"))))
+      (should (equal annotation "  In-memory store")))))
+
 (ert-deftest agent-shell-xai-ask-user-question-plan-outcomes-test ()
   "Test plan-mode outcomes serialize without answers."
   (should (equal (json-serialize (agent-shell-xai--ask-user-question-result
@@ -435,6 +493,26 @@ survive the wire."
                                   :outcome "cancelled"
                                   :feedback ""))
                  "{\"outcome\":\"cancelled\"}")))
+
+(ert-deftest agent-shell-xai-questions-label-the-sender-only-in-the-ui ()
+  "Show the origin when another shell has focus and preserve Grok's answer key."
+  (with-temp-buffer
+    (rename-buffer "Grok @ dashboard / charts" t)
+    (let ((state (list (cons :buffer (current-buffer)) (cons :client 'fake)))
+          prompt sent)
+      (with-temp-buffer
+        (cl-letf (((symbol-function 'completing-read)
+                   (lambda (label &rest _) (setq prompt label) "Blue"))
+                  ((symbol-function 'acp-send-response)
+                   (lambda (&rest args) (setq sent (plist-get args :response)))))
+          (agent-shell-xai--on-request
+           :state state
+           :acp-request '((id . 7) (method . "_x.ai/ask_user_question")
+                          (params (questions . (((question . "Color?")
+                                                 (options . (((label . "Blue"))))))))))))
+      (should (equal prompt (format "[%s] Color?: " (buffer-name))))
+      (should (equal (json-serialize (map-nested-elt sent '(:result answers)))
+                     "{\"Color?\":[\"Blue\"]}")))))
 
 (ert-deftest agent-shell-xai-on-request-handles-ask-user-question-test ()
   "Test `agent-shell-xai--on-request' answers ask_user_question."
@@ -549,6 +627,28 @@ survive the wire."
               (note (type . "string"))
               (enabled (type . "boolean")))))))
         "{\"name\":\"Ada\",\"enabled\":false}")))))
+
+(ert-deftest agent-shell-xai-mcp-form-required-choices-cannot-be-omitted-test ()
+  "Blank input retries required enum and boolean fields instead of omitting."
+  (let ((answers '("" "Redis" "" "No")))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (&rest _)
+                 (unless answers
+                   (ert-fail "Unexpected extra completion prompt"))
+                 (prog1 (car answers)
+                   (setq answers (cdr answers))))))
+      (should
+       (equal
+        (json-serialize
+         (agent-shell-xai--read-mcp-form
+          '((requestedSchema
+             (type . "object")
+             (required . ["database" "enabled"])
+             (properties
+              (database (type . "string") (enum . ["Redis" "Postgres"]))
+              (enabled (type . "boolean")))))))
+        "{\"database\":\"Redis\",\"enabled\":false}")))
+    (should-not answers)))
 
 (ert-deftest agent-shell-xai-mcp-url-rejects-embedded-credentials-test ()
   "Test Grok URL elicitations reject credential-bearing URLs."

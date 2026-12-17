@@ -10,6 +10,18 @@
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory holding this test file.")
 
+(ert-deftest agent-shell-permission-identifies-renamed-origin ()
+  "Show the agent as well as the project when the user has renamed the shell."
+  (with-temp-buffer
+    (rename-buffer "checkout / deploy" t)
+    (let ((state `((:buffer . ,(current-buffer)) (:agent-config (:mode-line-name . "DeepSeek"))))
+          (origin (buffer-name)))
+      (with-temp-buffer
+        (should (string-search
+                 (concat "DeepSeek · " origin)
+                 (agent-shell--make-tool-call-permission-text
+                  :state state :tool-call '((:title . "Edit files")))))))))
+
 (ert-deftest agent-shell-make-environment-variables-test ()
   "Test `agent-shell-make-environment-variables' function."
   ;; Test basic key-value pairs
@@ -487,6 +499,27 @@
                   (should (equal (map-elt resource-link 'size) 69)))))))
 
       (delete-file temp-file))))
+
+(ert-deftest agent-shell-audio-file-mention-test ()
+  "Send a binary audio mention inline only to agents accepting audio."
+  (let* ((file (make-temp-file "agent-shell" nil ".wav"))
+         (default-directory (file-name-directory file))
+         (prompt (concat "Transcribe @" (file-name-nondirectory file)))
+         (agent-shell--state '((:prompt-capabilities (:audio . t)))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-cwd) (lambda () default-directory))
+                  ((symbol-function 'mailcap-extension-to-mime) (lambda (&rest _) "audio/wav")))
+          (with-temp-file file (insert "RIFF\0WAVE"))
+          (let* ((blocks (agent-shell--build-content-blocks prompt))
+                 (audio (cadr blocks)))
+            (should (equal (map-elt audio 'type) "audio"))
+            (should (equal (base64-decode-string (map-elt audio 'data)) "RIFF\0WAVE"))
+            (should (equal (agent-shell--collect-attached-files blocks)
+                           (list (concat "file://" file)))))
+          (let ((agent-shell--state nil))
+            (should (equal (map-elt (cadr (agent-shell--build-content-blocks prompt)) 'type)
+                           "resource_link"))))
+      (delete-file file))))
 
 (ert-deftest agent-shell--content-block-to-markdown-test ()
   "Test `agent-shell--content-block-to-markdown'.

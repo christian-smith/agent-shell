@@ -1212,8 +1212,8 @@ cannot drift out of step with the layout."
       (put-text-property 0 1 'agent-shell-elicitation-form-start t marked)
       marked)))
 
-(defun agent-shell-elicitation--make-text (elicitation)
-  "Create text to render the form for ELICITATION.
+(defun agent-shell-elicitation--make-text (elicitation &optional source)
+  "Create text to render the form for ELICITATION from SOURCE.
 
 ELICITATION is the entry the variable `agent-shell--state' holds under
 `:elicitations'.  Pure: every interaction mutates that entry and calls
@@ -1246,7 +1246,10 @@ For example:
                        (append (agent-shell-elicitation--make-field-texts elicitation)
                                (list (agent-shell-elicitation--make-buttons elicitation)))
                      (list (agent-shell-elicitation--make-settled-text elicitation))))
-         (body (delq nil (cons question sections))))
+         (heading (when (and source (eq (map-elt elicitation :status) 'pending))
+                    (propertize (concat agent-shell-elicitation--indent source)
+                                'font-lock-face 'agent-shell-section-heading)))
+         (body (delq nil (append (list heading question) sections))))
     (format "╭─
 
 %s
@@ -1353,7 +1356,9 @@ so every interaction mutates state and pushes a freshly built body."
      :state state
      :block-id (format "elicitation-%s" id)
      :body (with-current-buffer (map-elt state :buffer)
-             (agent-shell-elicitation--make-text elicitation))
+             (agent-shell-elicitation--make-text
+              elicitation (agent-shell-ui--question-source
+                           (current-buffer) (map-nested-elt state '(:agent-config :mode-line-name)))))
      :expanded t
      :navigation 'never
      :above-last-prompt (not (agent-shell--active-requests-p state)))))
@@ -1519,7 +1524,8 @@ left empty, which omits it from the response.
 
 Quitting the minibuffer leaves the field alone: this runs as an argument
 to the call that stores the value, so nothing is stored."
-  (let ((prompt (format "%s: " (agent-shell-elicitation--field-heading field)))
+  (let ((prompt (format "%s%s: " agent-shell-ui--question-prefix
+                        (agent-shell-elicitation--field-heading field)))
         (initial (when value (agent-shell-elicitation--render-value field value))))
     (pcase (map-elt field :type)
       ((or 'number 'integer)
@@ -1590,6 +1596,9 @@ closure so it stays rebindable (see issue #759)."
     (with-current-buffer shell-buffer
       (let* ((state (agent-shell--state))
              (id (map-elt control :id))
+             (agent-shell-ui--question-prefix
+              (agent-shell-ui--make-question-prefix shell-buffer
+                                                    (map-nested-elt state '(:agent-config :mode-line-name))))
              (elicitation (agent-shell-elicitation--get state id)))
         (unless (and elicitation (eq (map-elt elicitation :status) 'pending))
           (user-error "This question is no longer awaiting an answer"))

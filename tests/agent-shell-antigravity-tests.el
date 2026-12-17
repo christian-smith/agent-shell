@@ -21,6 +21,23 @@
                      '(("model" . "gemini-2.5-pro")
                        ("mode" . "auto")))))))
 
+(ert-deftest agent-shell-antigravity-authentication-methods ()
+  "Authentication uses the methods advertised by Antigravity ACP."
+  (dolist (case '((nil "oauth-personal")
+                  ((:login t) "oauth-personal")
+                  ((:api-key "key") "gemini-api-key")
+                  ((:agent-platform t) "agent-platform")))
+    (let ((agent-shell-antigravity-authentication
+           (apply #'agent-shell-antigravity-make-authentication (car case))))
+      (should (equal (map-nested-elt (agent-shell-antigravity--authenticate-request)
+                                     '(:params methodId))
+                     (cadr case)))))
+  (let ((agent-shell-antigravity-authentication
+         (agent-shell-antigravity-make-authentication :none t)))
+    (should-not (agent-shell-antigravity--authenticate-request))
+    (should-not (map-elt (agent-shell-antigravity-make-agent-config) :needs-authentication)))
+  (should-error (agent-shell-antigravity-make-authentication :login t :api-key "key")))
+
 (defmacro agent-shell-antigravity-tests--with-client (&rest body)
   "Run BODY with `client' on a fake process and `shell' as its buffer.
 `sent' holds the requests written, and `busy' whether the shell is busy."
@@ -125,6 +142,21 @@ and a cancelled one does not queue the refused steer."
           (should (equal (map-elt turn-result 'stopReason) (car case)))
           (should (eq fallback (cadr case)))
           (should (eq processed (cadr case))))))))
+
+(ert-deftest agent-shell-antigravity-failed-steer-send-preserves-running-turn ()
+  "A failed write discards the unsent steer and keeps the running prompt."
+  (agent-shell-antigravity-tests--with-client
+    (let (turn-result)
+      (agent-shell-antigravity-tests--start-turn client (lambda (result) (setq turn-result result)))
+      (cl-letf (((symbol-function 'process-send-string)
+                 (lambda (&rest _) (error "Process write failed"))))
+        (should-not (agent-shell-antigravity--handle-busy-prompt
+                     (agent-shell-antigravity-tests--event client shell #'ignore))))
+      (should (equal (mapcar #'car (map-elt client :pending-requests)) '(1)))
+      (should-not (gethash client agent-shell-antigravity--unconfirmed-steers))
+      (agent-shell-antigravity-tests--respond
+       client 1 '((stopReason . "end_turn") (usage . ((totalTokens . 5)))))
+      (should (equal (map-nested-elt turn-result '(usage totalTokens)) 5)))))
 
 (ert-deftest agent-shell-antigravity-busy-prompt-declines ()
   "Without a running prompt, with a blank prompt, or while the user is

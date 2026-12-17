@@ -36,7 +36,8 @@
   "Icon name for xAI / Grok Build (from lobe-icons).")
 
 (eval-when-compile
-  (require 'cl-lib))
+  (require 'agent-shell-ui)
+(require 'cl-lib))
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -219,7 +220,7 @@ ACP over stdio: grok agent stdio"))
 adds the text to its pending interjection buffer and applies it at its next
 safe point.  The RPC response is still the only acknowledgement that the
 server accepted that buffer entry."
-  (equal (map-nested-elt result '(result status)) "queued"))
+  (equal (map-elt result 'status) "queued"))
 
 (defun agent-shell-xai--handle-busy-prompt (event)
   "Send busy-prompt EVENT to Grok as a mid-turn interjection."
@@ -555,7 +556,7 @@ For example:
   "Return a minibuffer prompt for Grok MCP PARAMS field NAME using SCHEMA.
 
 REQUIRED is non-nil when the field cannot be omitted."
-  (format "[%s] %s%s%s: "
+  (format "%s[%s] %s%s%s: " agent-shell-ui--question-prefix
           (or (map-elt params 'serverName) "MCP")
           (or (map-elt schema 'title) name)
           (if required "" " (optional)")
@@ -625,6 +626,9 @@ REQUIRED is non-nil when the field cannot be omitted."
          (answer (completing-read prompt
                                   (if required labels (cons "" labels))
                                   nil t)))
+    (while (and required (string-empty-p answer))
+      (message "A value is required")
+      (setq answer (completing-read prompt labels nil t)))
     (if (string-empty-p answer)
         agent-shell-xai--omitted
       (map-elt choices answer))))
@@ -666,12 +670,8 @@ REQUIRED is non-nil when the field cannot be omitted."
      ((member (map-elt schema 'type) '("integer" "number"))
       (agent-shell-xai--read-mcp-number prompt schema required))
      ((equal (map-elt schema 'type) "boolean")
-      (pcase (completing-read prompt
-                              (if required '("Yes" "No") '("" "Yes" "No"))
-                              nil t)
-        ("Yes" t)
-        ("No" :false)
-        (_ agent-shell-xai--omitted)))
+      (agent-shell-xai--read-mcp-choice
+       prompt '((enum . [t :false]) (enumNames . ["Yes" "No"])) required))
      ((equal (map-elt schema 'type) "array")
       (agent-shell-xai--read-mcp-array prompt schema required))
      ((agent-shell-xai--mcp-form-choice-pairs schema)
@@ -698,7 +698,7 @@ REQUIRED is non-nil when the field cannot be omitted."
 (defun agent-shell-xai--mcp-elicitation-consented-p (params action)
   "Return non-nil when the user permits MCP PARAMS to perform ACTION."
   (yes-or-no-p
-   (format "[%s] %s %s? "
+   (format "%s[%s] %s %s? " agent-shell-ui--question-prefix
            (or (map-elt params 'serverName) "MCP")
            (or (map-elt params 'message) "Input requested.")
            action)))
@@ -753,7 +753,9 @@ error.  Letting either propagate would leave Grok waiting forever."
         (agent-shell-xai--respond
          :state state
          :acp-request acp-request
-         :result (funcall handler :state state :acp-request acp-request))
+         :result (let ((agent-shell-ui--question-prefix
+                        (agent-shell-ui--make-question-prefix (map-elt state :buffer) "Grok")))
+                   (funcall handler :state state :acp-request acp-request)))
       (error
        (agent-shell-xai--respond-error
         :state state
@@ -811,7 +813,7 @@ Uses the minibuffer.  Plan mode also offers chat-about-this and
 skip-interview actions."
   (let ((questions (append (map-elt params 'questions) nil))
         (plan-action (and (equal (map-elt params 'mode) "plan")
-                          (completing-read "Grok question: "
+                          (completing-read (concat agent-shell-ui--question-prefix "Question: ")
                                            '("Answer" "Chat about this"
                                              "Skip interview" "Cancel")
                                            nil t nil nil "Answer"))))
@@ -857,10 +859,20 @@ For example, selecting a previewed option returns:
                   #'equal))
          (multi-select (or (map-elt question 'multiSelect)
                            (map-elt question 'multi_select)))
+         (completion-extra-properties
+          (list :annotation-function
+                (lambda (label)
+                  (when-let* ((option (seq-find
+                                      (lambda (option)
+                                        (equal (map-elt option 'label) label))
+                                      options))
+                              (description (map-elt option 'description))
+                              ((not (string-empty-p description))))
+                    (concat "  " description)))))
          (selected (if multi-select
-                       (completing-read-multiple (format "%s: " text)
+                       (completing-read-multiple (format "%s%s: " agent-shell-ui--question-prefix text)
                                                  labels nil t)
-                     (list (completing-read (format "%s: " text)
+                     (list (completing-read (format "%s%s: " agent-shell-ui--question-prefix text)
                                             labels
                                             nil t nil nil (car labels)))))
          (other (member "Other" selected))
@@ -885,7 +897,7 @@ For example, selecting a previewed option returns:
   (let ((answer ""))
     (while (string-empty-p answer)
       (setq answer (string-trim
-                    (read-string (format "%s (Other): " question)))))
+                    (read-string (format "%s%s (Other): " agent-shell-ui--question-prefix question)))))
     answer))
 
 (cl-defun agent-shell-xai--read-exit-plan-mode (&key state params)
@@ -903,7 +915,7 @@ For example, selecting a previewed option returns:
        :body plan
        :expanded t
        :above-last-prompt t)))
-  (pcase (completing-read "Grok plan: "
+  (pcase (completing-read (concat agent-shell-ui--question-prefix "Plan: ")
                           '("Approve" "Request changes" "Abandon")
                           nil t nil nil "Approve")
     ("Approve"
@@ -911,7 +923,7 @@ For example, selecting a previewed option returns:
     ("Request changes"
      (agent-shell-xai--exit-plan-mode-result
       :outcome "cancelled"
-      :feedback (read-string "Plan feedback: ")))
+      :feedback (read-string (concat agent-shell-ui--question-prefix "Plan feedback: "))))
     (_
      (agent-shell-xai--exit-plan-mode-result :outcome "abandoned"))))
 

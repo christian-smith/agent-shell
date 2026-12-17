@@ -579,13 +579,24 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
   "Questions pop up a buffer and a prompt; answers keep the rest of the input."
   (agent-shell-anthropic-cli-tests--with-client
     (agent-shell-anthropic-cli-tests--open client)
-    (let (shown)
+    (let (shown prompt)
       (let ((agent-shell-anthropic-cli-question-hook
              (list (lambda (context)
                      (setq shown (with-current-buffer (map-elt context :buffer) (buffer-string)))))))
         (agent-shell-anthropic-cli-tests--with-question-ui
             (list "Zig" '("A" "B, C"))
-          (agent-shell-anthropic-cli-tests--ask client agent-shell-anthropic-cli-tests--questions)))
+          (with-temp-buffer
+            (rename-buffer "Claude Agent @ service / tests" t)
+            (map-put! client :context-buffer (current-buffer))
+            (with-temp-buffer
+              (cl-letf* ((read (symbol-function 'completing-read))
+                         ((symbol-function 'completing-read)
+                          (lambda (label &rest args)
+                            (setq prompt label)
+                            (apply read label args))))
+                (agent-shell-anthropic-cli-tests--ask client agent-shell-anthropic-cli-tests--questions)))
+            (should (string-prefix-p (concat (buffer-name) "\n\nLang") shown))
+            (should (string-prefix-p (format "[%s] Lang: " (buffer-name)) prompt)))))
       (should (string-match-p "Rust: Fast" shown))
       (should (string-match-p "(Select one or more)" shown))
       (let ((reply (map-nested-elt (agent-shell-anthropic-cli-tests--last-written "control_response")
@@ -723,6 +734,51 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
                      "high"))
       (agent-shell-anthropic-cli-tests--reply client)
       (should (equal (map-elt (aref (map-elt response 'configOptions) 0) 'currentValue) "high")))))
+
+(ert-deftest agent-shell-anthropic-cli-effort-follows-resolved-model ()
+  "Advertise only the selected model's effort levels after init and switches."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open
+     client '((models . [((value . "default") (supportedEffortLevels . ["low"]))
+                          ((value . "opus") (resolvedModel . "claude-opus")
+                           (supportedEffortLevels . ["high" "max"]))
+                          ((value . "small"))])))
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "init") (model . "claude-opus")))
+      (let ((update (caar updates)))
+        (should (equal (map-elt update 'sessionUpdate) "config_option_update"))
+        (should (equal (mapcar (lambda (entry) (map-elt entry 'value))
+                               (map-elt (aref (map-elt update 'configOptions) 0) 'options))
+                       '("default" "high" "max"))))
+      (agent-shell-anthropic-cli-send-request
+       :client client :request '((:method . "session/set_model") (:params (modelId . "small")))
+       :on-success #'ignore)
+      (agent-shell-anthropic-cli-tests--reply client)
+      (should (equal (map-elt (cadar updates) 'configOptions) [])))))
+
+(ert-deftest agent-shell-anthropic-cli-reset-keeps-session-and-pending-prompt ()
+  "A conversation reset clears the old tasks and usage without losing /clear."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let* ((id (map-elt client :session-id))
+           (sent (agent-shell-anthropic-cli-tests--prompt client "/clear"))
+           (updates (agent-shell-anthropic-cli-tests--updates client)))
+      (map-put! client :pending-name "Old title")
+      (map-put! client :context-used 700)
+      (puthash "task" "Old work" (map-elt client :background-tasks))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "conversation_reset") (new_conversation_id . "other")))
+      (should (equal (map-elt client :session-id) id))
+      (should-not (map-elt client :pending-name))
+      (should-not (map-elt client :context-used))
+      (should (zerop (hash-table-count (map-elt client :background-tasks))))
+      (should (equal (car updates) '(((sessionUpdate . "plan") (entries . []))
+                                     ((sessionUpdate . "usage_update") (used . 0)))))
+      (should-not (cadr sent))
+      (agent-shell-anthropic-cli-tests--feed
+       client `((type . "result") (subtype . "success") (user_message_uuid . ,(map-elt (car sent) 'uuid))))
+      (should (eq (car (cadr sent)) :success)))))
 
 (ert-deftest agent-shell-anthropic-cli-launch-flags ()
   "MCP servers and the system prompt become flags; fork starts a new session."
@@ -894,17 +950,19 @@ settles nothing, and the prompt its completion sends stays running."
       (should (eq (car (cadr next)) :success)))))
 
 (ert-deftest agent-shell-anthropic-cli-autonomous-results-answer-no-prompt ()
-  "A background task's result does not end the user's turn."
-  (agent-shell-anthropic-cli-tests--with-client
-    (agent-shell-anthropic-cli-tests--open client)
-    (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
-      (agent-shell-anthropic-cli-tests--feed
-       client '((type . "result") (subtype . "success") (is_error . :json-false)
-                (origin . ((kind . "task-notification")))))
-      (should-not (car (cdr sent)))
-      (agent-shell-anthropic-cli-tests--feed
-       client '((type . "result") (subtype . "success") (is_error . :json-false)))
-      (should (eq (car (car (cdr sent))) :success)))))
+  "Only a human result or a matching message ID can finish the user's turn."
+  (dolist (origin '("task-notification" "channel" "auto-continuation" "unclassified" "future-origin"))
+    (agent-shell-anthropic-cli-tests--with-client
+      (agent-shell-anthropic-cli-tests--open client)
+      (let ((sent (agent-shell-anthropic-cli-tests--prompt client)))
+        (agent-shell-anthropic-cli-tests--feed
+         client `((type . "result") (subtype . "success") (is_error . :json-false)
+                  (origin . ((kind . ,origin)))))
+        (should-not (car (cdr sent)))
+        (agent-shell-anthropic-cli-tests--feed
+         client '((type . "result") (subtype . "success") (is_error . :json-false)
+                  (origin . ((kind . "human")))))
+        (should (eq (car (car (cdr sent))) :success))))))
 
 (ert-deftest agent-shell-anthropic-cli-renders-local-command-output-once ()
   "Slash command output is shown once whichever way Claude Code reports it."
@@ -1244,6 +1302,69 @@ rather than after the shell's input prompt."
       (agent-shell-anthropic-cli-tests--await response)
       (should (eq (map-nested-elt response '(agentCapabilities promptCapabilities image)) t))
       (should (assq 'resume (map-elt response 'sessionCapabilities))))))
+
+(ert-deftest agent-shell-anthropic-cli-refreshes-commands ()
+  "Command pushes replace completion entries, including removing all commands."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "commands_changed")
+                (commands . [((name . "docs:search") (description . "Search docs")
+                              (argumentHint . "query"))])))
+      (should (equal (map-elt (seq-first (map-elt client :commands)) 'name) "docs:search"))
+      (should (equal (map-nested-elt (seq-first (map-elt (seq-first (car updates)) 'availableCommands))
+                                     '(input hint))
+                     "query"))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "system") (subtype . "commands_changed") (commands . [])))
+      (should-not (map-elt client :commands))
+      (should (= (length (car updates)) 2))
+      (should-not (map-elt (cadr (car updates)) 'availableCommands)))))
+
+(ert-deftest agent-shell-anthropic-cli-unstreamed-multiple-text-blocks ()
+  "Every text block of an unstreamed reply is rendered exactly once."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (reply '((type . "assistant")
+                   (message . ((id . "cached")
+                               (content . [((type . "text") (text . "First"))
+                                           ((type . "text") (text . "Second"))]))))))
+      (agent-shell-anthropic-cli-tests--prompt client)
+      (agent-shell-anthropic-cli-tests--feed client reply reply)
+      (should (equal (mapcar (lambda (update) (map-nested-elt update '(content text))) (car updates))
+                     '("First" "Second"))))))
+
+(ert-deftest agent-shell-anthropic-cli-cache-tokens-and-cumulative-cost ()
+  "Cache reads and writes count toward totals; cost replaces the prior total."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (sent (agent-shell-anthropic-cli-tests--prompt client)))
+      (should (equal (map-nested-elt (car sent) '(origin kind)) "human"))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "result") (subtype . "success") (is_error . :json-false)
+                (usage . ((input_tokens . 10) (output_tokens . 5)
+                          (cache_read_input_tokens . 100) (cache_creation_input_tokens . 20)))
+                (total_cost_usd . 0.25)))
+      (should (= (map-nested-elt (cdr (cadr sent)) '(usage totalTokens)) 135))
+      (agent-shell-anthropic-cli-tests--prompt client)
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "result") (subtype . "success") (is_error . :json-false)
+                (total_cost_usd . 0.4)))
+      (should (equal (mapcar (lambda (update) (map-nested-elt update '(cost amount))) (car updates))
+                     '(0.25 0.4)))
+      (should (equal (map-nested-elt (seq-first (car updates)) '(cost currency)) "USD")))))
+
+(ert-deftest agent-shell-anthropic-cli-retains-error-diagnostics ()
+  "Empty result text does not hide errors or the API status."
+  (dolist (case '((((subtype . "error_during_execution") (is_error . t)
+                    (result . "") (errors . ("quota exhausted"))) "quota exhausted")
+                  (((subtype . "success") (is_error . t)
+                    (result . " ") (api_error_status . 503)) "Claude API error (HTTP 503)")))
+    (should (equal (agent-shell-anthropic-cli--result-end (car case))
+                   (list 'error (cadr case))))))
 
 (provide 'agent-shell-anthropic-cli-tests)
 

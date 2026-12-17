@@ -152,6 +152,7 @@ Example usage to set custom environment variables:
 Returns an agent configuration alist using `agent-shell-make-agent-config'."
   (agent-shell-make-agent-config
    :identifier 'opencode
+   :notification-handler #'agent-shell-opencode--observe-notification
    :mode-line-name "OpenCode"
    :buffer-name "OpenCode"
    :shell-prompt "OpenCode> "
@@ -164,6 +165,25 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :default-session-mode-id (lambda () agent-shell-opencode-default-session-mode-id)
    :default-config-options (lambda () agent-shell-opencode-default-config-options)
    :install-instructions "See https://opencode.ai/docs for installation."))
+
+(defun agent-shell-opencode--observe-notification (event)
+  "Report OpenCode retry and compaction notices from EVENT.
+OpenCode also serves custom profiles.  Only inspect its namespaced
+metadata, leaving ordinary session updates to the shell."
+  (let* ((notification (map-elt event :acp-notification))
+         (update (map-nested-elt notification '(params update)))
+         (meta (map-elt update '_meta)))
+    (when (and (equal (map-elt notification 'method) "session/update")
+               (equal (map-elt update 'sessionUpdate) "session_info_update")
+               (not (map-nested-elt event '(:state :pending-restore))))
+      (let ((source (or (map-nested-elt meta '(opencode/child-session title)) "OpenCode")))
+        ;; Don't echo provider error bodies or trigger another retry.
+        (when-let* ((retry (map-elt meta 'opencode/retry)))
+          (message "%s scheduled retry %s at %s" source
+                   (map-elt retry 'attempt) (map-elt retry 'nextRetryAt)))
+        (when-let* ((status (map-nested-elt meta '(opencode/compaction status))))
+          (message "%s context compaction %s" source status)))))
+  nil)
 
 ;;;###autoload
 (defun agent-shell-opencode-start-agent ()

@@ -1230,6 +1230,7 @@ is: elsewhere a field merely ending in `_custom' stays a field."
                :state state
                :acp-request (agent-shell-elicitation-tests--request
                              :id 5 :schema agent-shell-elicitation-tests--ask-schema))
+              (should (string-search (buffer-name buffer) (buffer-string)))
               ;; Starts on its first option, with point on it.
               (should (equal (map-nested-elt (agent-shell-elicitation--get state 5)
                                              '(:values "question_0"))

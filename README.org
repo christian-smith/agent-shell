@@ -153,7 +153,7 @@ Optionally: You may also need [[https://code.claude.com/docs/en/overview][Claude
 
 Alternatively, drive the installed [[https://code.claude.com/docs/en/overview][Claude Code]] CLI directly over its stream-json protocol, without the ACP adapter. Set =(setq agent-shell-anthropic-claude-transport 'cli)= before starting Claude. The shell then works with whichever Claude Code version is on PATH (2.0.0 or later), and uses the CLI's own login and settings. The default remains =acp=. Customize =agent-shell-anthropic-claude-cli-command= to use a different executable or to pass extra Claude Code flags. MCP servers from =agent-shell-mcp-servers= and the configured system prompt are passed to Claude Code as well.
 
-The CLI transport supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown.
+The CLI transport refreshes slash commands as Claude reports changes and shows reported session costs when =agent-shell-show-cost-indicator= is enabled. It supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown.
 
 When Claude asks questions, they pop up in a =*Claude questions*= buffer and the minibuffer prompts for the answers right away. Quitting the minibuffer keeps the questions open: press =a= in their buffer to answer later, or =q= to dismiss them, which tells Claude they went unanswered. =agent-shell-anthropic-cli-question-hook= runs when questions appear, for example to send a notification. MCP servers that ask for input are answered in the minibuffer.
 
@@ -163,13 +163,19 @@ For OpenAI's Codex, install [[https://github.com/agentclientprotocol/codex-acp][
 
 Alternatively, install the [[https://developers.openai.com/codex/cli/][Codex CLI]] and use its native app-server transport. Set =(setq agent-shell-openai-codex-transport 'app-server)= before starting Codex. The default remains =acp=.
 
+In a native app-server shell, enter =/persistent= by itself or run =M-x agent-shell-codex-app-server-toggle-persistent= to toggle Codex Persistent mode for subsequent turns. Codex can follow up on unfinished work after answering. Agent Shell sends no extra prompts to keep it running. If the current model lacks Persistent mode, choose a compatible model when prompted. Turning it off keeps that model and restores the previous reasoning effort when supported, otherwise the model default or another advertised effort. Bare =/goal= enables Persistent mode without toggling it off. A command with additional text, such as =/goal review this patch=, goes to Codex as ordinary input.
+
+Use =C-c C-m= to select an effort supported by the current model. To start in Persistent mode, set =agent-shell-openai-default-session-mode-id= to ="reasoning:persistent"= and choose a compatible =agent-shell-openai-default-model-id=. Availability depends on the model list returned by your Codex account.
+
+To change only the running turn, use =M-x agent-shell-codex-app-server-set-turn-effort=. This requires a Codex build with =turn/settings/update=. It affects later steps of that turn and leaves the session setting unchanged. Context compaction appears in the activity list during long turns. The mode line shows a waiting state during timed sleeps.
+
 Codex can ask asynchronous questions while continuing its work. These appear in a separate question buffer without taking focus. Press =a= or select =Answer= to choose suggested answers or enter your own text. Answers steer a running turn or start a new turn when Codex is idle. Press =q= or select =Dismiss= to dismiss the questions and kill their buffer without interrupting Codex.
 
 Use =M-x agent-shell-rename-session= in a Codex app-server shell to give the session a persistent name such as =opp-ts= or =opp-miner=. After Codex confirms the name, the live buffer becomes =Codex @ OppFinderRust / opp-ts=, keeping its working directory, thread, running turn, and time-tracking identity unchanged. The resume picker displays the saved name instead of the opening-message preview, and resuming restores the named buffer label. Choose =Rename saved session...= in that picker to name an older session without resuming it; the picker refreshes after the operation. Names label sessions, not access boundaries: give each agent separate instructions defining its scope. =agent-shell-rename-buffer= remains local-only and does not change the saved session name.
 
 To disable command approvals and sandboxing for new or resumed Codex app-server sessions, set =(setq agent-shell-openai-codex-app-server-yolo-mode t)=. This allows commands and file changes outside the workspace without asking. The default is nil; running sessions and other agents are unchanged. MCP forms and user-input questions can still require a response.
 
-After switching stored credentials externally (for example, with =codex-auth switch=), run =M-x agent-shell-codex-app-server-reconnect= in an idle Codex shell. It initializes a replacement app-server, stops the old process to release the thread's writer lock, and resumes the same thread without replacing the buffer or replaying history. Active turns and in-flight requests must finish first. Open asynchronous questions do not block reconnect and remain answerable afterward; wait for reconnect to finish before answering. Initialization failure retains the original connection. Resume failure retains the buffer and questions but leaves it disconnected; run reconnect again to retry. The operation times out after 60 seconds. Background terminals and browser connections may be lost when the old process stops. This command does not switch accounts itself or change other running shells; environment-based authentication and the configured credential store still determine which credentials Codex uses.
+After switching stored credentials externally (for example, with =codex-auth switch=), run =M-x agent-shell-codex-app-server-reconnect= in an idle Codex shell. It initializes a replacement app-server, stops the old process to release the thread's writer lock, and resumes the same thread without replacing the buffer or replaying history. Active turns and in-flight requests must finish first. Open asynchronous questions do not block reconnect and remain answerable afterward; wait for reconnect to finish before answering. Initialization failure retains the original connection. Resume failure retains the buffer and questions but leaves it disconnected; run reconnect again to retry. The operation times out after five minutes. Background terminals and browser connections may be lost when the old process stops. This command does not switch accounts itself or change other running shells; environment-based authentication and the configured credential store still determine which credentials Codex uses.
 
 Run =M-x agent-shell-codex-app-server-refresh-models= to update model choices without restarting the running app-server. Model discovery failures are reported and do not replace the last complete catalog or silently proceed with a new, resumed, or forked session. If Codex reports that its configured provider no longer meets managed requirements, update the provider configuration, then reconnect an existing session or start a new Codex shell; a shell whose session never started cannot reconnect.
 
@@ -400,6 +406,8 @@ For opencode coding agent, install with:
 curl -fsSL https://opencode.ai/install | bash
 #+end_src
 
+OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. Scheduled retries and context compactions appear in Emacs messages. OpenCode manages retries itself.
+
 See https://opencode.ai/ for details.
 
 For local ollama models, sudo permission is needed to initialize ~ollama.service~. The following will install ollama and a local Qwen2.5:7b model.
@@ -589,7 +597,9 @@ For alternative Anthropic-compatible API endpoints, configure via environment va
 
 *** Antigravity
 
-For login-based authentication (default, Google account):
+Use the default Google login for both personal and Gemini Enterprise accounts. Replace any previous =:business t= setting with =:login t=.
+
+Antigravity supports audio file mentions when the agent advertises audio input. Agents without this capability receive the usual resource or file link.
 
 #+begin_src emacs-lisp
 (setq agent-shell-antigravity-authentication
@@ -607,13 +617,6 @@ For API key authentication:
 (setq agent-shell-antigravity-authentication
       (agent-shell-antigravity-make-authentication
        :api-key (lambda () (auth-source-pass-get 'secret "gemini-api-key"))))
-#+end_src
-
-For Gemini Enterprise authentication:
-
-#+begin_src emacs-lisp
-(setq agent-shell-antigravity-authentication
-      (agent-shell-antigravity-make-authentication :business t))
 #+end_src
 
 For Gemini Enterprise Agent Platform authentication:
@@ -1194,6 +1197,8 @@ These keys only apply on headers, so =RET= still submits the prompt everywhere e
 Use =M-x agent-shell-ui-toggle-all-fragments= to expand or collapse every section in the buffer.
 
 *** Session controls
+
+Question buffers, minibuffer prompts, in-buffer forms and tool permission requests show the originating shell name, including its project and session label. For example, =[Codex @ project / build] Which tests should run?= identifies the requesting session even when you are working in another buffer.
 
 The mode-line buffer name uses color only: plain blue text while active, a green background when ready for input, a brighter amber background for a pending question, form, or approval, and a red background after a failed turn. Background highlights persist until the corresponding state changes; they do not flash or animate. The faces are =agent-shell-status-active=, =agent-shell-status-ready=, =agent-shell-status-input=, and =agent-shell-status-failed=. Click the name, or run =M-x agent-shell-jump-to-input=, to jump to the pending input. Codex's default name is displayed as =Codex @ project=; the actual buffer name, provider, project, session identity, and lifecycle events are unchanged so integrations and time tracking retain their existing identities. Asynchronous questions can make the name amber while the agent continues working; this does not change the shell's busy status.
 

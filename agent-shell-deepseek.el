@@ -34,6 +34,7 @@
 (declare-function agent-shell-welcome-message "agent-shell")
 (declare-function agent-shell-make-agent-config "agent-shell")
 (autoload 'agent-shell-make-agent-config "agent-shell")
+(autoload 'agent-shell-opencode--observe-notification "agent-shell-opencode")
 (declare-function agent-shell--make-acp-client "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
 
@@ -122,6 +123,7 @@ See `agent-shell-deepseek-authentication' for the API key."
 Returns an agent configuration alist using `agent-shell-make-agent-config'."
   (agent-shell-make-agent-config
    :identifier 'deepseek
+   :notification-handler #'agent-shell-opencode--observe-notification
    :mode-line-name "DeepSeek"
    :buffer-name "DeepSeek"
    :shell-prompt "DeepSeek> "

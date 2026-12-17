@@ -39,6 +39,28 @@
 (require 'subr-x)
 (require 'text-property-search)
 
+(defun agent-shell-ui--question-source (shell agent)
+  "Identify the originating SHELL and AGENT on a single line.
+Keep the project, session label and buffer suffix.  If the user renamed
+the buffer, include the agent name too.  Never infer the sender from
+the selected window: another shell may have focus when a timer runs."
+  (let ((name (when (buffer-live-p shell)
+                (replace-regexp-in-string "[[:cntrl:]]+" " "
+                                          (substring-no-properties (buffer-name shell))))))
+    (cond
+     ((not name) (or agent "Agent Shell"))
+     ((or (not agent) (string-prefix-p agent name t)) name)
+     (t (concat agent " · " name)))))
+
+(defvar agent-shell-ui--question-prefix ""
+  "Origin prefix bound while reading one agent's questions.
+Bind this at the point of interaction, inside any deferred callback.
+Keep it out of the question text used as the key in protocol replies.")
+
+(defun agent-shell-ui--make-question-prefix (shell agent)
+  "Return a minibuffer prefix for a question from SHELL and AGENT."
+  (format "[%s] " (agent-shell-ui--question-source shell agent)))
+
 (defvar agent-shell-ui-post-expand-fragment-at-point-hook nil
   "Hook run after expanding a fragment at point.
 When run, the buffer is narrowed to the body region and

@@ -71,26 +71,22 @@ rather than when this variable is set.  See
                                (function :tag "Value function"))))
   :group 'agent-shell)
 
-(cl-defun agent-shell-antigravity-make-authentication (&key login api-key business agent-platform none)
+(cl-defun agent-shell-antigravity-make-authentication (&key login api-key agent-platform none)
   "Create Antigravity authentication configuration.
 
-LOGIN when non-nil indicates to use Google account (oauth-personal)
-authentication.
+LOGIN when non-nil indicates to use unified Google account authentication
+for personal and Gemini Enterprise accounts (oauth-personal).
 API-KEY is the Gemini API key string or function that returns it.
-BUSINESS when non-nil indicates to use Gemini Enterprise (oauth-business)
-authentication.
 AGENT-PLATFORM when non-nil indicates to use Gemini Enterprise Agent
 Platform authentication.
 NONE when non-nil indicates no authentication method is used (when
 authentication is managed externally).
 
-Only one of LOGIN, API-KEY, BUSINESS, AGENT-PLATFORM, or NONE
-should be provided."
-  (when (> (seq-count #'identity (list login api-key business agent-platform none)) 1)
+Only one of LOGIN, API-KEY, AGENT-PLATFORM, or NONE should be provided."
+  (when (> (seq-count #'identity (list login api-key agent-platform none)) 1)
     (error "Cannot specify multiple authentication methods - choose one"))
   (cond
    (api-key `((:api-key . ,api-key)))
-   (business `((:business . t)))
    (agent-platform `((:agent-platform . t)))
    (none `((:none . t)))
    (t `((:login . t)))))
@@ -99,7 +95,7 @@ should be provided."
   (agent-shell-antigravity-make-authentication :login t)
   "Configuration for Antigravity authentication.
 
-For login-based authentication (default, Google account):
+For login-based authentication (personal or Gemini Enterprise account):
 
   (setq agent-shell-antigravity-authentication
         (agent-shell-antigravity-make-authentication :login t))
@@ -113,11 +109,6 @@ For API key (function):
 
   (setq agent-shell-antigravity-authentication
         (agent-shell-antigravity-make-authentication :api-key (lambda () ...)))
-
-For Gemini Enterprise (business) authentication:
-
-  (setq agent-shell-antigravity-authentication
-        (agent-shell-antigravity-make-authentication :business t))
 
 For Gemini Enterprise Agent Platform authentication:
 
@@ -265,7 +256,10 @@ none while a permission or form waits for the user."
                              (pcase outcome
                                (`(success ,result) (when on-success (funcall on-success result)))
                                (`(failure ,error ,raw) (when on-failure (funcall on-failure error raw))))))
-           (blocks (agent-shell-antigravity--content-blocks buffer prompt)))
+           (blocks (agent-shell-antigravity--content-blocks buffer prompt))
+           (steer-success (lambda (result)
+                            (funcall accept)
+                            (when on-success (funcall on-success result)))))
       (puthash client t agent-shell-antigravity--unconfirmed-steers)
       ;; The running prompt now ends with the steered one, unless it ended
       ;; on its own before the steer joined it.
@@ -284,9 +278,7 @@ none while a permission or form waits for the user."
                         (:params . ((sessionId . ,session-id)
                                     (prompt . ,(vconcat blocks)))))
              :buffer buffer
-             :on-success (lambda (result)
-                           (funcall accept)
-                           (when on-success (funcall on-success result)))
+             :on-success steer-success
              :on-failure (lambda (error raw)
                            (cond
                             (accepted (when on-failure (funcall on-failure error raw)))
@@ -298,6 +290,11 @@ none while a permission or form waits for the user."
                                (funcall refuse)))))
             t)
         (error
+         ;; ACP registers requests before writing them to the process.
+         (map-put! client :pending-requests
+                   (seq-remove (lambda (pending)
+                                 (eq (map-elt (cdr pending) :on-success) steer-success))
+                               (map-elt client :pending-requests)))
          (remhash client agent-shell-antigravity--unconfirmed-steers)
          (map-put! running :on-success on-success)
          (map-put! running :on-failure on-failure)
@@ -315,12 +312,6 @@ Method resolution follows `agent-shell-antigravity-authentication'."
           :method '((id . "gemini-api-key")
                     (name . "Gemini API key")
                     (description . "Use an API key with Gemini Developer API"))))
-        ((map-elt agent-shell-antigravity-authentication :business)
-         (acp-make-authenticate-request
-          :method-id "oauth-business"
-          :method '((id . "oauth-business")
-                    (name . "Log in with Gemini Enterprise")
-                    (description . "Log in with your Gemini Enterprise account"))))
         ((map-elt agent-shell-antigravity-authentication :agent-platform)
          (acp-make-authenticate-request
           :method-id "agent-platform"
@@ -333,7 +324,7 @@ Method resolution follows `agent-shell-antigravity-authentication'."
          (acp-make-authenticate-request
           :method-id "oauth-personal"
           :method '((id . "oauth-personal")
-                    (name . "Log in with Google")
+                    (name . "Continue with Google")
                     (description . "Log in with your Google account"))))))
 
 ;;;###autoload

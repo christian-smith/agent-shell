@@ -26,7 +26,8 @@
 ;;; Code:
 
 (eval-when-compile
-  (require 'cl-lib))
+  (require 'agent-shell-ui)
+(require 'cl-lib))
 (require 'acp)
 (require 'agent-shell-session-name)
 (require 'agent-shell-status-display)
@@ -241,6 +242,7 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :partial-output "")
         (cons :partial-chunks nil)
         (cons :agent-waits (make-hash-table :test #'equal))
+        (cons :streamed-messages (make-hash-table :test #'equal))
         (cons :sub-agents (make-hash-table :test #'equal))
         (cons :echo-lines nil)
         (cons :message-queue nil)
@@ -267,6 +269,7 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :current-model-id nil)
         (cons :available-models nil)
         (cons :reasoning-effort "medium")
+        (cons :effort-before-persistent nil)
         (cons :reconnecting nil)
         (cons :latest-token-usage nil)
         (cons :pending-agent-message nil)
@@ -289,10 +292,16 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
   (map-elt client key))
 
 (defun agent-shell-codex-app-server--track-agent-item (client item started)
-  "Track CLIENT's agent waits and sub-agents from ITEM, STARTED or completed.
-A `wait' collaboration call blocks the turn until its agents finish."
+  "Track CLIENT's waits and sub-agents from ITEM, STARTED or completed."
   (let ((changed t))
     (pcase (map-elt item 'type)
+      ("sleep"
+       (let ((waits (agent-shell-codex-app-server--agent-table client :agent-waits)))
+         (if started
+             (puthash (map-elt item 'id)
+                      (format "Sleeping for %gs" (/ (or (map-elt item 'durationMs) 0) 1000.0))
+                      waits)
+           (remhash (map-elt item 'id) waits))))
       ("collabAgentToolCall"
        (if (not (equal (map-elt item 'tool) "wait"))
            (setq changed nil)
@@ -325,13 +334,15 @@ A `wait' collaboration call blocks the turn until its agents finish."
       (force-mode-line-update))))
 
 (defun agent-shell-codex-app-server-background-work (client)
-  "Return the agents CLIENT's turn is blocked waiting for, or nil.
-Codex keeps its turn open while it waits for its agents to finish."
-  (when (and (agent-shell-codex-app-server-client-p client)
-             (> (hash-table-count (agent-shell-codex-app-server--agent-table client :agent-waits)) 0))
-    (or (sort (hash-table-values (agent-shell-codex-app-server--agent-table client :sub-agents))
-              #'string<)
-        (list "Waiting for agents"))))
+  "Return descriptions of sleeps and agent waits blocking CLIENT's turn."
+  (when (agent-shell-codex-app-server-client-p client)
+    (let ((waits (hash-table-values (agent-shell-codex-app-server--agent-table client :agent-waits))))
+      (append (seq-filter #'stringp waits)
+              (when (memq t waits)
+                (or (sort (hash-table-values
+                           (agent-shell-codex-app-server--agent-table client :sub-agents))
+                          #'string<)
+                    (list "Waiting for agents")))))))
 
 (defun agent-shell-codex-app-server--client-started-p (client)
   "Return non-nil if CLIENT has a live process."
@@ -370,9 +381,10 @@ Codex keeps its turn open while it waits for its agents to finish."
   "Return a minibuffer prompt for QUESTION."
   (let ((header (map-elt question 'header))
         (text (or (map-elt question 'question) "Answer required")))
-    (if (and (stringp header) (not (string-empty-p header)))
-        (format "%s: %s " header text)
-      (format "%s " text))))
+    (concat agent-shell-ui--question-prefix
+            (if (and (stringp header) (not (string-empty-p header)))
+                (format "%s: %s " header text)
+              (format "%s " text)))))
 
 (defun agent-shell-codex-app-server--read-user-input-text (question)
   "Read a non-empty free-form answer for QUESTION."
@@ -448,6 +460,8 @@ For example, `((isBlocking . t))' returns nil, while
 (defun agent-shell-codex-app-server--handle-user-input-request (client request)
   "Prompt for answers to app-server user-input REQUEST for CLIENT."
   (let ((params (or (map-elt request 'params) '()))
+        (agent-shell-ui--question-prefix
+         (agent-shell-ui--make-question-prefix (map-elt client :context-buffer) "Codex"))
         (request-id (map-elt request 'id)))
     (condition-case err
         (let ((result
@@ -692,7 +706,8 @@ with REQUIRED nil returns \"[docs] path (optional) - Doc path: \"."
   "Read and return structured MCP form content from PARAMS."
   (let ((properties (map-nested-elt params '(requestedSchema properties)))
         (required-fields (map-nested-elt params '(requestedSchema required)))
-        (prefix (agent-shell-codex-app-server--mcp-form-prefix params))
+        (prefix (concat agent-shell-ui--question-prefix
+                        (agent-shell-codex-app-server--mcp-form-prefix params)))
         content)
     (dolist (property properties)
       (let* ((name (symbol-name (car property)))
@@ -725,8 +740,10 @@ with REQUIRED nil returns \"[docs] path (optional) - Doc path: \"."
        (agent-shell-codex-app-server--call-with-buffer
         client nil
         (lambda ()
-          (agent-shell-codex-app-server--collect-mcp-form-content
-           (map-elt request 'params)))))
+          (let ((agent-shell-ui--question-prefix
+                 (agent-shell-ui--make-question-prefix (map-elt client :context-buffer) "Codex")))
+            (agent-shell-codex-app-server--collect-mcp-form-content
+             (map-elt request 'params))))))
     (quit
      (agent-shell-codex-app-server--send-mcp-elicitation-result
       client request "cancel" nil))
@@ -1049,22 +1066,38 @@ held up or dropped by the PTY line discipline."
                        target-id))
               (map-elt client :available-models))))
 
+(defun agent-shell-codex-app-server--efforts (model)
+  "Return the reasoning options advertised by MODEL for interactive use."
+  (seq-remove (lambda (option)
+                (and (equal (map-elt option 'reasoningEffort) "persistent")
+                     (or (map-elt model 'hidden)
+                         (equal (agent-shell-codex-app-server--model-id model) "gpt-reserve"))))
+              (append (map-elt model 'supportedReasoningEfforts) nil)))
+
 (defun agent-shell-codex-app-server--reasoning-effort-supported-p (client effort &optional model-id)
   "Return non-nil when EFFORT is supported for CLIENT MODEL-ID."
   (when effort
-    (if-let* ((model (agent-shell-codex-app-server--find-model client model-id))
-              (options (append (or (map-elt model 'supportedReasoningEfforts) '()) nil)))
-        (seq-some (lambda (option)
-                    (equal (map-elt option 'reasoningEffort) effort))
-                  options)
-      t)))
+    (let ((model (agent-shell-codex-app-server--find-model client model-id)))
+      ;; Custom providers may omit the catalog.  Persistent needs explicit opt-in.
+      (if (or (equal effort "persistent")
+              (not (seq-empty-p (map-elt model 'supportedReasoningEfforts))))
+          (seq-some (lambda (option)
+                      (equal (map-elt option 'reasoningEffort) effort))
+                    (agent-shell-codex-app-server--efforts model))
+        t))))
 
 (defun agent-shell-codex-app-server--default-reasoning-effort (client &optional model-id)
   "Return the default reasoning effort for CLIENT MODEL-ID."
-  (or (map-elt (agent-shell-codex-app-server--find-model client model-id)
-               'defaultReasoningEffort)
-      (map-elt client :reasoning-effort)
-      "medium"))
+  (let* ((model (agent-shell-codex-app-server--find-model client model-id))
+         (options (agent-shell-codex-app-server--efforts model))
+         (default (map-elt model 'defaultReasoningEffort)))
+    (or (and (agent-shell-codex-app-server--reasoning-effort-supported-p
+              client default model-id)
+             default)
+        (map-elt (car options) 'reasoningEffort)
+        (unless (equal (map-elt client :reasoning-effort) "persistent")
+          (map-elt client :reasoning-effort))
+        "medium")))
 
 (defun agent-shell-codex-app-server--resolve-reasoning-effort (client &optional model-id effort)
   "Return the best reasoning effort for CLIENT MODEL-ID and EFFORT."
@@ -1093,62 +1126,34 @@ held up or dropped by the PTY line discipline."
     ("xhigh" "XHigh")
     (_ (capitalize (or effort "")))))
 
-(defun agent-shell-codex-app-server--reasoning-mode-description (client effort)
-  "Return a mode description for CLIENT reasoning EFFORT."
-  (or (seq-some
-       (lambda (model)
-         (when-let* ((option
-                      (seq-find (lambda (entry)
-                                  (equal (map-elt entry 'reasoningEffort)
-                                         effort))
-                                (append (or (map-elt model 'supportedReasoningEfforts) '())
-                                        nil))))
-           (map-elt option 'description)))
-       (map-elt client :available-models))
-      (format "Reasoning effort: %s"
-              (downcase (agent-shell-codex-app-server--reasoning-mode-name effort)))))
-
 (defun agent-shell-codex-app-server--translate-modes (client &optional model-id effort)
-  "Translate CLIENT reasoning settings into ACP-style session modes.
+  "Translate CLIENT reasoning options for MODEL-ID and current EFFORT."
+  (let* ((current (agent-shell-codex-app-server--resolve-reasoning-effort
+                   client model-id effort))
+         (options (agent-shell-codex-app-server--efforts
+                   (agent-shell-codex-app-server--find-model client model-id))))
+    `((currentModeId . ,(agent-shell-codex-app-server--reasoning-mode-id current))
+      (availableModes
+       . ,(mapcar
+           (lambda (option)
+             (let ((value (map-elt option 'reasoningEffort)))
+               `((id . ,(agent-shell-codex-app-server--reasoning-mode-id value))
+                 (name . ,(agent-shell-codex-app-server--reasoning-mode-name value))
+                 (description . ,(or (map-elt option 'description)
+                                     (format "Reasoning effort: %s" value))))))
+           (or options (list (list (cons 'reasoningEffort current)))))))))
 
-Use MODEL-ID and EFFORT to resolve the current mode."
-  (let* ((current-effort
-          (agent-shell-codex-app-server--resolve-reasoning-effort
-           client model-id effort))
-         (available-modes
-          (delq nil
-                (mapcar
-                 (lambda (supported-effort)
-                   (when (seq-some
-                          (lambda (model)
-                            (agent-shell-codex-app-server--reasoning-effort-supported-p
-                             client supported-effort
-                             (agent-shell-codex-app-server--model-id model)))
-                          (map-elt client :available-models))
-                     `((id . ,(agent-shell-codex-app-server--reasoning-mode-id
-                               supported-effort))
-                       (name . ,(agent-shell-codex-app-server--reasoning-mode-name
-                                 supported-effort))
-                       (description . ,(agent-shell-codex-app-server--reasoning-mode-description
-                                        client supported-effort)))))
-                 (seq-uniq
-                  (seq-mapcat
-                   (lambda (model)
-                     (mapcar (lambda (option)
-                               (map-elt option 'reasoningEffort))
-                             (append (map-elt model 'supportedReasoningEfforts)
-                                     nil)))
-                   (map-elt client :available-models)))))))
-    `((currentModeId . ,(agent-shell-codex-app-server--reasoning-mode-id
-                         current-effort))
-      (availableModes . ,(or available-modes
-                             (when current-effort
-                               (list `((id . ,(agent-shell-codex-app-server--reasoning-mode-id
-                                               current-effort))
-                                       (name . ,(agent-shell-codex-app-server--reasoning-mode-name
-                                                 current-effort))
-                                       (description . ,(agent-shell-codex-app-server--reasoning-mode-description
-                                                        client current-effort))))))))))
+(defun agent-shell-codex-app-server--apply-settings (client model-id effort)
+  "Apply confirmed MODEL-ID and EFFORT to CLIENT and its shell."
+  (let ((previous (map-elt client :reasoning-effort)))
+    ;; Both the RPC reply and the settings notification can arrive first.
+    (when (and (equal effort "persistent") (not (equal effort previous)))
+      (agent-shell-codex-app-server--set-state-value client :effort-before-persistent previous))
+    (map-put! client :current-model-id model-id)
+    (map-put! client :reasoning-effort effort)
+    (agent-shell-codex-app-server--synchronize-models client)
+    (unless (equal previous effort)
+      (agent-shell-codex-app-server--dispatch-current-mode-update client effort))))
 
 (defun agent-shell-codex-app-server--dispatch-current-mode-update (client effort)
   "Notify CLIENT that the current reasoning EFFORT changed."
@@ -1389,6 +1394,10 @@ Use MODEL-ID and EFFORT to resolve the current mode."
                             "Generate image"))
        (:raw-input . ((description . "Generate image")
                       (prompt . ,(map-elt item 'revisedPrompt))))))
+    ("contextCompaction"
+     '((:title . "Compact context")
+       (:kind . "other")
+       (:description . "Compact context")))
     ("sleep"
      (let ((duration-ms (or (map-elt item 'durationMs) 0)))
        `((:title . ,(format "Wait %gs" (/ duration-ms 1000.0)))
@@ -1486,17 +1495,20 @@ If Codex rejects a steer, keep the question available for retry."
       (user-error "These questions are already answered or dismissed"))
     (setf (map-elt context :status) 'answering)
     (unwind-protect
-        (let* ((answers
+        (let* ((prefix (agent-shell-ui--make-question-prefix
+                        (map-nested-elt context '(:client :context-buffer)) "Codex"))
+               (answers
                 (seq-map
                  (lambda (question)
                    (let ((answer ""))
                      (while (string-empty-p (string-trim answer))
                        (setq answer
                              (completing-read
-                              (concat (map-elt question 'title) " ")
+                              (concat prefix (map-elt question 'title) " ")
                               (map-elt question 'options) nil nil)))
                      (concat (map-elt question 'title) "\n" answer)))
                  (map-elt context :questions)))
+               ;; Reconnect can transfer this question during minibuffer input.
                (client (map-elt context :client))
                (shell (map-elt client :context-buffer)))
           ;; A reconnecting client refuses prompts, which would lose the answer.
@@ -1546,9 +1558,8 @@ If Codex rejects a steer, keep the question available for retry."
   (when-let* ((questions (map-elt item 'questions))
               (id (map-elt item 'id))
               ((not (gethash id (map-elt client :async-questions)))))
-    (let* ((buffer (generate-new-buffer
-                    (format "*Codex questions: %s*"
-                            (or (map-elt client :context-buffer) id))))
+    (let* ((source (agent-shell-ui--question-source (map-elt client :context-buffer) "Codex"))
+           (buffer (generate-new-buffer (format "*Codex questions: %s*" source)))
            (context (list (cons :client client)
                           (cons :buffer buffer)
                           (cons :questions questions)
@@ -1558,6 +1569,7 @@ If Codex rejects a steer, keep the question available for retry."
         (agent-shell-codex-app-server-question-mode)
         (setq-local agent-shell-codex-app-server--question-context context)
         (let ((inhibit-read-only t))
+          (insert (propertize source 'face 'bold) "\n\n")
           (seq-doseq (question questions)
             (insert (map-elt question 'title) "\n")
             (seq-doseq (option (map-elt question 'options))
@@ -1852,6 +1864,7 @@ runs and then the newest."
           (remhash (nth 2 stale) (map-elt client :tool-items))))
     (clrhash (map-elt client :tool-items)))
   (clrhash (map-elt client :tool-outputs))
+  (clrhash (agent-shell-codex-app-server--state-table client :streamed-messages))
   (clrhash (agent-shell-codex-app-server--state-table
             client :citation-buffers)))
 
@@ -1923,6 +1936,8 @@ An optional `:on-success' callback runs after Codex accepts the input."
               (pending-turn-id (map-nested-elt client '(:pending-prompt :turn-id)))
               ((equal turn-id pending-turn-id))
               (prompt (map-elt event :prompt))
+              ;; Local settings commands must never become turn/steer input.
+              ((not (member (string-trim-right prompt) '("/persistent" "/goal"))))
               (fallback (map-elt event :fallback)))
     (condition-case nil
         (progn
@@ -2043,6 +2058,9 @@ For example, inline PNG data becomes an image URL with a data URI."
          (uri (map-elt block 'uri))
          (path (agent-shell-codex-app-server--file-uri-to-path uri)))
     (cond
+     ((and path (equal type "audio")
+           (not (agent-shell-codex-app-server--local-audio-p path (map-elt block 'mimeType))))
+      `((type . "mention") (name . ,(file-name-nondirectory path)) (path . ,path)))
      (path
       `((type . ,(if (equal type "image") "localImage" "localAudio"))
         (path . ,path)))
@@ -2698,8 +2716,24 @@ return any incomplete trailing text unchanged and discard the buffer."
          (delta (or (map-elt params 'delta) ""))
          (resolved (agent-shell-codex-app-server--resolve-citation-text
                     client item-id delta)))
+    (unless (string-empty-p delta)
+      (puthash item-id t (agent-shell-codex-app-server--state-table client :streamed-messages)))
     (agent-shell-codex-app-server--handle-agent-message-text
      client item-id resolved)))
+
+(defun agent-shell-codex-app-server--complete-agent-message (client item)
+  "Show ITEM's unstreamed text and structured questions once for CLIENT."
+  (let* ((id (map-elt item 'id))
+         (streamed (agent-shell-codex-app-server--state-table client :streamed-messages))
+         (display (map-nested-elt item '(moderation display mode))))
+    (unless (or (member display '("hide" "block"))
+                (and (map-nested-elt item '(moderation moderated)) (not (equal display "show"))))
+      (unless (gethash id streamed)
+        (agent-shell-codex-app-server--dispatch-agent-message
+         client id (agent-shell-codex-app-server--resolve-citation-text
+                    client id (or (map-elt item 'text) "") t)))
+      (agent-shell-codex-app-server--show-async-questions client item))
+    (remhash id streamed)))
 
 (defun agent-shell-codex-app-server--flush-agent-message-citations (client item-id)
   "Flush buffered citations for CLIENT's agent message ITEM-ID."
@@ -2897,25 +2931,13 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
         client
         (or (map-elt notification 'params) '())))
       ("thread/settings/updated"
-       (let ((params (or (map-elt notification 'params) '())))
-         (when (agent-shell-codex-app-server--notification-for-current-thread-p
-                client params)
-           (let* ((settings (map-nested-elt notification '(params threadSettings)))
-                  (model-id (map-elt settings 'model))
-                  (effort (agent-shell-codex-app-server--resolve-reasoning-effort
-                           client
-                           model-id
-                           (map-elt settings 'effort)))
-                  (previous-effort (map-elt client :reasoning-effort)))
-             (when model-id
-               (map-put! client :current-model-id model-id))
-             (when effort
-               (map-put! client :reasoning-effort effort))
-             (when (and effort
-                        (not (equal effort previous-effort)))
-                (agent-shell-codex-app-server--dispatch-current-mode-update
-                 client
-                 effort))))))
+       (let* ((settings (map-nested-elt notification '(params threadSettings)))
+              (model (or (map-elt settings 'model) (map-elt client :current-model-id)))
+              (effort (if (and (assq 'effort settings) (not (map-elt settings 'effort)))
+                          (agent-shell-codex-app-server--default-reasoning-effort client model)
+                        (agent-shell-codex-app-server--resolve-reasoning-effort
+                         client model (map-elt settings 'effort)))))
+         (agent-shell-codex-app-server--apply-settings client model effort)))
       ("mcpServer/startupStatus/updated"
        (let ((params (or (map-elt notification 'params) '())))
          (when (agent-shell-codex-app-server--notification-for-current-thread-p
@@ -2989,7 +3011,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                        '("commandExecution" "fileChange" "mcpToolCall"
                          "dynamicToolCall" "collabAgentToolCall"
                          "subAgentActivity" "webSearch" "imageView" "sleep"
-                         "imageGeneration"))
+                         "imageGeneration" "contextCompaction"))
            (agent-shell-codex-app-server--save-tool-entry client item "inProgress")
            (agent-shell-codex-app-server--dispatch-notification
             client
@@ -3041,17 +3063,8 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                                       (map-nested-elt client '(:pending-agent-message :item-id))))))
            (agent-shell-codex-app-server--flush-pending-agent-message client))
          (cond
-          ((and (equal (map-elt item 'type) "agentMessage")
-                (equal (map-elt item 'delivery) "async"))
-           (agent-shell-codex-app-server--dispatch-agent-message
-            client
-            (map-elt item 'id)
-            (agent-shell-codex-app-server--resolve-citation-text
-             client
-             (map-elt item 'id)
-             (or (map-elt item 'text) "")
-             t))
-           (agent-shell-codex-app-server--show-async-questions client item))
+          ((equal (map-elt item 'type) "agentMessage")
+           (agent-shell-codex-app-server--complete-agent-message client item))
           ((equal (map-elt item 'type) "plan")
            (agent-shell-codex-app-server--dispatch-agent-message
             client
@@ -3061,7 +3074,7 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                    '("commandExecution" "fileChange" "mcpToolCall"
                      "dynamicToolCall" "collabAgentToolCall"
                      "subAgentActivity" "webSearch" "imageView" "sleep"
-                     "imageGeneration"))
+                     "imageGeneration" "contextCompaction"))
            (let ((item-id (map-elt item 'id)))
              (when (equal (map-elt item 'type) "webSearch")
                (agent-shell-codex-app-server--record-web-search-results
@@ -3085,9 +3098,6 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                    t))
                (agent-shell-codex-app-server--clear-tool-item client item-id)))))))
       ("turn/completed"
-       (agent-shell-codex-app-server--clear-agent-waits client)
-       (agent-shell-codex-app-server--flush-all-agent-message-citations client)
-       (agent-shell-codex-app-server--flush-pending-agent-message client)
        (let* ((turn (map-nested-elt notification '(params turn)))
               (turn-id (map-elt turn 'id))
               (current-turn-id (agent-shell-codex-app-server--current-turn-id client)))
@@ -3095,6 +3105,9 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
                      (and turn-id
                           current-turn-id
                           (not (equal turn-id current-turn-id))))
+           (agent-shell-codex-app-server--clear-agent-waits client)
+           (agent-shell-codex-app-server--flush-all-agent-message-citations client)
+           (agent-shell-codex-app-server--flush-pending-agent-message client)
            ;; A failed turn's error already arrived as an `error' notification;
            ;; an interrupted turn's error (for example, tooManyDenials) did not.
            (when-let* (((equal (map-elt turn 'status) "interrupted"))
@@ -3104,10 +3117,9 @@ two runs of hook \"preToolUse:0:/x\" become distinct tool calls."
            (agent-shell-codex-app-server--clear-all-pending-permissions client)
            (unless (map-elt client :pending-prompt)
              (map-put! client :active-turn-id nil))
-           (agent-shell-codex-app-server--respond-to-pending-prompt
-            client
-            turn)
-           (agent-shell-codex-app-server--clear-tool-state client t))
+           ;; The completion callback can synchronously start another turn.
+           (agent-shell-codex-app-server--clear-tool-state client t)
+           (agent-shell-codex-app-server--respond-to-pending-prompt client turn))
          (agent-shell-codex-app-server--dismiss-turn client turn-id)))
       (_ nil))))
 
@@ -3410,6 +3422,7 @@ Call ON-FAILURE when supplied if `model/list' fails."
                  (map-elt agent-shell--state :session))
         (let* ((session (map-elt agent-shell--state :session))
                (modes (agent-shell-codex-app-server--session-modes client)))
+          (map-put! session :model-id (map-elt client :current-model-id))
           (map-put! session :models
                     (agent-shell-codex-app-server--session-models
                      (map-elt client :available-models)))
@@ -3418,6 +3431,158 @@ Call ON-FAILURE when supplied if `model/list' fails."
           (when (and (derived-mode-p 'agent-shell-mode)
                      (fboundp 'agent-shell--update-header-and-mode-line))
             (agent-shell--update-header-and-mode-line)))))))
+
+(defun agent-shell-codex-app-server--running-client ()
+  "Return the active Codex app-server client for the current shell."
+  (let ((client (map-elt (bound-and-true-p agent-shell--state) :client)))
+    (unless (and (agent-shell-codex-app-server-client-p client)
+                 (agent-shell-codex-app-server--client-started-p client)
+                 (map-elt client :thread-id))
+      (user-error "Use this command in a running Codex app-server session"))
+    (when (map-elt client :reconnecting)
+      (user-error "Wait for the current reconnect to finish"))
+    client))
+
+(defun agent-shell-codex-app-server--persistent-models (client)
+  "Return the visible model IDs available for Persistent mode on CLIENT."
+  (unless (equal (map-elt client :current-model-id) "gpt-reserve")
+    (mapcar #'agent-shell-codex-app-server--model-id
+            (seq-filter
+             (lambda (model)
+               (seq-some (lambda (option) (equal (map-elt option 'reasoningEffort) "persistent"))
+                         (agent-shell-codex-app-server--efforts model)))
+             (map-elt client :available-models)))))
+
+(defun agent-shell-codex-app-server--effort-after-persistent (client)
+  "Restore CLIENT's earlier effort when the current model still supports it."
+  (let* ((model (agent-shell-codex-app-server--find-model client))
+         (choices (mapcar (lambda (option) (map-elt option 'reasoningEffort))
+                          (agent-shell-codex-app-server--efforts model))))
+    (or (seq-find (lambda (value)
+                    (and (not (equal value "persistent")) (member value choices)))
+                  (append (list (map-elt client :effort-before-persistent)
+                                (map-elt model 'defaultReasoningEffort))
+                          choices))
+        (user-error "No non-persistent effort available for this model"))))
+
+(cl-defun agent-shell-codex-app-server--update-settings
+    (&key client buffer thread model effort on-success on-failure)
+  "Set EFFORT and optional MODEL for CLIENT's THREAD.
+Run ON-SUCCESS or ON-FAILURE in BUFFER after the server replies."
+  (agent-shell-codex-app-server--send-rpc-request
+   :client client :buffer buffer :method "thread/settings/update"
+   :params `((threadId . ,thread)
+             ,@(when model (list (cons 'model model)))
+             (effort . ,effort))
+   :on-success (lambda (_result)
+                 (agent-shell-codex-app-server--apply-settings
+                  client (or model (map-elt client :current-model-id)) effort)
+                 (when on-success (funcall on-success)))
+   :on-failure on-failure))
+
+(defun agent-shell-codex-app-server--persistent (client enable-only buffer success failure)
+  "Toggle Persistent for CLIENT, or only enable it when ENABLE-ONLY.
+Call SUCCESS or FAILURE in BUFFER.  Never send a prompt to change settings."
+  (let ((active (equal (map-elt client :reasoning-effort) "persistent"))
+        (current (map-elt client :current-model-id))
+        (thread (map-elt client :thread-id)))
+    (cond
+     ((agent-shell-codex-app-server--find-pending-request client "thread/settings/update")
+      (user-error "Wait for the previous Codex settings change"))
+     ((and active enable-only) (funcall success))
+     (t
+      (let* ((models (unless active (agent-shell-codex-app-server--persistent-models client)))
+             (model (unless (or active (member current models))
+                      (unless models
+                        (user-error "No available Codex model advertises Persistent mode"))
+                      (completing-read "Switch to a Persistent model: " models nil t)))
+             (effort (if active
+                         (agent-shell-codex-app-server--effort-after-persistent client)
+                       "persistent")))
+        (when (or (and model (not (member model models)))
+                  (not (equal current (map-elt client :current-model-id)))
+                  (not (equal thread (map-elt client :thread-id)))
+                  (map-elt client :reconnecting))
+          (user-error "Codex selection changed or cancelled"))
+        (agent-shell-codex-app-server--update-settings
+         :client client :buffer buffer :thread thread :model model :effort effort
+         :on-success success :on-failure failure))))))
+
+(defun agent-shell-codex-app-server--settings-failed (error _raw)
+  "Report a settings ERROR from Codex."
+  (message "Codex settings failed: %s" (agent-shell-codex-app-server--error-message-text error)))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-toggle-persistent ()
+  "Toggle Persistent mode for subsequent turns of this Codex session.
+Offer a model switch if necessary.  Turning off restores the previous
+reasoning effort when supported, keeping the selected model."
+  (interactive)
+  (let ((client (agent-shell-codex-app-server--running-client)))
+    (agent-shell-codex-app-server--persistent
+     client nil (current-buffer)
+     (lambda ()
+       (message "Codex next turns: %s (%s)"
+                (map-elt client :current-model-id) (map-elt client :reasoning-effort)))
+     #'agent-shell-codex-app-server--settings-failed)))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-set-turn-effort ()
+  "Change reasoning effort for later steps of the running Codex turn only."
+  (interactive)
+  (let* ((client (agent-shell-codex-app-server--running-client))
+         (turn (or (agent-shell-codex-app-server--current-turn-id client)
+                   (user-error "No active Codex turn")))
+         (model (agent-shell-codex-app-server--find-model
+                 client (map-nested-elt client '(:pending-prompt :model))))
+         (choices (mapcar (lambda (option) (map-elt option 'reasoningEffort))
+                          (agent-shell-codex-app-server--efforts model))))
+    (unless choices (user-error "No reasoning efforts advertised for this turn"))
+    (let ((effort (completing-read "Effort for this turn only: " choices nil t)))
+      (unless (and (member effort choices)
+                   (eq client (agent-shell-codex-app-server--running-client))
+                   (equal turn (agent-shell-codex-app-server--current-turn-id client)))
+        (user-error "Codex turn changed or selection cancelled"))
+      (agent-shell-codex-app-server--send-rpc-request
+       :client client :buffer (current-buffer) :method "turn/settings/update"
+       :params `((threadId . ,(map-elt client :thread-id)) (turnId . ,turn) (effort . ,effort))
+       :on-success (lambda (result)
+                     (pcase (map-elt result 'status)
+                       ("applied" (message "Codex effort for later steps this turn: %s" effort))
+                       ("targetUnavailable" (message "Codex turn no longer available"))
+                       (_ (message "Codex did not confirm the effort change"))))
+       :on-failure #'agent-shell-codex-app-server--settings-failed))))
+
+(defun agent-shell-codex-app-server--persistent-command (params)
+  "Return a bare Persistent command in PARAMS, preserving other input."
+  (let* ((blocks (map-elt params 'prompt))
+         (block (and (= (length blocks) 1) (seq-first blocks)))
+         (text (and (equal (map-elt block 'type) "text") (map-elt block 'text))))
+    (when (stringp text)
+      (pcase (string-trim-right text)
+        ("/persistent" 'toggle)
+        ("/goal" 'enable)))))
+
+(defun agent-shell-codex-app-server--announce-commands (client)
+  "Advertise local Codex commands to CLIENT's shell."
+  (let ((commands
+         (when (or (agent-shell-codex-app-server--persistent-models client)
+                   (equal (map-elt client :reasoning-effort) "persistent"))
+           '(((name . "persistent") (description . "Toggle Persistent mode"))
+             ((name . "goal") (description . "Enable Persistent mode"))))))
+    (unless (equal commands (map-elt (bound-and-true-p agent-shell--state) :available-commands))
+      (agent-shell-codex-app-server--dispatch-notification
+       client
+       `((method . "session/update")
+         (params . ((update . ((sessionUpdate . "available_commands_update")
+                               (availableCommands . ,commands))))))))))
+
+(defun agent-shell-codex-app-server--refresh-settings (client)
+  "Reconcile CLIENT's effort and shell with a newly fetched catalog."
+  (map-put! client :reasoning-effort
+            (agent-shell-codex-app-server--resolve-reasoning-effort client))
+  (agent-shell-codex-app-server--synchronize-models client)
+  (agent-shell-codex-app-server--announce-commands client))
 
 ;;;###autoload
 (defun agent-shell-codex-app-server-refresh-models ()
@@ -3437,7 +3602,7 @@ Call ON-FAILURE when supplied if `model/list' fails."
       (agent-shell-codex-app-server--fetch-models
        client
        (lambda ()
-         (agent-shell-codex-app-server--synchronize-models client)
+         (agent-shell-codex-app-server--refresh-settings client)
          (let* ((model-ids
                  (mapcar #'agent-shell-codex-app-server--model-id
                          (map-elt client :available-models)))
@@ -3566,7 +3731,8 @@ pages are loaded."
                                      client result))
                            (agent-shell-codex-app-server--ensure-session-title-slot
                             client)
-                           (agent-shell-codex-app-server--restore-session-name client result)))
+                           (agent-shell-codex-app-server--restore-session-name client result)
+                           (agent-shell-codex-app-server--announce-commands client)))
            :on-failure on-failure))
         on-failure))
       ("session/list"
@@ -3603,7 +3769,8 @@ pages are loaded."
                                      client result))
                            (agent-shell-codex-app-server--ensure-session-title-slot
                             client)
-                           (agent-shell-codex-app-server--restore-session-name client result)))
+                           (agent-shell-codex-app-server--restore-session-name client result)
+                           (agent-shell-codex-app-server--announce-commands client)))
            :on-failure on-failure))
         on-failure))
       ("session/fork"
@@ -3627,7 +3794,8 @@ pages are loaded."
                                      client result))
                            (agent-shell-codex-app-server--ensure-session-title-slot
                             client)
-                           (agent-shell-codex-app-server--restore-session-name client result)))
+                           (agent-shell-codex-app-server--restore-session-name client result)
+                           (agent-shell-codex-app-server--announce-commands client)))
            :on-failure on-failure))
         on-failure))
       ("session/set_model"
@@ -3635,25 +3803,12 @@ pages are loaded."
               (resolved-effort
                (agent-shell-codex-app-server--resolve-reasoning-effort
                 client model-id (map-elt client :reasoning-effort))))
-         (agent-shell-codex-app-server--send-rpc-request
-          :client client
-          :method "thread/settings/update"
-          :buffer buffer
-          :params `((threadId . ,(or (map-elt client :thread-id)
-                                     (map-elt params 'sessionId)))
-                    (model . ,model-id)
-                    (effort . ,resolved-effort))
-          :on-success (lambda (_result)
-                        (let ((previous-effort
-                               (map-elt client :reasoning-effort)))
-                          (map-put! client :current-model-id model-id)
-                          (map-put! client :reasoning-effort resolved-effort)
-                          (when on-success
-                            (funcall on-success `((modelId . ,model-id))))
-                          (unless (equal resolved-effort previous-effort)
-                            (agent-shell-codex-app-server--dispatch-current-mode-update
-                             client
-                             resolved-effort))))
+         (agent-shell-codex-app-server--update-settings
+          :client client :buffer buffer
+          :thread (or (map-elt client :thread-id) (map-elt params 'sessionId))
+          :model model-id :effort resolved-effort
+          :on-success (lambda ()
+                        (when on-success (funcall on-success `((modelId . ,model-id)))))
           :on-failure on-failure)))
       ("session/set_mode"
        (let* ((mode-id (map-elt params 'modeId))
@@ -3690,18 +3845,28 @@ pages are loaded."
                 client
                 message))))
           (t
-           (agent-shell-codex-app-server--send-rpc-request
-            :client client
-            :method "thread/settings/update"
-            :buffer buffer
-            :params `((threadId . ,(or (map-elt client :thread-id)
-                                       (map-elt params 'sessionId)))
-                      (effort . ,effort))
-            :on-success (lambda (_result)
-                          (map-put! client :reasoning-effort effort)
-                          (when on-success
-                            (funcall on-success `((modeId . ,mode-id)))))
+           (agent-shell-codex-app-server--update-settings
+            :client client :buffer buffer
+            :thread (or (map-elt client :thread-id) (map-elt params 'sessionId))
+            :effort effort
+            :on-success (lambda ()
+                          (when on-success (funcall on-success `((modeId . ,mode-id)))))
             :on-failure on-failure)))))
+      ((and "session/prompt" (guard (not (map-elt client :pending-prompt)))
+            (guard (agent-shell-codex-app-server--persistent-command params)))
+       (let ((failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
+         (condition-case err
+             (agent-shell-codex-app-server--persistent
+              client (eq (agent-shell-codex-app-server--persistent-command params) 'enable)
+              buffer
+              (lambda ()
+                (message "Codex: %s (%s)" (map-elt client :current-model-id)
+                         (map-elt client :reasoning-effort))
+                (when on-success (funcall on-success '((stopReason . "end_turn")))))
+              failure)
+           ((quit error)
+            (funcall failure (agent-shell-codex-app-server--make-error
+                              (error-message-string err)) nil)))))
       ("session/prompt"
        (if (map-elt client :pending-prompt)
            (if on-failure
@@ -3712,7 +3877,7 @@ pages are loaded."
              (agent-shell-codex-app-server--call-error-handlers
               client
               "A prompt is already in progress"))
-         (let (input input-error)
+         (let ((model (map-elt client :current-model-id)) input input-error)
            (condition-case err
                (setq input (agent-shell-codex-app-server--translate-prompt-blocks
                             (map-elt params 'prompt)))
@@ -3728,8 +3893,7 @@ pages are loaded."
               :params `((threadId . ,(or (map-elt client :thread-id)
                                          (map-elt params 'sessionId)))
                         (input . ,input)
-                        ,@(when-let* ((model-id (map-elt client :current-model-id)))
-                            (list (cons 'model model-id)))
+                        ,@(when model (list (cons 'model model)))
                         ,@(when-let* ((effort (map-elt client :reasoning-effort)))
                             (list (cons 'effort effort))))
               :on-success (lambda (result)
@@ -3748,6 +3912,7 @@ pages are loaded."
                                 (map-put! client :active-turn-id turn-id)
                                 (map-put! client :pending-prompt
                                           `((:turn-id . ,turn-id)
+                                            (:model . ,model)
                                             (:buffer . ,buffer)
                                             (:on-success . ,on-success)
                                             (:on-failure . ,on-failure))))))
@@ -3876,6 +4041,7 @@ Use REQUEST-ID with OPTION-ID or CANCELLED to pick the response."
          (turn-id (agent-shell-codex-app-server--current-turn-id client)))
     (map-put! client :pending-agent-message nil)
     (agent-shell-codex-app-server--cancel-pending-turn-start client)
+    (agent-shell-codex-app-server--clear-agent-waits client)
     (agent-shell-codex-app-server--clear-tool-state client t)
     (map-put! client :pending-prompt nil)
     (map-put! client :active-turn-id nil)
@@ -4067,6 +4233,7 @@ Background terminals and browser connections may not survive reconnecting."
                                   ""))))))
       (map-put! replacement :current-model-id (map-elt old :current-model-id))
       (map-put! replacement :reasoning-effort (map-elt old :reasoning-effort))
+      (map-put! replacement :effort-before-persistent (map-elt old :effort-before-persistent))
       (setq resume-with-replacement
             (lambda ()
               (unless finished
@@ -4095,7 +4262,7 @@ Background terminals and browser connections may not survive reconnecting."
                              (setf (map-elt context :client) replacement))
                            (map-elt replacement :async-questions))
                   (map-put! state :client replacement)
-                  (agent-shell-codex-app-server--synchronize-models replacement)
+                  (agent-shell-codex-app-server--refresh-settings replacement)
                   (agent-shell-codex-app-server--send-rpc-request
                    :client replacement :buffer shell :method "thread/resume"
                    :params (append `((threadId . ,thread) (excludeTurns . t))
@@ -4139,6 +4306,7 @@ Background terminals and browser connections may not survive reconnecting."
     (map-put! client :pending-prompt nil)
     (map-put! client :active-turn-id nil)
     (agent-shell-codex-app-server--clear-tool-state client)
+    (agent-shell-codex-app-server--clear-agent-waits client t)
     (agent-shell-codex-app-server--reject-pending-requests
      client
      "Codex app-server shut down")

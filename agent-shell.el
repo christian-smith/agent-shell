@@ -8729,6 +8729,7 @@ Must provide ON-INITIATED (lambda ())."
                                 (map-nested-elt acp-response '(agentCapabilities promptCapabilities))))
                      (map-put! agent-shell--state :prompt-capabilities
                                (list (cons :image (map-elt prompt-capabilities 'image))
+                                     (cons :audio (map-elt prompt-capabilities 'audio))
                                      (cons :embedded-context (map-elt prompt-capabilities 'embeddedContext)))))
                    ;; Save available modes from agent, converting to internal symbols
                    (when-let* ((modes (map-elt acp-response 'modes)))
@@ -10523,6 +10524,7 @@ Returns list of alists with :start, :end, and :path for each mention."
   "Build content blocks from the PROMPT."
   (let* ((supports-embedded-context (map-nested-elt agent-shell--state '(:prompt-capabilities :embedded-context)))
          (supports-image (map-nested-elt agent-shell--state '(:prompt-capabilities :image)))
+         (supports-audio (map-nested-elt agent-shell--state '(:prompt-capabilities :audio)))
          (mentions (agent-shell--parse-file-mentions prompt))
          (content-blocks '())
          (pos 0))
@@ -10548,11 +10550,11 @@ Returns list of alists with :start, :end, and :path for each mention."
                 (push `((type . "text")
                         (text . ,(substring-no-properties prompt start end)))
                       content-blocks))
-               ;; Binary image and image capability supported
-               ;; Use ContentBlock::Image
-               ((and supports-image (map-elt file :base64-p)
-                     (string-prefix-p "image/" (map-elt file :mime-type)))
-                (push `((type . "image")
+               ;; Use native media blocks only for negotiated modalities.
+               ((and (map-elt file :base64-p)
+                     (or (and supports-image (string-prefix-p "image/" (map-elt file :mime-type)))
+                         (and supports-audio (string-prefix-p "audio/" (map-elt file :mime-type)))))
+                (push `((type . ,(car (split-string (map-elt file :mime-type) "/")))
                         (data . ,(map-elt file :content))
                         (mimeType . ,(map-elt file :mime-type))
                         (uri . ,(concat "file://" resolved-path)))
@@ -10854,7 +10856,8 @@ Examples:
        (cond
         ((equal type "resource") (list (map-nested-elt content-block '(resource uri))))
         ((equal type "resource_link") (list (map-elt content-block 'uri)))
-        ((equal type "image") (list (map-elt content-block 'uri)))
+        ((and (member type '("image" "audio")) (map-elt content-block 'uri))
+         (list (map-elt content-block 'uri)))
         (t nil))))
    content-blocks))
 
@@ -11846,7 +11849,10 @@ For example:
 ╰─"
             (propertize agent-shell-permission-icon
                         'font-lock-face 'agent-shell-warning)
-            (propertize "Tool Permission" 'font-lock-face 'agent-shell-permission-title)
+            (propertize (concat "Tool Permission · "
+                                (agent-shell-ui--question-source
+                                 shell-buffer (map-nested-elt state '(:agent-config :mode-line-name))))
+                        'font-lock-face 'agent-shell-permission-title)
             (propertize agent-shell-permission-icon
                         'font-lock-face 'agent-shell-warning)
             (if title

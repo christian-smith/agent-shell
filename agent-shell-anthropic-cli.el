@@ -36,6 +36,7 @@
 
 ;;; Code:
 
+(require 'agent-shell-ui)
 (require 'cl-lib)
 (require 'crm)
 (require 'map)
@@ -100,11 +101,6 @@ Claude Code still resumes the whole conversation."
   "Seconds to wait for Claude Code to answer a control request."
   :type 'number
   :group 'agent-shell)
-
-(defconst agent-shell-anthropic-cli--autonomous-origins
-  '("task-notification" "peer" "coordinator" "observer" "observer-activity")
-  "Result origins of cycles Claude Code starts on its own.
-Matches the Claude ACP adapter's `AUTONOMOUS_RESULT_ORIGINS'.")
 
 (defvar agent-shell-anthropic-cli--instance-count 0
   "Counter used to name Claude Code processes.")
@@ -483,12 +479,33 @@ An exit of a process CLIENT already replaced is ignored."
          (agent-shell-anthropic-cli--withdraw-permission client request-id pending))
        (when-let* ((context (gethash request-id (map-elt client :async-questions))))
          (agent-shell-anthropic-cli--close-question context 'withdrawn))))
+    ("conversation_reset"
+     (agent-shell-anthropic-cli--reset-conversation client))
     ("stream_event" (agent-shell-anthropic-cli--handle-stream-event client message))
     ("assistant" (agent-shell-anthropic-cli--handle-assistant client message))
     ("user" (agent-shell-anthropic-cli--handle-user client message))
     ("result" (agent-shell-anthropic-cli--handle-result client message))
     ("system" (agent-shell-anthropic-cli--handle-system client message))
     (_ nil)))
+
+(defun agent-shell-anthropic-cli--reset-conversation (client)
+  "Start a fresh conversation in CLIENT's ongoing session.
+Keep the prompt callbacks, session ID, and previous scrollback intact."
+  (agent-shell-anthropic-cli--upgrade client)
+  (dolist (key '(:pending-name :context-used :message-id :streamed-messages :turn-text))
+    (map-put! client key nil))
+  (dolist (key '(:background-tasks :foreground-tasks :tool-uses :hidden-tool-uses :pending-forms))
+    (clrhash (map-elt client key)))
+  (agent-shell-anthropic-cli--withdraw-questions client)
+  (let ((permissions (map-elt client :pending-permissions)))
+    (dolist (id (hash-table-keys permissions))
+      (let ((pending (gethash id permissions)))
+        (remhash id permissions)
+        (agent-shell-anthropic-cli--withdraw-permission client id pending))))
+  (agent-shell-anthropic-cli--background-changed client)
+  (agent-shell-anthropic-cli--apply-session-name client (map-elt client :session-id) nil)
+  (agent-shell-anthropic-cli--dispatch-update client '((sessionUpdate . "plan") (entries . [])))
+  (agent-shell-anthropic-cli--dispatch-update client '((sessionUpdate . "usage_update") (used . 0))))
 
 (defun agent-shell-anthropic-cli--set-mode (client mode)
   "Record CLIENT's permission MODE and tell the shell when it changed."
@@ -502,10 +519,12 @@ An exit of a process CLIENT already replaced is ignored."
   (pcase (map-elt message 'subtype)
     ("init"
      (when-let* ((model (map-elt message 'model)))
-       (map-put! client :current-model-id model))
+       (agent-shell-anthropic-cli--model-changed client model))
      (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
     ("status"
      (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
+    ("commands_changed"
+     (agent-shell-anthropic-cli--update-commands client (map-elt message 'commands)))
     ("api_retry"
      (agent-shell-anthropic-cli--call-error-handlers
       client (format "Claude API request failed%s; retrying (attempt %s of %s)"
@@ -552,6 +571,21 @@ An exit of a process CLIENT already replaced is ignored."
     ("local_command_output"
      (unless (agent-shell-anthropic-cli--drop-output-p client message)
        (agent-shell-anthropic-cli--render-local-output client (map-elt message 'content))))))
+
+(defun agent-shell-anthropic-cli--update-commands (client commands)
+  "Replace CLIENT's available COMMANDS and update shell completion.
+An empty COMMANDS list removes all previously advertised commands."
+  (map-put! client :commands commands)
+  (agent-shell-anthropic-cli--dispatch-update
+   client `((sessionUpdate . "available_commands_update")
+            (availableCommands
+             . ,(mapcar (lambda (command)
+                          `((name . ,(map-elt command 'name))
+                            (description . ,(or (map-elt command 'description) ""))
+                            ,@(when-let* ((hint (map-elt command 'argumentHint)))
+                                (unless (string-empty-p hint)
+                                  `((input . ((hint . ,hint))))))))
+                        commands)))))
 
 (defun agent-shell-anthropic-cli--ensure-slot (client key value)
   "Add KEY with VALUE to CLIENT unless present, keeping CLIENT's identity.
@@ -828,11 +862,13 @@ Text and thinking were already rendered from stream events."
     (when-let* ((usage (map-nested-elt message '(message usage))))
       (map-put! client :context-used (agent-shell-anthropic-cli--context-tokens usage))))
   (unless (agent-shell-anthropic-cli--drop-output-p client message)
-    (dolist (block (map-nested-elt message '(message content)))
-      (pcase (map-elt block 'type)
-        ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block))
-        ("text"
-         (let ((id (map-nested-elt message '(message id))))
+    (let* ((id (map-nested-elt message '(message id)))
+           (streamed (and id (member id (map-elt (agent-shell-anthropic-cli--upgrade client)
+                                                 :streamed-messages)))))
+      (dolist (block (map-nested-elt message '(message content)))
+        (pcase (map-elt block 'type)
+          ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block))
+          ("text"
            (cond
             ;; Synthetic messages (local command output) are not streamed.
             ((equal (map-nested-elt message '(message model)) "<synthetic>")
@@ -841,8 +877,7 @@ Text and thinking were already rendered from stream events."
             ;; arrives only here.
             ((and (stringp (map-elt block 'text))
                   (not (string-empty-p (map-elt block 'text)))
-                  (not (and id (member id (map-elt (agent-shell-anthropic-cli--upgrade client)
-                                                   :streamed-messages)))))
+                  (not streamed))
              (agent-shell-anthropic-cli--note-text client id)
              (agent-shell-anthropic-cli--dispatch-update
               client (agent-shell-anthropic-cli--text-update
@@ -874,17 +909,19 @@ Text and thinking were already rendered from stream events."
                 (outputTokens . ,(map-elt usage 'output_tokens))
                 (cachedReadTokens . ,(map-elt usage 'cache_read_input_tokens))
                 (cachedWriteTokens . ,(map-elt usage 'cache_creation_input_tokens))
-                (totalTokens . ,(+ (or (map-elt usage 'input_tokens) 0)
-                                   (or (map-elt usage 'output_tokens) 0))))))))
+                (totalTokens . ,(agent-shell-anthropic-cli--context-tokens usage)))))))
 
 (defun agent-shell-anthropic-cli--report-usage (client result)
-  "Report CLIENT's context window use after RESULT."
+  "Report CLIENT's context window use and cumulative cost after RESULT."
   (let ((size (seq-max (cons 0 (delq nil (mapcar (lambda (entry) (map-elt (cdr entry) 'contextWindow))
                                                  (map-elt result 'modelUsage))))))
-        (used (map-elt client :context-used)))
-    (when (and used (> size 0))
+        (used (map-elt client :context-used))
+        (cost (map-elt result 'total_cost_usd)))
+    (when (or (and used (> size 0)) (numberp cost))
       (agent-shell-anthropic-cli--dispatch-update
-       client `((sessionUpdate . "usage_update") (used . ,used) (size . ,size))))))
+       client `((sessionUpdate . "usage_update")
+                ,@(when (and used (> size 0)) `((used . ,used) (size . ,size)))
+                ,@(when (numberp cost) `((cost . ((amount . ,cost) (currency . "USD"))))))))))
 
 (defun agent-shell-anthropic-cli--settle (client callback-key value &rest args)
   "Finish CLIENT's pending prompt with its CALLBACK-KEY callback on VALUE and ARGS."
@@ -910,9 +947,12 @@ Call PROMPT's CALLBACK-KEY callback with VALUE and ARGS."
 Mirrors the Claude ACP adapter's `resultEnd'."
   (let ((subtype (map-elt result 'subtype))
         (max-tokens (equal (map-elt result 'stop_reason) "max_tokens"))
-        (message (or (map-elt result 'result)
-                     (string-join (map-elt result 'errors) ", "))))
-    (when (or (null message) (string-empty-p message))
+        (message (seq-find (lambda (text) (and (stringp text) (not (string-blank-p text))))
+                           (list (string-join (map-elt result 'errors) ", ")
+                                 (map-elt result 'result)
+                                 (when-let* ((status (map-elt result 'api_error_status)))
+                                   (format "Claude API error (HTTP %s)" status))))))
+    (unless message
       (setq message (format "Claude Code turn failed: %s" subtype)))
     (cond
      ((equal (map-elt result 'stop_reason) "refusal") '(stop "refusal"))
@@ -949,8 +989,8 @@ Older Claude Code without message names settles on the first result."
   (progn
     (when-let* ((prompt (map-elt client :pending-prompt)))
       (let* ((waiting (map-elt prompt :waiting))
-             (autonomous (member (map-nested-elt result '(origin kind))
-                                 agent-shell-anthropic-cli--autonomous-origins)))
+             (origin (map-nested-elt result '(origin kind)))
+             (autonomous (and origin (not (equal origin "human")))))
         (setq waiting
               (cond
                ;; A cycle Claude Code started itself (a background task
@@ -1014,6 +1054,7 @@ Older Claude Code without message names settles on the first result."
               (parent_tool_use_id . :null)
               (session_id . ,(map-elt client :session-id))
               (uuid . ,uuid)
+              (origin . ((kind . "human")))
               ,@(when priority `((priority . ,priority)))))
     uuid))
 
@@ -1385,7 +1426,8 @@ own words, or entirely the user's own text: Claude reads it as written."
   (let* ((options (seq-filter (lambda (option) (stringp (map-elt option 'label)))
                               (map-elt question 'options)))
          (labels (mapcar (lambda (option) (map-elt option 'label)) options))
-         (prompt (agent-shell-anthropic-cli--question-prompt question))
+         (prompt (concat agent-shell-ui--question-prefix
+                         (agent-shell-anthropic-cli--question-prompt question)))
          (completion-extra-properties
           `(:annotation-function
             ,(lambda (candidate)
@@ -1425,9 +1467,8 @@ own words, or entirely the user's own text: Claude reads it as written."
 EXACT-REQUEST keeps the JSON shape of the tool input sent back."
   (let* ((questions (map-nested-elt request '(input questions)))
          (shell (map-elt client :context-buffer))
-         (buffer (generate-new-buffer
-                  (format "*Claude questions: %s*"
-                          (if (buffer-live-p shell) (buffer-name shell) request-id))))
+         (source (agent-shell-ui--question-source shell "Claude"))
+         (buffer (generate-new-buffer (format "*Claude questions: %s*" source)))
          (context (list (cons :client client)
                         (cons :buffer buffer)
                         (cons :request-id request-id)
@@ -1440,6 +1481,7 @@ EXACT-REQUEST keeps the JSON shape of the tool input sent back."
       (setq-local agent-shell-anthropic-cli--question-context context)
       (add-hook 'kill-buffer-hook #'agent-shell-anthropic-cli--question-buffer-killed nil t)
       (let ((inhibit-read-only t))
+        (insert (propertize source 'face 'bold) "\n\n")
         (dolist (question questions)
           (when-let* ((header (map-elt question 'header)))
             (insert (propertize header 'face 'bold) "\n"))
@@ -1479,6 +1521,8 @@ Quitting leaves the questions pending in their buffer."
     (user-error "These questions are already answered or closed"))
   (setf (map-elt context :status) 'answering)
   (let ((enable-recursive-minibuffers t)
+        (agent-shell-ui--question-prefix
+         (agent-shell-ui--make-question-prefix (map-nested-elt context '(:client :context-buffer)) "Claude"))
         answers)
     (unwind-protect
         (progn
@@ -1525,7 +1569,7 @@ No ANSWERS dismisses the questions, which Claude reads as declined."
 Return the value, or nil when an optional field is left empty."
   (let* ((title (or (map-elt schema 'title) name))
          (description (map-elt schema 'description))
-         (prompt (format "[%s] %s%s%s: " server title (if required "" " (optional)")
+         (prompt (format "%s %s%s%s: " server title (if required "" " (optional)")
                          (if (and (stringp description) (not (string-empty-p description)))
                              (format " - %s" description)
                            "")))
@@ -1565,14 +1609,16 @@ A form belongs to the process that asked, so a restart withdraws it."
   "Collect an MCP elicitation REQUEST-ID with REQUEST for CLIENT."
   (unwind-protect
       (when (agent-shell-anthropic-cli--form-open-p client request-id)
-        (let ((server (or (map-elt request 'mcp_server_name) "MCP")))
+        (let ((server (format "[%s] [%s]"
+                              (agent-shell-ui--question-source (map-elt client :context-buffer) "Claude")
+                              (or (map-elt request 'mcp_server_name) "MCP"))))
           (condition-case err
               (agent-shell-anthropic-cli--call-with-buffer
                client
                (lambda ()
                  (let ((enable-recursive-minibuffers t))
                    (if (equal (map-elt request 'mode) "url")
-                       (if (y-or-n-p (format "[%s] %s Open %s? " server
+                       (if (y-or-n-p (format "%s %s Open %s? " server
                                              (or (map-elt request 'message) "")
                                              (map-elt request 'url)))
                            (when (agent-shell-anthropic-cli--form-open-p client request-id)
@@ -1580,7 +1626,7 @@ A form belongs to the process that asked, so a restart withdraws it."
                              (agent-shell-anthropic-cli--answer-form
                               client request-id '((action . "accept"))))
                          (agent-shell-anthropic-cli--answer-form client request-id '((action . "decline"))))
-                     (message "[%s] %s" server (or (map-elt request 'message) ""))
+                     (message "%s %s" server (or (map-elt request 'message) ""))
                      (let* ((schema (map-elt request 'requested_schema))
                             (properties (map-elt schema 'properties))
                             (names (or (map-elt request 'property_order)
@@ -2035,21 +2081,38 @@ appending to its transcript."
       ,@(when-let* ((options (agent-shell-anthropic-cli--config-options client)))
           `((configOptions . ,options))))))
 
+(defun agent-shell-anthropic-cli--model-changed (client model)
+  "Refresh CLIENT's effort picker after Claude selects MODEL."
+  (let ((before (agent-shell-anthropic-cli--config-options client)))
+    (map-put! client :current-model-id model)
+    (let ((after (agent-shell-anthropic-cli--config-options client)))
+      (unless (equal before after)
+        (agent-shell-anthropic-cli--dispatch-update
+         client `((sessionUpdate . "config_option_update") (configOptions . ,(or after []))))))))
+
 (defun agent-shell-anthropic-cli--config-options (client)
-  "Return CLIENT's ACP config options: the effort levels its models support."
-  (when-let* ((levels (seq-uniq (seq-mapcat (lambda (model) (map-elt model 'supportedEffortLevels))
-                                            (map-elt client :models)))))
-    (vector `((id . "effort")
-              (name . "Effort")
-              (description . "How much effort Claude spends on a response")
-              (category . "thought_level")
-              (type . "select")
-              (currentValue . ,(or (map-elt client :effort) "default"))
-              (options . ,(vconcat
-                           (cons '((value . "default") (name . "Default")
-                                   (description . "The model's default effort"))
-                                 (mapcar (lambda (level) `((value . ,level) (name . ,(capitalize level))))
-                                         levels))))))))
+  "Return effort options for CLIENT's selected alias or resolved model."
+  (let* ((id (or (map-elt client :current-model-id) "default"))
+         (models (map-elt client :models))
+         (model (or (seq-find (lambda (entry) (equal id (map-elt entry 'value))) models)
+                    (seq-find (lambda (entry) (equal id (map-elt entry 'resolvedModel))) models)))
+         (levels (append (map-elt model 'supportedEffortLevels) nil))
+         (pin (map-elt client :effort)))
+    (when levels
+      (vector
+       `((id . "effort")
+         (name . "Effort")
+         (description . "How much effort Claude spends on a response")
+         (category . "thought_level")
+         (type . "select")
+         (currentValue . ,(or pin "default"))
+         (options . ,(vconcat
+                      '(((value . "default") (name . "Default")
+                         (description . "The model's default effort")))
+                      (mapcar (lambda (level) `((value . ,level) (name . ,(capitalize level)))) levels)
+                      ;; The CLI can clamp a user pin after a model switch.
+                      (when (and pin (not (member pin levels)))
+                        `(((value . ,pin) (name . ,(format "%s (requested)" (capitalize pin)))))))))))))
 
 (defun agent-shell-anthropic-cli--set-effort (client effort on-success on-failure)
   "Set CLIENT's EFFORT level, \"default\" for the model's own.
@@ -2121,17 +2184,7 @@ BEFORE-SUCCESS, when non-nil, runs just before ON-SUCCESS."
               (agent-shell-anthropic-cli--call-error-handlers
                client (format "Could not replay the session history: %s" (error-message-string err)))))
            (funcall on-success (agent-shell-anthropic-cli--session-response client))
-           (when-let* ((commands (map-elt client :commands)))
-             (agent-shell-anthropic-cli--dispatch-update
-              client `((sessionUpdate . "available_commands_update")
-                       (availableCommands
-                        . ,(mapcar (lambda (command)
-                                     `((name . ,(map-elt command 'name))
-                                       (description . ,(or (map-elt command 'description) ""))
-                                       ,@(when-let* ((hint (map-elt command 'argumentHint)))
-                                           (unless (string-empty-p hint)
-                                             `((input . ((hint . ,hint))))))))
-                                   commands))))))
+           (agent-shell-anthropic-cli--update-commands client (map-elt client :commands)))
          :on-failure
          (lambda (error &rest raw)
            (let ((flag (agent-shell-anthropic-cli--rejected-optional-flag client (map-elt error 'message))))
@@ -2249,8 +2302,8 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
          (agent-shell-anthropic-cli--set-or-defer
           client `((subtype . "set_model") (model . ,model))
           (lambda ()
-            (map-put! client :current-model-id model)
-            (map-put! client :chosen-model-id model))
+            (map-put! client :chosen-model-id model)
+            (agent-shell-anthropic-cli--model-changed client model))
           (lambda (_) (funcall on-success '()))
           on-failure)))
       ("session/set_config_option"
