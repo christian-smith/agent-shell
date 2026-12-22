@@ -13,6 +13,7 @@
 (defvar agent-shell-persistent-prompt-enabled)
 (defvar agent-shell-prompt-queue-merge)
 (defvar agent-shell-show-busy-indicator)
+(declare-function agent-shell--permission-title "agent-shell")
 (declare-function agent-shell--prompt-queue-process-next "agent-shell-prompt-queue")
 (declare-function agent-shell--send-command "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
@@ -734,6 +735,82 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                      ((content . "Run tests")
                       (status . "pending")))))))
 
+(ert-deftest agent-shell-codex-app-server-plan-snapshots ()
+  "Preserve drafts on interruption, but prefer the server's final plan."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        snapshot)
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--running-client)
+               (lambda () client))
+              ((symbol-function 'agent-shell-codex-app-server--display-report)
+               (lambda (_client _title text) (setq snapshot text))))
+      (dolist (delta '("first" " draft"))
+        (agent-shell-codex-app-server--handle-notification
+         client `((method . "item/plan/delta")
+                  (params (turnId . "t1") (itemId . "p") (delta . ,delta)))))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "turn/completed") (params (turn (id . "t1") (status . "interrupted")))))
+      (agent-shell-codex-app-server-show-proposed-plan)
+      (should (equal snapshot "Incomplete draft\n\nfirst draft"))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "turn/started") (params (turn (id . "t2")))))
+      (should-error (agent-shell-codex-app-server-show-proposed-plan) :type 'user-error)
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "item/plan/delta") (params (turnId . "t2") (itemId . "p2") (delta . "draft"))))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "item/completed")
+                (params (turnId . "t2") (item (id . "p2") (type . "plan") (text . "final")))))
+      (agent-shell-codex-app-server-show-proposed-plan)
+      (should (equal snapshot "final")))))
+
+(ert-deftest agent-shell-codex-app-server-sub-agent-request-source ()
+  "Label child approvals and questions even before the agent path arrives."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        (params '((threadId . "child") (command . "make"))))
+    (map-put! client :thread-id "parent")
+    (should (string-match-p "child" (agent-shell-codex-app-server--request-prefix client params)))
+    (puthash "child" "/root/check" (map-elt client :sub-agents))
+    (should (equal (map-nested-elt
+                    (agent-shell-codex-app-server--translate-request
+                     client `((id . 1) (method . "item/commandExecution/requestApproval")
+                              (params . ,params)))
+                    '(params toolCall title))
+                   "[/root/check] make"))))
+
+(ert-deftest agent-shell-codex-app-server-same-batch-withdrawal ()
+  "Already resolved requests must never open a minibuffer or receive a reply."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")) events)
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--collect-user-input-answers)
+               (lambda (_) (push 'question events)))
+              ((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
+               (lambda (&rest _) (push 'response events))))
+      (map-put! client :message-queue
+                '(((id . 12) (method . "item/tool/requestUserInput") (params (questions)))
+                  ((method . "serverRequest/resolved") (params (requestId . 12)))))
+      (agent-shell-codex-app-server--drain-message-queue client)
+      (should-not events)
+      (should-not (map-elt client :message-queue)))))
+
+(ert-deftest agent-shell-codex-app-server-mcp-array-defaults ()
+  "Present default labels as editable input and submit their wire values."
+  (cl-letf (((symbol-function 'completing-read-multiple)
+             (lambda (_prompt _choices _predicate _require-match initial)
+               (should (equal initial "One,Two"))
+               (split-string initial ","))))
+    (should (equal (agent-shell-codex-app-server--read-mcp-form-array
+                    "Choose: " '((default "a" "b")
+                                 (items (enum "a" "b") (enumNames "One" "Two")))
+                    t)
+                   ["a" "b"]))))
+
+(ert-deftest agent-shell-codex-app-server-structured-scalar-results ()
+  "Empty arrays, objects and false survive JSON-RPC decoding."
+  (dolist (value '("false" "[]" "{}"))
+    (let* ((line (format "{\"params\":{\"item\":{\"result\":{\"structuredContent\":%s}}}}" value))
+           (decoded (agent-shell-codex-app-server--decode-message line)))
+      (should (equal (agent-shell-codex-app-server--render-json
+                      (map-nested-elt decoded '(params item result structuredContent)))
+                     value)))))
+
 (ert-deftest agent-shell-codex-app-server-completed-plan-item-is-visible ()
   "Completed Codex plan items should render as agent text."
   (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
@@ -756,6 +833,184 @@ Codex sends `TurnPlanUpdatedNotification' with the steps directly under
                    "turn-1-plan"))
     (should (equal (map-nested-elt delivered '(params update content text))
                    "# Final plan\n- Inspect\n- Test"))))
+
+(ert-deftest agent-shell-codex-app-server-dynamic-tool-result-content ()
+  "Dynamic tool output preserves text, images, and accessible audio URLs."
+  (let* ((item '((id . "dynamic-1") (type . "dynamicToolCall")
+                 (contentItems . (((type . "inputText") (text . "Result"))
+                                  ((type . "inputImage") (imageUrl . "https://example.org/image.png"))
+                                  ((type . "inputAudio") (audioUrl . "https://example.org/audio.wav"))))))
+         (content (agent-shell-codex-app-server--tool-content
+                   (agent-shell-codex-app-server-make-client :command "sh") item t)))
+    (should (= (length content) 3))
+    (should (equal (map-nested-elt (elt content 0) '(content text)) "Result"))
+    (should (equal (map-nested-elt (elt content 1) '(content type)) "image"))
+    (should (equal (map-nested-elt (elt content 1) '(content uri)) "https://example.org/image.png"))
+    (should (equal (map-nested-elt (elt content 2) '(content type)) "resource_link"))
+    (should (equal (map-nested-elt (elt content 2) '(content uri)) "https://example.org/audio.wav"))))
+
+(ert-deftest agent-shell-codex-app-server-mcp-retains-media-and-structured-result ()
+  "MCP content remains typed and additional structured output remains visible."
+  (let* ((image '((type . "image") (data . "aW1hZ2U=") (mimeType . "image/png")))
+         (resource '((type . "resource") (resource . ((uri . "memo://one") (text . "Memo")))))
+         (item `((id . "mcp-1") (type . "mcpToolCall")
+                 (result . ((content . (((type . "text") (text . "Found")) ,image ,resource))
+                            (structuredContent . ((count . 2)))))))
+         (content (agent-shell-codex-app-server--tool-content
+                   (agent-shell-codex-app-server-make-client :command "sh") item t)))
+    (should (= (length content) 4))
+    (should (equal (map-elt (elt content 1) 'content) image))
+    (should (equal (map-elt (elt content 2) 'content) resource))
+    (should (equal (agent-shell-codex-app-server--decode-message
+                    (map-nested-elt (elt content 3) '(content text)))
+                   '((count . 2)))))
+  (let* ((structured '((count . 2)))
+         (item `((type . "mcpToolCall")
+                 (result . ((content . (((type . "text")
+                                         (text . "{\"count\":2}"))))
+                            (structuredContent . ,structured))))))
+    (should (= (length (agent-shell-codex-app-server--result-content item)) 1))))
+
+(ert-deftest agent-shell-codex-app-server-image-results-retain-data-identities-and-failures ()
+  "Generated images preserve inline data, attachment identities, and failure details."
+  (let ((content (agent-shell-codex-app-server--result-content
+                  '((type . "imageGeneration") (result . "aW1hZ2U=")))))
+    (should (equal (map-elt (car content) 'type) "image"))
+    (should (equal (map-elt (car content) 'data) "aW1hZ2U=")))
+  (let ((content (agent-shell-codex-app-server--result-content
+                  '((type . "imageGeneration") (fileId . "attachment-123") (result . "")))))
+    (should (equal (map-elt (car content) 'text) "Image attachment: attachment-123")))
+  (let* ((failure '((type . "usageLimitExceeded") (limitId . "image") (resetsAt . 42)))
+         (content (agent-shell-codex-app-server--result-content
+                   `((type . "imageGeneration") (result . "") (failure . ,failure)))))
+    (should (equal (agent-shell-codex-app-server--decode-message
+                    (map-elt (car content) 'text)) failure))))
+
+(ert-deftest agent-shell-codex-app-server-completed-function-and-review-items-are-visible ()
+  "Completed function outputs and review results each have a visible representation."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        notifications)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (push value notifications)))
+    (dolist (item '(((id . "function-1") (type . "functionCallOutput")
+                     (name . "lookup") (namespace . "tools")
+                     (output . (((type . "input_text") (text . "Found"))
+                                ((type . "input_image") (image_url . "https://example.org/image.png")))))
+                    ((id . "review-1") (type . "exitedReviewMode") (review . "No findings."))))
+      (agent-shell-codex-app-server--handle-notification
+       client `((method . "item/completed") (params . ((item . ,item))))))
+    (should (= (length notifications) 2))
+    (let ((tool (map-nested-elt (cadr notifications) '(params update))))
+      (should (equal (map-elt tool 'title) "tools/lookup"))
+      (should (equal (map-elt tool 'status) "completed"))
+      (should (equal (map-nested-elt (elt (map-elt tool 'content) 1) '(content uri))
+                     "https://example.org/image.png")))
+    (should (equal (map-nested-elt (car notifications) '(params update content text))
+                   "No findings."))))
+
+(ert-deftest agent-shell-codex-app-server-reasoning-parts-and-completion-do-not-duplicate ()
+  "Reasoning indices have boundaries and completed suffixes appear once."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        notifications)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (push value notifications)))
+    (dolist (event '(((method . "item/reasoning/summaryTextDelta")
+                      (params . ((itemId . "r-1") (summaryIndex . 0) (delta . "Summary"))))
+                     ((method . "item/reasoning/textDelta")
+                      (params . ((itemId . "r-1") (contentIndex . 0) (delta . "First"))))
+                     ((method . "item/reasoning/textDelta")
+                      (params . ((itemId . "r-1") (contentIndex . 1) (delta . "Sec"))))
+                     ((method . "item/completed")
+                      (params . ((item . ((id . "r-1") (type . "reasoning")
+                                         (summary . ("Summary")) (content . ("First" "Second")))))))))
+      (agent-shell-codex-app-server--handle-notification client event))
+    (should (equal (mapconcat (lambda (value)
+                               (map-nested-elt value '(params update content text)))
+                             (reverse notifications) "")
+                   "Summary\n\nFirst\n\nSecond"))
+    (should-not (gethash "r-1" (map-elt client :tool-items)))))
+
+(ert-deftest agent-shell-codex-app-server-completed-only-reasoning-is-visible ()
+  "A completed reasoning item needs no preceding deltas to be visible."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        notifications)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (push value notifications)))
+    (agent-shell-codex-app-server--handle-notification
+     client '((method . "item/completed")
+              (params . ((item . ((id . "reasoning") (type . "reasoning")
+                                 (summary . ("A" "B"))))))))
+    (should (equal (mapconcat (lambda (value)
+                               (map-nested-elt value '(params update content text)))
+                             (reverse notifications) "") "A\n\nB"))))
+
+(ert-deftest agent-shell-codex-app-server-completed-message-adds-only-unstreamed-suffix ()
+  "Message completion adds missing text without repeating the streamed prefix."
+  (dolist (final '("Hello" "Hello world"))
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+          notifications)
+      (agent-shell-codex-app-server-subscribe-to-notifications
+       :client client :on-notification (lambda (value) (push value notifications)))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "item/agentMessage/delta")
+                (params . ((itemId . "a-1") (delta . "Hello")))))
+      (agent-shell-codex-app-server--handle-notification
+       client `((method . "item/completed")
+                (params . ((item . ((id . "a-1") (type . "agentMessage") (text . ,final)))))))
+      (should (equal (mapconcat (lambda (value)
+                                 (map-nested-elt value '(params update content text)))
+                               (reverse notifications) "") final)))))
+
+(ert-deftest agent-shell-codex-app-server-completed-message-finishes-buffered-citation ()
+  "Completion suffixes resolve a citation split between deltas and final text."
+  (let* ((client (agent-shell-codex-app-server-make-client :command "sh"))
+         (citation (concat agent-shell-codex-app-server--citation-open
+                           "reference" agent-shell-codex-app-server--citation-close))
+         (prefix (concat "See " agent-shell-codex-app-server--citation-open))
+         notifications)
+    (agent-shell-codex-app-server--record-web-search-results
+     client '((results . (((ref_id . "reference") (url . "https://example.org"))))))
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (push value notifications)))
+    (agent-shell-codex-app-server--handle-notification
+     client `((method . "item/agentMessage/delta")
+              (params . ((itemId . "a-1") (delta . ,prefix)))))
+    (agent-shell-codex-app-server--handle-notification
+     client `((method . "item/completed")
+              (params . ((item . ((id . "a-1") (type . "agentMessage")
+                                 (text . ,(concat "See " citation))))))))
+    (should (equal (mapconcat (lambda (value)
+                               (map-nested-elt value '(params update content text)))
+                             (reverse notifications) "")
+                   "See [source](<https://example.org>)"))))
+
+(ert-deftest agent-shell-codex-app-server-completion-refreshes-tool-metadata ()
+  "Metadata learned at completion replaces the incomplete started snapshot."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        delivered)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (setq delivered value)))
+    (dolist (event '(((method . "item/started")
+                      (params . ((item . ((id . "search") (type . "webSearch") (query . ""))))))
+                     ((method . "item/completed")
+                      (params . ((item . ((id . "search") (type . "webSearch") (query . "Emacs"))))))))
+      (agent-shell-codex-app-server--handle-notification client event))
+    (should (equal (map-nested-elt delivered '(params update title)) "Emacs"))))
+
+(ert-deftest agent-shell-codex-app-server-terminal-interaction-hides-stdin ()
+  "Terminal interaction marks activity without copying terminal input into output."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        delivered)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (value) (setq delivered value)))
+    (agent-shell-codex-app-server--save-tool-entry
+     client '((id . "cmd") (type . "commandExecution") (command . "read")) "inProgress")
+    (agent-shell-codex-app-server--handle-notification
+     client '((method . "item/commandExecution/terminalInteraction")
+              (params . ((itemId . "cmd") (processId . "process") (stdin . "private input")))))
+    (should (equal (map-nested-elt (elt (map-nested-elt delivered '(params update content)) 0)
+                                   '(content text))
+                   "\n[Sent input to terminal]"))))
 
 (ert-deftest agent-shell-codex-app-server-message-deltas-use-typed-text-content ()
   "Message deltas should translate to ACP typed text content blocks."
@@ -1217,8 +1472,8 @@ whichever buffer is current when the settings notification arrives."
         (dolist (model '("ordinary" "ordinary" "gpt-reserve" "capable"))
           (funcall set-model model)))
       (should (equal (nreverse announced)
-                     '(("persistent" "goal" "thread-goal") ("thread-goal")
-                       ("persistent" "goal" "thread-goal")))))))
+                     '(("persistent" "goal" "compact" "thread-goal") ("compact" "thread-goal")
+                       ("persistent" "goal" "compact" "thread-goal")))))))
 
 (ert-deftest agent-shell-codex-app-server-sleep-wait-lifecycle ()
   "A late completion cannot clear a newer sleep, and interrupt ends the wait."
@@ -1459,13 +1714,57 @@ whichever buffer is current when the settings notification arrives."
           (when (eq outcome 'busy)
             (map-put! (map-elt agent-shell--state :client) :active-turn-id "new-turn"))
           (if (memq outcome '(success busy))
-              (funcall (plist-get resume :on-success) '((thread . ((id . "thread-1")))))
+              (funcall (plist-get resume :on-success)
+                       '((thread . ((id . "thread-1") (daybreakEnabled . t)))))
             (funcall (plist-get resume :on-failure) '((message . "Login required"))))
+          (when (eq outcome 'success)
+            (should (eq (map-elt (map-elt agent-shell--state :client) :daybreak) 'on)))
           (should (equal (buffer-string) "Conversation\nDraft"))
           (should (= (length stopped) (if (eq outcome 'success) 1 2)))
           (should (equal (map-elt (map-elt agent-shell--state :client) :thread-id) "thread-1"))
           (should-not (map-elt (map-elt agent-shell--state :client) :reconnecting))
           (should (eq (eq (car stopped) old) (eq outcome 'success)))
+          (should-not (map-elt old :reconnecting)))))))
+
+(ert-deftest agent-shell-codex-app-server-reconnect-checks-saved-history ()
+  "Release a live writer only after the replacement can read its history."
+  (dolist (saved '(nil t))
+    (with-temp-buffer
+      (let* ((old (agent-shell-codex-app-server-make-client :command "sh"))
+             (agent-shell--state (list (cons :client old)))
+             calls retired)
+        (map-put! old :thread-id "thread")
+        (map-put! old :daybreak 'on)
+        (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) t))
+                  ((symbol-function 'agent-shell-codex-app-server--client-started-p)
+                   (lambda (client) (eq client old)))
+                  ((symbol-function 'agent-shell-codex-app-server-send-request)
+                   (lambda (&rest args) (funcall (plist-get args :on-success) nil)))
+                  ((symbol-function 'agent-shell-codex-app-server--fetch-models)
+                   (lambda (_client success &optional _failure) (funcall success)))
+                  ((symbol-function 'agent-shell-codex-app-server-shutdown)
+                   (lambda (&rest args) (push (plist-get args :client) retired)))
+                  ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                   (lambda (&rest args)
+                     (push (plist-get args :method) calls)
+                     (pcase (car calls)
+                       ("thread/turns/list"
+                        (should-not retired)
+                        (should-not (eq old (plist-get args :client)))
+                        (should (equal (plist-get args :params)
+                                       '((threadId . "thread") (limit . 1) (itemsView . "notLoaded"))))
+                        (if saved
+                            (funcall (plist-get args :on-success) '((data . [])))
+                          (funcall (plist-get args :on-failure) '((message . "No history")) nil)))
+                       ("thread/resume"
+                        (should (eq old (car retired)))
+                        (funcall (plist-get args :on-success) '((thread (id . "thread")))))))))
+          (agent-shell-codex-app-server-reconnect)
+          (should (equal (reverse calls) (if saved '("thread/turns/list" "thread/resume")
+                                           '("thread/turns/list"))))
+          (should (eq saved (eq old (car retired))))
+          (should (eq saved (not (eq old (map-elt agent-shell--state :client)))))
+          (should (eq 'on (map-nested-elt agent-shell--state '(:client :daybreak))))
           (should-not (map-elt old :reconnecting)))))))
 
 (ert-deftest agent-shell-codex-app-server-reconnect-allows-five-minutes ()
@@ -1892,14 +2191,6 @@ whichever buffer is current when the settings notification arrives."
         (should (equal (map-elt spec :name)
                        (if (equal action "deny") "Deny Network: example.com" "Allow Network: example.com")))))))
 
-(ert-deftest agent-shell-codex-app-server-dynamic-tool-result-content ()
-  "Dynamic results include text without dumping encoded media."
-  (should (equal (agent-shell-codex-app-server--result-text
-                  '((type . "dynamicToolCall")
-                    (contentItems . (((type . "inputText") (text . "Result"))
-                                     ((type . "inputImage") (imageUrl . "data:secret"))))))
-                 "Result\n\n[Image output]")))
-
 (ert-deftest agent-shell-codex-app-server-flushes-heading-only-message ()
   "A heading-only message should flush visibly before turn completion."
   (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
@@ -1975,6 +2266,20 @@ whichever buffer is current when the settings notification arrives."
     (should (equal (map-nested-elt (elt content 2) '(path)) "changed.txt"))
     (should (equal (map-nested-elt (elt content 2) '(oldText)) "old"))
     (should (equal (map-nested-elt (elt content 2) '(newText)) "new"))))
+
+(ert-deftest agent-shell-codex-app-server-renamed-hunks-preserve-locations ()
+  "Distant edits in a renamed file must stay separate and navigable."
+  (let* ((changes '[((path . "before")
+                     (kind . ((type . "update") (move_path . "after")))
+                     (diff . "@@ -2 +2 @@\n-old\n+new\n@@ -97 +97 @@\n-x\n+y\n"))])
+         (blocks (agent-shell-codex-app-server--file-change-content-blocks changes)))
+    (should (equal (agent-shell-codex-app-server--file-change-title changes)
+                   "before -> after"))
+    (should (equal (mapcar (lambda (block)
+                             (mapcar (lambda (key) (map-elt block key))
+                                     '(path oldText newText line)))
+                           blocks)
+                   '(("after" "old" "new" 2) ("after" "x" "y" 97))))))
 
 (ert-deftest agent-shell-codex-app-server-patch-updates-render-edit-diffs ()
   "Patch updates should emit tool updates with ACP diff content."
@@ -2521,7 +2826,7 @@ whichever buffer is current when the settings notification arrives."
                  "failed")))
 
 (ert-deftest agent-shell-codex-app-server-renders-image-generation-without-payload ()
-  "Image generation should show its saved path without embedding base64 output."
+  "Image generation should render its saved image without duplicating inline data."
   (let* ((item '((id . "image-1")
                  (type . "imageGeneration")
                  (status . "completed")
@@ -2531,7 +2836,8 @@ whichever buffer is current when the settings notification arrives."
          (content (agent-shell-codex-app-server--tool-content
                    (agent-shell-codex-app-server-make-client :command "sh")
                    item)))
-    (should (equal (map-nested-elt (elt content 0) '(content text))
+    (should (equal (map-nested-elt (elt content 0) '(content type)) "image"))
+    (should (equal (map-nested-elt (elt content 0) '(content uri))
                    "/tmp/diagram.png"))
     (should-not (string-match-p "base64" (json-serialize content)))))
 
@@ -2607,6 +2913,33 @@ whichever buffer is current when the settings notification arrives."
     (should (equal (map-elt captured-result 'scope) "session"))
     (should (equal (map-nested-elt captured-result '(permissions fileSystem write))
                    '("/tmp/project")))))
+
+(ert-deftest agent-shell-codex-app-server-permissions-display-grant-context ()
+  "Permission dialogs should show requested access and execution context."
+  (require 'agent-shell)
+  (let* ((params '((itemId . "permissions-1")
+                   (cwd . "/workspace")
+                   (environmentId . "remote-build")
+                   (reason . nil)
+                   (permissions . ((network . ((enabled . t)))
+                                   (fileSystem . ((write . ("/shared/docs"))))))))
+         (translated
+          (agent-shell-codex-app-server--translate-request
+           (agent-shell-codex-app-server-make-client :command "sh")
+           `((id . 60)
+             (method . "item/permissions/requestApproval")
+             (params . ,params))))
+         (tool-call (map-nested-elt translated '(params toolCall)))
+         (raw-input (map-elt tool-call 'rawInput))
+         (title (agent-shell--permission-title
+                 :tool-call `((:title . ,(map-elt tool-call 'title))
+                              (:kind . ,(map-elt tool-call 'kind))
+                              (:raw-input . ,raw-input)
+                              (:content . ,(map-elt tool-call 'content))))))
+    (should (equal (map-elt raw-input 'permissions)
+                   (map-elt params 'permissions)))
+    (dolist (detail '("/workspace" "remote-build" "/shared/docs" "network"))
+      (should (string-match-p (regexp-quote detail) title)))))
 
 (ert-deftest agent-shell-codex-app-server-permissions-reject-with-empty-object ()
   "Rejected permission requests should return an empty permissions object."
@@ -2742,6 +3075,43 @@ minibuffer is the only place the user sees who is asking."
       (should (equal (map-elt content 'color) "green"))
       (should (equal (map-elt content 'scopes) ["read" "write"])))))
 
+(ert-deftest agent-shell-codex-app-server-accepts-required-empty-mcp-values ()
+  "Required properties may contain empty values when the schema permits."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        (text-prompts 0)
+        (array-prompts 0)
+        captured-result)
+    (cl-letf (((symbol-function 'read-string)
+               (lambda (&rest _args)
+                 (should (= (setq text-prompts (1+ text-prompts)) 1))
+                 ""))
+              ((symbol-function 'completing-read-multiple)
+               (lambda (&rest _args)
+                 (should (= (setq array-prompts (1+ array-prompts)) 1))
+                 nil))
+              ((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
+               (lambda (&rest args)
+                 (setq captured-result (plist-get args :result)))))
+      (agent-shell-codex-app-server--route-message
+       client
+       '((method . "mcpServer/elicitation/request")
+         (id . 68)
+         (params . ((mode . "form")
+                    (requestedSchema
+                     . ((type . "object")
+                        (required . ("note" "scopes"))
+                        (properties
+                         . ((note . ((type . "string") (maxLength . 0)))
+                            (scopes . ((type . "array")
+                                       (maxItems . 0)
+                                       (items . ((type . "string")
+                                                 (enum . ("read")))))))))))))))
+    (should (equal (map-elt captured-result 'action) "accept"))
+    (let ((content (map-elt captured-result 'content)))
+      (should (map-contains-key content 'note))
+      (should (equal (map-elt content 'note) ""))
+      (should (equal (map-elt content 'scopes) [])))))
+
 (ert-deftest agent-shell-codex-app-server-omits-empty-optional-mcp-form-fields ()
   "Optional MCP form fields left empty should stay out of the response.
 
@@ -2852,20 +3222,31 @@ Sending them as empty strings would fail the server's typed schema."
     (should (equal (map-elt captured-result 'action) "accept"))
     (should (equal (map-nested-elt captured-result '(content name)) "Ada"))))
 
-(ert-deftest agent-shell-codex-app-server-declines-unadvertised-openai-forms ()
-  "OpenAI extension forms should be declined when not negotiated."
-  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
-        captured-result)
-    (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
-               (lambda (&rest args)
-                 (setq captured-result (plist-get args :result)))))
-      (agent-shell-codex-app-server--route-message
-       client
-       '((method . "mcpServer/elicitation/request")
-         (id . 66)
-         (params . ((mode . "openai/form")
-                    (requestedSchema . ((custom . t))))))))
-    (should (equal (map-elt captured-result 'action) "decline"))))
+(ert-deftest agent-shell-codex-app-server-declines-unsupported-mcp-modes ()
+  "Unsupported form and verification modes should never offer acceptance."
+  (dolist (mode '("openai/form" "openaiForm" "openai/userVerification"))
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+          captured-result
+          dispatched)
+      (agent-shell-codex-app-server-subscribe-to-requests
+       :client client
+       :on-request (lambda (request) (setq dispatched request)))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
+                 (lambda (&rest args)
+                   (setq captured-result (plist-get args :result)))))
+        (agent-shell-codex-app-server--route-message
+         client
+         `((method . "mcpServer/elicitation/request")
+           (id . 66)
+           (params . ((mode . ,mode)
+                      (requestedSchema . ((custom . t)))
+                      (title . "Verify identity")
+                      (description . "Verify this request")
+                      (challenge . "opaque"))))))
+      (should-not dispatched)
+      (should (= (hash-table-count (map-elt client :pending-permissions)) 0))
+      (should (equal (map-elt captured-result 'action) "decline"))
+      (should-not (map-elt captured-result 'content)))))
 
 (ert-deftest agent-shell-codex-app-server-structured-decisions-round-trip ()
   "Structured availableDecisions should survive request/response translation."
@@ -2951,7 +3332,7 @@ Sending them as empty strings would fail the server's typed schema."
          (options (map-nested-elt translated '(params options)))
          captured-result)
     (should (equal (mapcar (lambda (option) (map-elt option 'name)) options)
-                   '("Allow" "Always Allow" "Reject")))
+                   '("Allow" "Allow for this session" "Reject")))
     (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
                (lambda (&rest args)
                  (setq captured-result (plist-get args :result)))))
@@ -3037,6 +3418,145 @@ Sending them as empty strings would fail the server's typed schema."
        (params . ((turn . ((id . "turn-1")
                            (status . "completed")))))))
     (should-not (gethash 76 (map-elt client :pending-permissions)))))
+
+(ert-deftest agent-shell-codex-app-server-withdrawn-permission-closes-only-matching-row ()
+  "Server resolution cleans up the UI without acknowledging a second time."
+  (with-temp-buffer
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer (current-buffer)))
+          closed written)
+      (setq-local agent-shell--state
+                  (list (cons :client client) (cons :tool-calls '(("tool" (:permission-request-id . 18))))))
+      (cl-letf (((symbol-function 'agent-shell--send-permission-response)
+                 (lambda (&rest args)
+                   (push (plist-get args :request-id) closed)
+                   (agent-shell-codex-app-server-send-permission-response
+                    :client client :request-id (plist-get args :request-id) :cancelled t)))
+                ((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
+                 (lambda (&rest _) (setq written t))))
+        (dolist (id '(17 18))
+          (puthash id '((:tool-call-id . "tool")) (map-elt client :pending-permissions))
+          (agent-shell-codex-app-server--handle-notification
+           client `((method . "serverRequest/resolved") (params (requestId . ,id)))))
+        (should (equal closed '(18)))
+        (should-not written)))))
+
+(ert-deftest agent-shell-codex-app-server-sub-agent-approval-outlives-parent-turn ()
+  "A sub-agent's approval stays answerable until Codex resolves it."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")))
+    (map-put! client :thread-id "parent")
+    (dolist (request '((1 . "parent") (2 . "child") (3 . "child")))
+      (agent-shell-codex-app-server--translate-request
+       client `((method . "item/commandExecution/requestApproval") (id . ,(car request))
+                (params (threadId . ,(cdr request)) (itemId . ,(format "item-%s" (car request)))
+                        (command . "make")))))
+    (agent-shell-codex-app-server--handle-notification
+     client '((method . "turn/completed")
+              (params (threadId . "parent") (turn (id . "turn") (status . "completed")))))
+    (should (equal (sort (hash-table-keys (map-elt client :pending-permissions)) #'<) '(2 3)))
+    (agent-shell-codex-app-server-interrupt client)
+    (agent-shell-codex-app-server--handle-notification
+     client '((method . "serverRequest/resolved") (params (threadId . "child") (requestId . 2))))
+    (should (equal (hash-table-keys (map-elt client :pending-permissions)) '(3)))))
+
+(ert-deftest agent-shell-codex-app-server-command-approvals-show-context ()
+  "An approval shows the target, extra permissions and rule being granted."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")))
+    (cl-labels ((translate (params)
+                  (map-elt (agent-shell-codex-app-server--translate-request
+                            client `((method . "item/commandExecution/requestApproval") (id . 1)
+                                     (params (itemId . "item") ,@params)))
+                           'params))
+                (context (request)
+                  (map-nested-elt request '(toolCall content 0 content text))))
+      (let ((request (translate '((networkApprovalContext (host . "example.com") (protocol . "https"))))))
+        (should (equal (map-nested-elt request '(toolCall title)) "Allow network access"))
+        (should (equal (context request) "Network access: https://example.com")))
+      ;; Codex sends no command for managed network access, only a reason.
+      (should (equal (map-nested-elt (translate '((command) (reason . "Fetch the index")
+                                                  (networkApprovalContext (host . "example.com"))))
+                                     '(toolCall title))
+                     "Fetch the index"))
+      (let ((request (translate '((command . "git push")
+                                  (reason . "Publish the branch")
+                                  (additionalPermissions (fileSystem (write "/srv/data")))
+                                  (availableDecisions
+                                   ((acceptWithExecpolicyAmendment
+                                     (execpolicy_amendment "git" "push"))))))))
+        (should (equal (map-nested-elt request '(toolCall title)) "git push"))
+        (should (string-search "Publish the branch" (context request)))
+        (should (string-search "/srv/data" (context request)))
+        (should (equal (map-elt (car (map-elt request 'options)) 'name) "Always Allow: git push")))
+      (should-not (map-elt (map-elt (translate '((command . "make"))) 'toolCall) 'content)))))
+
+(ert-deftest agent-shell-codex-app-server-withdrawn-question-closes ()
+  "Close a question Codex stopped waiting for, without answering or interrupting."
+  (dolist (handler '(agent-shell-codex-app-server--handle-user-input-request
+                     agent-shell-codex-app-server--handle-mcp-form-request))
+    (dolist (ending '(resolved exit quit))
+      (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+            responses interrupted finished)
+        (cl-letf (((symbol-function 'read-string)
+                   (lambda (&rest _)
+                     (agent-shell-codex-app-server--enqueue-message
+                      client '((method . "serverRequest/resolved") (params (requestId . 8))))
+                     (sleep-for 0.02)
+                     (if (eq ending 'exit)
+                         (agent-shell-codex-app-server--end-thread client "Codex exited")
+                       (agent-shell-codex-app-server--enqueue-message
+                        client '((method . "serverRequest/resolved") (params (requestId . 9)))))
+                     (when (eq ending 'quit) (signal 'quit nil))
+                     (sleep-for 1)
+                     (setq finished t)
+                     "late"))
+                  ((symbol-function 'agent-shell-codex-app-server-interrupt)
+                   (lambda (_) (setq interrupted t)))
+                  ((symbol-function 'agent-shell-codex-app-server--send-rpc-response)
+                   (lambda (&rest args) (push args responses))))
+          (funcall handler client
+                   '((id . 9) (params (questions ((id . "q") (question . "Name?")))
+                                      (requestedSchema (properties (name (type . "string")))))))
+          (should-not finished)
+          (should-not responses)
+          (should-not interrupted)
+          (should-not (map-elt client :reading-request)))))))
+
+(ert-deftest agent-shell-codex-app-server-exited-process-is-not-replaced ()
+  "Requests after an exit fail with a way to recover instead of a new process."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh" :connection-type 'pipe))
+        (process (make-process :name "codex-exited" :command '("true")))
+        failure)
+    (while (process-live-p process) (accept-process-output process 0.05))
+    (map-put! client :process process)
+    (map-put! client :thread-id "thread")
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--start-client)
+               (lambda (_) (ert-fail "Started an uninitialized process"))))
+      (agent-shell-codex-app-server-send-request
+       :client client :request (acp-make-session-prompt-request
+                                :session-id "thread" :prompt '(((type . "text") (text . "hello"))))
+       :on-failure (lambda (err _raw) (setq failure (map-elt err 'message))))
+      (should (string-search "agent-shell-codex-app-server-reconnect" failure))
+      (should-error (agent-shell-codex-app-server--send-rpc-request
+                     :client client :method "thread/settings/update"))
+      (should-error (agent-shell-codex-app-server--send-rpc-response
+                     :client client :request-id 1 :result nil))
+      (should (zerop (hash-table-count (map-elt client :pending-requests)))))))
+
+(ert-deftest agent-shell-codex-app-server-structured-results-keep-false ()
+  "A tool's false and empty results are not shown as null, or shown twice."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")))
+    (cl-labels ((texts (text)
+                  (let ((item (map-nested-elt
+                               (agent-shell-codex-app-server--decode-message
+                                (format "{\"method\":\"item/completed\",\"params\":{\"item\":{\"id\":\"t\",\"type\":\"mcpToolCall\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":%s}],\"structuredContent\":{\"ok\":false,\"rows\":[],\"next\":null}}}}}"
+                                        (json-encode text)))
+                               '(params item))))
+                    (mapcar (lambda (block) (map-nested-elt block '(content text)))
+                            (agent-shell-codex-app-server--tool-content client item t)))))
+      (let ((shown (cadr (texts "Done"))))
+        (should (string-match-p "\"ok\": false" shown))
+        (should (string-match-p "\"rows\": \\[\\]" shown))
+        (should (string-match-p "\"next\": null" shown)))
+      (should (= 1 (length (texts "{\"ok\": false, \"rows\": [], \"next\": null}")))))))
 
 (ert-deftest agent-shell-codex-app-server-server-request-resolved-clears-pending-permission ()
   "A resolved server request should clear the matching pending permission."
@@ -3334,6 +3854,16 @@ Sending them as empty strings would fail the server's typed schema."
                      '("Low" "Medium" "XHigh" "Max" "Ultra" "Persistent"
                        "Custom-Effort"))))))
 
+(ert-deftest agent-shell-codex-app-server-null-effort-uses-model-default ()
+  "A thread without a chosen effort keeps the model's default."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh")))
+    (map-put! client :available-models
+              '(((model . "m") (defaultReasoningEffort . "high")
+                 (supportedReasoningEfforts ((reasoningEffort . "medium")) ((reasoningEffort . "high"))))))
+    (agent-shell-codex-app-server--session-response
+     client '((thread (id . "t")) (model . "m") (reasoningEffort . nil)))
+    (should (equal (map-elt client :reasoning-effort) "high"))))
+
 (defun agent-shell-codex-app-server-tests--persistent-client ()
   "Create a shell client whose initial model lacks Persistent mode."
   (let ((client (agent-shell-codex-app-server-make-client
@@ -3352,6 +3882,154 @@ Sending them as empty strings would fail the server's typed schema."
     (agent-shell-codex-app-server--session-response
      client '((thread . ((id . "thread"))) (model . "ordinary") (reasoningEffort . "high")))
     client))
+
+(ert-deftest agent-shell-codex-app-server-context-uses-current-window ()
+  "Lifetime counts must not fill the context meter after compaction."
+  (let* ((client (agent-shell-codex-app-server-make-client :command "sh"))
+         (usage '((last (totalTokens . 45)) (total (totalTokens . 8400)) (modelContextWindow . 100)))
+         updates)
+    (agent-shell-codex-app-server-subscribe-to-notifications
+     :client client :on-notification (lambda (msg) (push (map-nested-elt msg '(params update)) updates)))
+    (agent-shell-codex-app-server--handle-notification
+     client `((method . "thread/tokenUsage/updated") (params (turnId . "a") (tokenUsage . ,usage))))
+    (should (= (map-elt (car updates) 'used) 45))
+    (should (= (map-elt (car updates) 'size) 100))
+    (agent-shell-codex-app-server--dismiss-turn client "a")
+    (agent-shell-codex-app-server--handle-notification
+     client `((method . "thread/tokenUsage/updated") (params (turnId . "a") (tokenUsage . ,usage))))
+    (should (= 1 (length updates)))))
+
+(ert-deftest agent-shell-codex-app-server-early-completion-is-not-cancellation ()
+  "Preserve a completion which arrives before its turn/start response."
+  (let ((client (agent-shell-codex-app-server-tests--persistent-client)) result)
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--ensure-started) #'ignore)
+              ((symbol-function 'agent-shell-codex-app-server--write-message)
+               (lambda (c request)
+                 (agent-shell-codex-app-server--handle-notification
+                  c '((method . "turn/completed") (params (turn (id . "t") (status . "completed")))))
+                 (agent-shell-codex-app-server--handle-response
+                  c `((id . ,(map-elt request 'id)) (result (turn (id . "t"))))))))
+      (agent-shell-codex-app-server-send-request
+       :client client :request (acp-make-session-prompt-request
+                                :session-id "thread" :prompt '(((type . "text") (text . "hello"))))
+       :on-success (lambda (reply) (push (map-elt reply 'stopReason) result))))
+    (should (equal result '("end_turn")))
+    (should-not (map-elt client :pending-prompt))))
+
+(ert-deftest agent-shell-codex-app-server-reentrant-interrupt ()
+  "Send the interrupt before handing control to the next prompt."
+  (let ((client (agent-shell-codex-app-server-tests--persistent-client)) order)
+    (map-put! client :pending-prompt
+              `((:turn-id . "old")
+                (:on-success . ,(lambda (_result)
+                                  (push 'next order)
+                                  (map-put! client :active-turn-id "new")))))
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--client-started-p) (lambda (_) t))
+              ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+               (lambda (&rest args)
+                 (push (map-elt (plist-get args :params) 'turnId) order)
+                 (agent-shell-codex-app-server--handle-notification
+                  client '((method . "turn/completed") (params (turn (id . "old"))))))))
+      (agent-shell-codex-app-server-interrupt client))
+    (should (equal order '(next "old")))
+    (should (equal "new" (map-elt client :active-turn-id)))))
+
+(ert-deftest agent-shell-codex-app-server-thread-close-detaches-work ()
+  "Closing a foreign thread is harmless.  Own closure settles work once."
+  (let ((client (agent-shell-codex-app-server-tests--persistent-client)) failures)
+    (map-put! client :pending-prompt
+              `((:turn-id . "active")
+                (:on-failure . ,(lambda (&rest _) (push 'turn failures)))))
+    (puthash 12 `((:on-failure . ,(lambda (&rest _)
+                                    (push 'read failures)
+                                    (puthash 13 'new (map-elt client :pending-requests)))))
+             (map-elt client :pending-requests))
+    (agent-shell-codex-app-server--handle-notification
+     client '((method . "thread/closed") (params (threadId . "other"))))
+    (should-not failures)
+    (dotimes (_ 2)
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "thread/closed") (params (threadId . "thread")))))
+    (should (equal failures '(turn read)))
+    (should-not (map-elt client :pending-prompt))
+    (should (gethash 13 (map-elt client :pending-requests)))))
+
+(ert-deftest agent-shell-codex-app-server-manual-compaction ()
+  "Acknowledge /compact only after the standalone compaction turn ends."
+  (let ((client (agent-shell-codex-app-server-tests--persistent-client)) sent done)
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+               (lambda (&rest args) (push args sent))))
+      (agent-shell-codex-app-server-send-request
+       :client client :request (acp-make-session-prompt-request
+                                :session-id "thread" :prompt '(((type . "text") (text . "/compact"))))
+       :on-success (lambda (reply) (push (map-elt reply 'stopReason) done)))
+      (should (equal (plist-get (car sent) :method) "thread/compact/start"))
+      (should (equal (plist-get (car sent) :params) '((threadId . "thread"))))
+      (should (map-elt client :pending-prompt))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "turn/started") (params (turn (id . "compact")))))
+      (should-not done)
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "turn/completed") (params (turn (id . "compact") (status . "completed")))))
+      (should (equal '("end_turn") done))
+      (should-not (map-elt client :pending-prompt))
+      (should (= 1 (length sent))))))
+
+(ert-deftest agent-shell-codex-app-server-rejected-compaction-releases-prompt ()
+  "Codex can refuse an acknowledged /compact with an error and no turn."
+  (dolist (cancel '(nil t))
+    (let ((client (agent-shell-codex-app-server-tests--persistent-client)) failures notices)
+      (agent-shell-codex-app-server-subscribe-to-errors
+       :client client :on-error (lambda (err) (push (map-elt err 'message) notices)))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-request) #'ignore))
+        (agent-shell-codex-app-server-send-request
+         :client client :request (acp-make-session-prompt-request
+                                  :session-id "thread" :prompt '(((type . "text") (text . "/compact"))))
+         :on-success #'ignore
+         :on-failure (lambda (err _raw) (push (map-elt err 'message) failures)))
+        (when cancel (agent-shell-codex-app-server-interrupt client))
+        (dolist (retry '(t nil))
+          (agent-shell-codex-app-server--handle-notification
+           client `((method . "error")
+                    (params (threadId . "thread") (turnId . "compact") (willRetry . ,retry)
+                            (error (message . "Cannot start /compact"))))))
+        (should (equal failures (unless cancel '("Cannot start /compact"))))
+        (should (= (length notices) (if cancel 2 1)))
+        (should-not (map-elt client :pending-prompt))
+        (should-not (map-elt client :interrupt-next-turn))))))
+
+(ert-deftest agent-shell-codex-app-server-thread-reports ()
+  "Read-only views use the latest diff, all limit buckets and all terminal pages."
+  (with-temp-buffer
+    (let ((client (agent-shell-codex-app-server-tests--persistent-client)) views requests)
+      (setq-local agent-shell--state (list (cons :client client) (cons :session '((:id . "thread")))))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--client-started-p) (lambda (_) t))
+                ((symbol-function 'agent-shell-codex-app-server--display-report)
+                 (lambda (_c _title text &rest _) (push text views)))
+                ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                 (lambda (&rest args) (push args requests))))
+        (dolist (diff '("old" "updated"))
+          (agent-shell-codex-app-server--handle-notification
+           client `((method . "turn/diff/updated") (params (threadId . "thread") (diff . ,diff)))))
+        (agent-shell-codex-app-server-show-turn-diff)
+        (should (equal (car views) "updated"))
+        (agent-shell-codex-app-server-show-rate-limits)
+        (should (equal (plist-get (car requests) :method) "account/rateLimits/read"))
+        (funcall (plist-get (car requests) :on-success)
+                 '((rateLimitsByLimitId (a (limitName . "A") (primary (usedPercent . 19)))
+                                        (b (limitName . "B") (secondary (usedPercent . 50))))))
+        (should (string-match-p "19% used" (car views)))
+        (should (string-match-p "50% used" (car views)))
+        (agent-shell-codex-app-server-show-background-terminals)
+        (should (equal (plist-get (car requests) :method) "thread/backgroundTerminals/list"))
+        (funcall (plist-get (car requests) :on-success)
+                 '((data ((processId . "one") (command . "build"))) (nextCursor . "continue")))
+        (should (equal "continue" (map-elt (plist-get (car requests) :params) 'cursor)))
+        (funcall (plist-get (car requests) :on-success)
+                 '((data ((processId . "two") (command . "test")))))
+        (should (string-match-p "build" (car views)))
+        (should (string-match-p "test" (car views)))
+        (should (= (length views) 3))))))
 
 (ert-deftest agent-shell-codex-app-server-daybreak-commands ()
   "Read, toggle and confirm settings before applying them to a new turn."
@@ -4121,6 +4799,27 @@ Sending them as empty strings would fail the server's typed schema."
                                      (requestedSchema (properties (name (type . "string")))))))))
       (should (equal (cadr prompts) (concat prefix "Ready? ")))
       (should (string-prefix-p (concat prefix "[docs] name") (car prompts))))))
+
+(ert-deftest agent-shell-codex-app-server-empty-choice-is-unanswered ()
+  "Submitting no option answers nothing, rather than an empty string."
+  (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "")))
+    (should (equal (agent-shell-codex-app-server--collect-user-input-answers
+                    '((questions ((id . "q") (question . "Which?") (options ((label . "A")))))))
+                   '((answers ("q" (answers . []))))))))
+
+(ert-deftest agent-shell-codex-app-server-mcp-choices-may-contain-commas ()
+  "Several choices can be picked when their labels contain commas."
+  (let ((unread-command-events nil) separator)
+    (cl-letf (((symbol-function 'completing-read-multiple)
+               (lambda (&rest _)
+                 (setq separator crm-separator)
+                 (split-string "Paris, France; Rome, Italy" crm-separator t))))
+      (should (equal (agent-shell-codex-app-server--read-mcp-form-array
+                      "Cities: " '((type . "array")
+                                   (items (enum "Paris, France" "Rome, Italy")))
+                      t)
+                     ["Paris, France" "Rome, Italy"])))
+    (should-not (string-match-p separator "Paris, France"))))
 
 (ert-deftest agent-shell-codex-app-server-user-input-quit-interrupts-turn ()
   "Quitting a user-input prompt should interrupt the active turn."

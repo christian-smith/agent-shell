@@ -5,6 +5,31 @@
 (require 'ert)
 (require 'agent-shell)
 
+(ert-deftest agent-shell-status-display-codex-server-status ()
+  "Server input flags override active work without completing the prompt."
+  (require 'agent-shell-codex-app-server)
+  (with-temp-buffer
+    (let* ((client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer (current-buffer)))
+           (agent-shell--state (list (cons :client client) (cons :init-finished t)))
+           busy)
+      (map-put! client :thread-id "root")
+      (cl-letf (((symbol-function 'shell-maker-busy) (lambda () busy))
+                ((symbol-function 'agent-shell--permission-pending-p) #'ignore)
+                ((symbol-function 'agent-shell-elicitation--pending-p) #'ignore))
+        (cl-labels ((update (type &optional flag)
+                      (agent-shell-codex-app-server--handle-notification
+                       client `((method . "thread/status/changed")
+                                (params (threadId . "root") (status (type . ,type) (activeFlags . (,flag))))))
+                      (agent-shell-status-display--status)))
+          (should (eq (update "active") 'active))
+          (setq busy t)
+          (dolist (flag '("waitingOnApproval" "waitingOnUserInput"))
+            (should (eq (update "active" flag) 'input)))
+          (should (eq (update "idle") 'active))
+          (setq busy nil)
+          (should (eq (update "systemError") 'failed))
+          (should (eq (update "idle") 'seen)))))))
+
 (ert-deftest agent-shell-status-display-preserves-identity-and-accounting ()
   "Short labels change neither provider/session identity nor work accounting."
   (with-temp-buffer

@@ -135,10 +135,13 @@ background tasks do not, while Codex waiting for its agents does."
   "Return the display state, independently of work and clock accounting."
   (cond
    ((or (agent-shell-status-display--question)
+        (eq (map-nested-elt agent-shell--state '(:client :codex-status)) 'input)
         (agent-shell--permission-pending-p)
         (agent-shell-elicitation--pending-p)) 'input)
    ((shell-maker-busy) (if (agent-shell-status-display--waiting t) 'waiting 'active))
    ((agent-shell-status-display--waiting) 'waiting)
+   ;; A saved goal can start a turn without a shell-maker prompt.
+   ((map-nested-elt agent-shell--state '(:client :codex-status)))
    ((map-elt agent-shell--state :status-display-failed) 'failed)
    ((map-elt agent-shell--state :init-finished)
     (if agent-shell-status-display--unread 'ready 'seen))
