@@ -270,6 +270,8 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :available-models nil)
         (cons :reasoning-effort "medium")
         (cons :effort-before-persistent nil)
+        (cons :daybreak nil)
+        (cons :daybreak-pending nil)
         (cons :reconnecting nil)
         (cons :latest-token-usage nil)
         (cons :pending-agent-message nil)
@@ -1199,6 +1201,8 @@ held up or dropped by the PTY line discipline."
            (or (map-elt result 'reasoningEffort)
                (map-elt client :reasoning-effort)))))
     (map-put! client :thread-id thread-id)
+    (agent-shell-codex-app-server--set-state-value
+     client :daybreak (agent-shell-codex-app-server--daybreak-choice thread))
     (map-put! client :current-model-id model-id)
     (map-put! client :reasoning-effort reasoning-effort)
     `((sessionId . ,thread-id)
@@ -3491,7 +3495,7 @@ Call ON-FAILURE when supplied if `model/list' fails."
   (buffer-disable-undo)
   (setq-local truncate-lines nil))
 
-(defun agent-shell-codex-app-server--goal-current-p (client thread)
+(defun agent-shell-codex-app-server--thread-current-p (client thread)
   "Return non-nil if CLIENT still owns THREAD in its original shell."
   (when-let* ((shell (map-elt client :context-buffer))
               ((buffer-live-p shell)))
@@ -3551,7 +3555,7 @@ Call ON-FAILURE when supplied if `model/list' fails."
   (let ((thread (map-elt params 'threadId))
         (goal (map-elt params 'goal)))
     (when (and thread (or (null goal) (equal thread (map-elt goal 'threadId)))
-               (agent-shell-codex-app-server--goal-current-p client thread))
+               (agent-shell-codex-app-server--thread-current-p client thread))
       (when-let* ((view (buffer-local-value 'agent-shell-codex-app-server--goal-buffer
                                             (map-elt client :context-buffer)))
                   ((buffer-live-p view)))
@@ -3579,7 +3583,7 @@ Only an explicit action in the view supplies user provenance."
                 (when (eq pending agent-shell-codex-app-server--goal-pending)
                   (setq agent-shell-codex-app-server--goal-pending nil)
                   (cond
-                   ((not (agent-shell-codex-app-server--goal-current-p client thread))
+                   ((not (agent-shell-codex-app-server--thread-current-p client thread))
                     (setq agent-shell-codex-app-server--goal-error "Connection changed. Reopen the goal from its shell."))
                    (error (setq agent-shell-codex-app-server--goal-error error))
                    ((and goal (not (equal thread (map-elt goal 'threadId))))
@@ -3588,7 +3592,7 @@ Only an explicit action in the view supplies user provenance."
                     (setq agent-shell-codex-app-server--goal-value goal
                           agent-shell-codex-app-server--goal-error nil)))
                   (agent-shell-codex-app-server--goal-render)))))))
-    (unless (and (agent-shell-codex-app-server--goal-current-p client thread)
+    (unless (and (agent-shell-codex-app-server--thread-current-p client thread)
                  (agent-shell-codex-app-server--client-started-p client))
       (user-error "Reopen the goal from the connected Codex shell"))
     (when agent-shell-codex-app-server--goal-pending
@@ -3685,6 +3689,140 @@ Only an explicit action in the view supplies user provenance."
         (pop-to-buffer view)
       (display-buffer view))))
 
+
+;;; Daybreak
+
+(defun agent-shell-codex-app-server--daybreak-choice (thread)
+  "Return the saved choice for THREAD, or nil on servers without the field.
+Codex treats a missing preference on a supported thread as off."
+  (when (assq 'daybreakEnabled thread)
+    (if (eq t (map-elt thread 'daybreakEnabled)) 'on 'off)))
+
+(defun agent-shell-codex-app-server--daybreak-options (client)
+  "Return CLIENT's current model's advertised access programs."
+  (map-elt (agent-shell-codex-app-server--find-model client) 'availableAccessPrograms))
+
+(defun agent-shell-codex-app-server--daybreak-offer (options)
+  "Select a Daybreak program from OPTIONS in Codex preference order."
+  (unless (member (map-elt options 'daybreakAvailability)
+                  '("enrollmentRequired" "unavailableForModel"))
+    (seq-find (lambda (program) (seq-contains-p (map-elt options 'cyber) program #'equal))
+              '("daybreakBlue" "daybreakRed"))))
+
+(defun agent-shell-codex-app-server--daybreak-program (client choice)
+  "Resolve CLIENT's CHOICE for the next turn against the current catalog.
+An older server without metadata keeps automatic selection.  Never silently
+downgrade an explicit request for Daybreak to Standard."
+  (let* ((options (agent-shell-codex-app-server--daybreak-options client))
+         (standard (seq-contains-p (map-elt options 'cyber) "standard" #'equal))
+         (offer (agent-shell-codex-app-server--daybreak-offer options)))
+    (cond
+     ((null choice) nil)
+     ((eq choice 'on)
+      (or offer
+          (user-error "Daybreak unavailable for %s.  Change models or use /daybreak off"
+                      (map-elt client :current-model-id))))
+     (standard "standard")
+     (t offer))))
+
+(defun agent-shell-codex-app-server--daybreak-status (client)
+  "Describe CLIENT's current thread preference and available programs."
+  (let* ((options (agent-shell-codex-app-server--daybreak-options client))
+         (offer (agent-shell-codex-app-server--daybreak-offer options))
+         (enabled (eq (map-elt client :daybreak) 'on)))
+    (cond
+     ((and offer (not (seq-contains-p (map-elt options 'cyber) "standard" #'equal))) "required by this model")
+     ((and enabled offer) (if (equal offer "daybreakBlue") "on (Blue)" "on (Red)"))
+     (enabled "on but unavailable for this model")
+     (offer "off")
+     ((equal (map-elt options 'daybreakAvailability) "enrollmentRequired") "off (enrollment required)")
+     (t "off (unavailable for this model)"))))
+
+(defun agent-shell-codex-app-server--daybreak (client action buffer success failure)
+  "Apply ACTION to CLIENT's thread, calling SUCCESS or FAILURE in BUFFER.
+Read only metadata, including for clients already live at package reload.
+The saved preference and the turn's access program are separate settings."
+  (let ((thread (map-elt client :thread-id))
+        (model (map-elt client :current-model-id)))
+    (unless (and thread (agent-shell-codex-app-server--thread-current-p client thread))
+      (user-error "Use Daybreak in a connected Codex shell"))
+    (when (map-elt client :daybreak-pending)
+      (user-error "Wait for the previous Daybreak request"))
+    (agent-shell-codex-app-server--set-state-value client :daybreak-pending t)
+    (cl-labels
+        ((fail (err raw)
+           (when (map-elt client :daybreak-pending)
+             (map-put! client :daybreak-pending nil)
+             (funcall failure err raw)))
+         (reject (reason)
+           (fail (agent-shell-codex-app-server--make-error reason) nil))
+         (current (data)
+           (and (equal (map-elt data 'id) thread)
+                (agent-shell-codex-app-server--thread-current-p client thread)))
+         (finish (choice)
+           (agent-shell-codex-app-server--set-state-value client :daybreak choice)
+           (map-put! client :daybreak-pending nil)
+           (message "%s - Daybreak %s (%s)"
+                    (buffer-name (map-elt client :context-buffer))
+                    (agent-shell-codex-app-server--daybreak-status client)
+                    (map-elt client :current-model-id))
+           (when success (funcall success '((stopReason . "end_turn")))))
+         (save (choice)
+           (agent-shell-codex-app-server--send-rpc-request
+            :client client :buffer buffer :method "thread/metadata/update"
+            :params `((threadId . ,thread)
+                      (daybreakEnabled . ,(agent-shell-codex-app-server--json-bool (eq choice 'on))))
+            :on-failure #'fail
+            :on-success
+            (lambda (result)
+              (let ((data (map-elt result 'thread)))
+                (if (and (current data)
+                         (eq choice (agent-shell-codex-app-server--daybreak-choice data)))
+                    (finish choice)
+                  (reject "Codex did not confirm this thread's Daybreak setting"))))))
+         (apply-choice (data)
+           (unless (and (current data) (equal model (map-elt client :current-model-id)))
+             (user-error "Codex thread or model changed.  Try /daybreak again"))
+           (let* ((ephemeral (map-elt data 'ephemeral))
+                  (previous (if ephemeral (or (map-elt client :daybreak) 'off)
+                              (agent-shell-codex-app-server--daybreak-choice data)))
+                  (options (agent-shell-codex-app-server--daybreak-options client))
+                  (offer (agent-shell-codex-app-server--daybreak-offer options))
+                  (choice (pcase action
+                            ('daybreak-status previous)
+                            ('daybreak-on 'on)
+                            ('daybreak-off 'off)
+                            ('daybreak (if (eq previous 'on) 'off 'on)))))
+             (unless previous (user-error "This Codex app-server lacks Daybreak thread support"))
+             (cond
+              ((eq action 'daybreak-status) (finish previous))
+              ((and offer (not (seq-contains-p (map-elt options 'cyber) "standard" #'equal)))
+               (user-error "%s requires Daybreak.  Choose a model offering Standard access" model))
+              ((and (eq choice 'on) (not offer))
+               (user-error "Cannot enable Daybreak for %s (%s)"
+                           model (or (map-elt options 'daybreakAvailability) "no advertised access")))
+              ((or ephemeral (eq choice previous)) (finish choice))
+              (t (save choice))))))
+      (condition-case err
+          (agent-shell-codex-app-server--send-rpc-request
+           :client client :buffer buffer :method "thread/read"
+           :params `((threadId . ,thread) (includeTurns . :json-false))
+           :on-failure #'fail
+           :on-success (lambda (result)
+                         (condition-case err
+                             (apply-choice (map-elt result 'thread))
+                           ((error quit) (reject (error-message-string err))))))
+        ((error quit) (reject (error-message-string err)))))))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-toggle-daybreak ()
+  "Toggle Daybreak for subsequent turns in the current Codex thread."
+  (interactive)
+  (agent-shell-codex-app-server--daybreak
+   (agent-shell-codex-app-server--running-client) 'daybreak (current-buffer)
+   nil #'agent-shell-codex-app-server--settings-failed))
+
+;;; Reasoning effort
 
 (defun agent-shell-codex-app-server--persistent-models (client)
   "Return the visible model IDs available for Persistent mode on CLIENT."
@@ -3811,6 +3949,10 @@ Only a single command is local.  Additional text is ordinary model input."
   (when (and (stringp text) (string-prefix-p "/" text)
              (consp client) (agent-shell-codex-app-server-client-p client))
     (pcase (downcase (string-trim-right text))
+      ("/daybreak" 'daybreak)
+      ("/daybreak on" 'daybreak-on)
+      ("/daybreak off" 'daybreak-off)
+      ("/daybreak status" 'daybreak-status)
       ("/thread-goal" 'manage)
       ("/persistent" 'toggle)
       ("/goal" 'enable))))
@@ -3823,6 +3965,9 @@ Only a single command is local.  Additional text is ordinary model input."
                     (equal (map-elt client :reasoning-effort) "persistent"))
             '(((name . "persistent") (description . "Toggle Persistent mode"))
               ((name . "goal") (description . "Enable Persistent mode"))))
+          (when (or (eq (map-elt client :daybreak) 'on)
+                    (agent-shell-codex-app-server--daybreak-options client))
+            '(((name . "daybreak") (description . "Toggle Daybreak for this Codex thread"))))
           '(((name . "thread-goal") (description . "Manage the saved goal and token budget")))))
         ;; Settings notifications arrive in whichever buffer is current.
         (state (when-let* ((shell (map-elt client :context-buffer))
@@ -4121,21 +4266,24 @@ pages are loaded."
             (guard command))
        (let ((failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
          (condition-case err
-             (if (eq command 'manage)
-                 (progn
-                   (unless (agent-shell-codex-app-server--goal-current-p client (map-elt client :thread-id))
-                     (user-error "Codex session changed"))
-                   (with-current-buffer (map-elt client :context-buffer)
-                     (agent-shell-codex-app-server-goal))
+             (pcase command
+               ((or 'daybreak 'daybreak-on 'daybreak-off 'daybreak-status)
+                (agent-shell-codex-app-server--daybreak client command buffer on-success failure))
+               ('manage
+                (unless (agent-shell-codex-app-server--thread-current-p client (map-elt client :thread-id))
+                  (user-error "Codex session changed"))
+                (with-current-buffer (map-elt client :context-buffer)
+                  (agent-shell-codex-app-server-goal))
+                (when on-success (funcall on-success '((stopReason . "end_turn")))))
+               (_
+                (agent-shell-codex-app-server--persistent
+                 client (eq command 'enable)
+                 buffer
+                 (lambda ()
+                   (message "Codex: %s (%s)" (map-elt client :current-model-id)
+                            (map-elt client :reasoning-effort))
                    (when on-success (funcall on-success '((stopReason . "end_turn")))))
-               (agent-shell-codex-app-server--persistent
-                client (eq command 'enable)
-                buffer
-                (lambda ()
-                  (message "Codex: %s (%s)" (map-elt client :current-model-id)
-                           (map-elt client :reasoning-effort))
-                  (when on-success (funcall on-success '((stopReason . "end_turn")))))
-                failure))
+                 failure)))
            (quit (when on-success (funcall on-success '((stopReason . "cancelled")))))
            (error
             (funcall failure (agent-shell-codex-app-server--make-error
@@ -4150,10 +4298,14 @@ pages are loaded."
              (agent-shell-codex-app-server--call-error-handlers
               client
               "A prompt is already in progress"))
-         (let ((model (map-elt client :current-model-id)) input input-error)
+         (let ((model (map-elt client :current-model-id)) program input input-error)
            (condition-case err
-               (setq input (agent-shell-codex-app-server--translate-prompt-blocks
-                            (map-elt params 'prompt)))
+               (progn
+                 (when (map-elt client :daybreak-pending)
+                   (user-error "Wait for the Daybreak request to finish"))
+                 (setq program (agent-shell-codex-app-server--daybreak-program client (map-elt client :daybreak))
+                       input (agent-shell-codex-app-server--translate-prompt-blocks
+                              (map-elt params 'prompt))))
              (error (setq input-error (error-message-string err))))
            (if input-error
                (if on-failure
@@ -4166,6 +4318,7 @@ pages are loaded."
               :params `((threadId . ,(or (map-elt client :thread-id)
                                          (map-elt params 'sessionId)))
                         (input . ,input)
+                        ,@(when program (list (cons 'cyberAccessProgram program)))
                         ,@(when model (list (cons 'model model)))
                         ,@(when-let* ((effort (map-elt client :reasoning-effort)))
                             (list (cons 'effort effort))))
