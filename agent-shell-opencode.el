@@ -25,12 +25,12 @@
 
 ;;; Code:
 
-(eval-when-compile
-  (require 'cl-lib))
+(require 'cl-lib)
 (require 'agent-shell-ui)
 (require 'shell-maker)
 (require 'acp)
 (require 'button)
+(require 'json)
 (require 'map)
 (require 'seq)
 (require 'subr-x)
@@ -171,12 +171,77 @@ Example usage to set custom environment variables:
                                (function :tag "Value function"))))
   :group 'agent-shell)
 
+(defun agent-shell-opencode--api-command (command)
+  "Return the API command for an OpenCode ACP COMMAND, or nil.
+For example, `opencode-private acp' becomes `opencode-private api'.
+DeepSeek Harness also accepts an acp profile but has a different CLI."
+  ;; Keep any launch prefix and global flags used by the running client.
+  (when-let* ((program (cl-position-if
+                        (lambda (arg)
+                          (and (stringp arg)
+                               (member (file-name-base arg) '("opencode" "opencode-private"))))
+                        command))
+              (index (cl-position "acp" command :start (1+ program) :test #'equal)))
+    (append (seq-take command index) '("api") (nthcdr (1+ index) command))))
+
+(defun agent-shell-opencode--set-session-name (request)
+  "Save the title in REQUEST through the active OpenCode profile.
+Prefer ACP when advertised.  Otherwise run the CLI's session.update
+operation asynchronously, without sending a prompt to the model."
+  (let* ((state (map-elt request :state))
+         (client (map-elt state :client))
+         (id (map-elt request :session-id))
+         (title (map-elt request :name))
+         (success (map-elt request :on-success))
+         (failure (map-elt request :on-failure)))
+    (if (map-elt state :supports-session-set-title)
+        (acp-send-request
+         :client client :buffer (map-elt state :buffer)
+         :request (acp-make-session-set-title-request :session-id id :title title)
+         :on-success (lambda (_response) (funcall success))
+         :on-failure (lambda (err &rest _)
+                       (funcall failure (or (map-elt err 'message) "OpenCode rejected the title"))))
+      (let* ((command (agent-shell-opencode--api-command
+                       (cons (map-elt client :command) (map-elt client :command-params))))
+             (process-environment (append (map-elt client :environment-variables) process-environment))
+             (default-directory (buffer-local-value 'default-directory (map-elt state :buffer)))
+             process timer finished)
+        (unless command
+          (user-error "This client does not use the OpenCode CLI"))
+        (setq process
+              (make-process
+               :name "agent-shell-opencode-rename"
+               :command (append command
+                                (list "session.update" "--param" (concat "sessionID=" id)
+                                      "--data" (json-serialize `((title . ,title)))))
+               :noquery t :connection-type 'pipe :file-handler (file-remote-p default-directory)
+               :filter #'ignore
+               :sentinel
+               (lambda (proc _event)
+                 (when (and (not finished) (memq (process-status proc) '(exit signal failed)))
+                   (setq finished t)
+                   (when timer (cancel-timer timer))
+                   (if (and (eq (process-status proc) 'exit) (zerop (process-exit-status proc)))
+                       (funcall success)
+                     (funcall failure "OpenCode session.update failed. Check the session and CLI version"))))))
+        (unless finished
+          (setq timer (run-at-time
+                       30 nil
+                       (lambda ()
+                         (unless finished
+                           (setq finished t)
+                           (unwind-protect
+                               (when (process-live-p process) (delete-process process))
+                             (funcall failure "OpenCode did not confirm the title within 30 seconds")))))))))))
+
 (defun agent-shell-opencode-make-agent-config ()
   "Create an OpenCode agent configuration.
 
 Returns an agent configuration alist using `agent-shell-make-agent-config'."
   (agent-shell-make-agent-config
    :identifier 'opencode
+   :session-name-handler (when (agent-shell-opencode--api-command agent-shell-opencode-acp-command)
+                           #'agent-shell-opencode--set-session-name)
    :notification-handler #'agent-shell-opencode--observe-notification
    :mode-line-name "OpenCode"
    :buffer-name "OpenCode"

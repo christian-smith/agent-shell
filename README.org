@@ -418,6 +418,8 @@ curl -fsSL https://opencode.ai/install | bash
 
 OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. Scheduled retries and context compactions appear in Emacs messages. OpenCode manages retries itself.
 
+Use =M-x agent-shell-rename-session= to save a title for the current OpenCode session, or choose =Rename saved session...= in the resume picker. This also works with DeepSeek running through =opencode= or =opencode-private=. When ACP lacks title support, Agent Shell uses the same OpenCode executable and environment to run =api session.update=. This requires an OpenCode CLI with that operation. Renaming sends no model prompt.
+
 Run =M-x agent-shell-opencode-show-children= to see child sessions reported by OpenCode. Select a child to follow its output separately from the parent conversation. The view keeps the 32 most recent children and up to 32,768 characters per child. Start a new shell after updating to negotiate child updates. This also works with DeepSeek running through OpenCode.
 
 Run =M-x agent-shell-opencode-compact= to submit the built-in =/compact= command when OpenCode advertises it. Wait until the shell is idle and the input area is empty so the command leaves your draft alone.
