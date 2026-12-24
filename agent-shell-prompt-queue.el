@@ -83,7 +83,7 @@ TODO: Remove after 2026-08-28."
 
 Prompts queued while a turn runs are typically follow-ups to the same
 instruction.  When non-nil, they are joined (separated by blank lines)
-and sent as one turn.  Local commands always run separately, in order.
+and sent as one turn.  Commands always run separately, in order.
 When nil, prompts are sent one turn each, in the order they were queued."
   :type 'boolean
   :group 'agent-shell)
@@ -93,12 +93,22 @@ When nil, prompts are sent one turn each, in the order they were queued."
   (and (fboundp 'agent-shell-codex-app-server-local-command)
        (agent-shell-codex-app-server-local-command (map-elt agent-shell--state :client) prompt)))
 
+(defun agent-shell--runs-alone-p (prompt)
+  "Return non-nil if PROMPT is a command, which other text would change.
+Merged after another prompt, a slash command is only text; merged before
+one, it takes that prompt as its arguments."
+  (or (agent-shell--local-command-p prompt)
+      (and (string-match (rx string-start (* space) "/" (group (+ (not space)))) prompt)
+           (let ((name (match-string 1 prompt)))
+             (seq-some (lambda (command) (equal (map-elt command 'name) name))
+                       (map-elt agent-shell--state :available-commands))))))
+
 (cl-defun agent-shell--prompt-queue-process-next ()
   "Submit the next pending prompt, or all of them merged into one.
 
 With `agent-shell-prompt-queue-merge' merge adjacent prompts up to
-the next local command.  Submit a local command by itself so that
-it takes effect before later prompts.  Otherwise take just the first.
+the next command.  Submit a command by itself so that it takes effect
+before later prompts.  Otherwise take just the first.
 
 For example, given:
 
@@ -117,7 +127,7 @@ and leaves :pending-prompts empty.  With merging off, submits
   (agent-shell--prompt-queue-migrate)
   (when-let* ((pending (map-elt agent-shell--state :pending-prompts))
               (count (if agent-shell-prompt-queue-merge
-                         (max 1 (or (cl-position-if #'agent-shell--local-command-p pending)
+                         (max 1 (or (cl-position-if #'agent-shell--runs-alone-p pending)
                                     (length pending)))
                        1)))
     (map-put! agent-shell--state :pending-prompts (seq-drop pending count))
@@ -267,7 +277,8 @@ Signals a `user-error' when PROMPT is blank, as there is nothing to send."
 The optional agent handler receives `:state', `:prompt', and a
 `:fallback' function.  Calling the fallback adds PROMPT to the normal
 next-turn queue, which preserves the input when an in-flight protocol
-request loses a race with turn completion."
+request loses a race with turn completion.  A handler that queued the
+input itself returns `queued'."
   (when-let* ((handler (map-nested-elt agent-shell--state
                                        '(:agent-config :busy-prompt-handler)))
               ((functionp handler)))
@@ -288,7 +299,8 @@ request loses a race with turn completion."
               (cond
                (fallback-called t)
                (handled
-                (agent-shell--echo "Sent to active turn")
+                (unless (eq handled 'queued)
+                  (agent-shell--echo "Sent to active turn"))
                 t)))
           (error
            (unless fallback-called
