@@ -4837,6 +4837,9 @@ Clears STATE's `:expanded-activity-group'."
             :append t
             :above-last-prompt (not (shell-maker-busy)))
            (map-put! state :last-entry-type nil))))
+        ((equal (map-elt acp-notification 'method) "$/cancel_request")
+         (agent-shell--withdraw-request
+          state (map-nested-elt acp-notification '(params requestId))))
         ((equal (map-elt acp-notification 'method) "auth/status_update")
          (map-put! state :auth-status
                    (agent-shell--make-auth-status (map-elt acp-notification 'params)))
@@ -12060,6 +12063,21 @@ MESSAGE-TEXT: Optional message to display after sending the response."
     (when message-text
       (message "%s" message-text))
     (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state)))
+
+(defun agent-shell--withdraw-request (state request-id)
+  "Settle STATE's permission or form REQUEST-ID, which the agent withdrew.
+For example, always allowing one request can settle others like it.  The
+agent still expects a response, so answer that it was cancelled."
+  (unless (agent-shell-elicitation--respond :state state :id request-id :action 'cancel)
+    (when-let* ((entry (seq-find (lambda (entry)
+                                   (equal (map-elt (cdr entry) :permission-request-id) request-id))
+                                 (map-elt state :tool-calls))))
+      (agent-shell--send-permission-response
+       :client (map-elt state :client)
+       :request-id request-id
+       :cancelled t
+       :state state
+       :tool-call-id (car entry)))))
 
 (cl-defun agent-shell--resolve-permission-choice-to-action (&key choice actions)
   "Resolve `agent-shell-diff' CHOICE to permission action from ACTIONS.

@@ -65,6 +65,8 @@
 (eval-when-compile
   (require 'cl-lib))
 
+(defvar comint-last-prompt)
+
 (declare-function acp-make-error "acp")
 (declare-function acp-send-response "acp")
 (declare-function agent-shell--append-transcript "agent-shell")
@@ -72,6 +74,7 @@
 (declare-function agent-shell--start-idle-timer "agent-shell")
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--delete-fragment "agent-shell")
+(declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
 (declare-function agent-shell--jump-to-latest-pending-prompt-in-all-buffers "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
 (declare-function agent-shell--state "agent-shell")
@@ -80,6 +83,7 @@
 (declare-function agent-shell-interrupt "agent-shell")
 (declare-function agent-shell-viewport--buffer "agent-shell-viewport")
 (declare-function agent-shell-viewport--shell-buffer "agent-shell-viewport")
+(declare-function shell-maker-busy "shell-maker")
 
 (defvar agent-shell--transcript-file)
 
@@ -603,11 +607,18 @@ Without this, `map-put!' fails on a mid-session package update."
 
 A form settles within the turn that raised it -- the agent is blocked
 on the answer until it does -- so nothing here is still awaiting one.
+The exception is an agent whose work outlives its prompt (one with an
+`:interrupt-function'): its subagents may still wait, so keep their
+forms.
+
 Settled entries are cleared alongside `:tool-calls' rather than kept:
 the rendered text is already correct and the transcript already has the
 answer, so there is nothing left to look up."
   (agent-shell-elicitation--ensure-state state)
-  (map-put! state :elicitations nil)
+  (map-put! state :elicitations
+            (when (map-nested-elt state '(:agent-config :interrupt-function))
+              (seq-filter (lambda (entry) (eq (map-elt (cdr entry) :status) 'pending))
+                          (map-elt state :elicitations))))
   (map-put! state :active-requests
             (seq-remove (lambda (request)
                           (equal (map-elt request :method) "elicitation/create"))
@@ -1327,12 +1338,16 @@ would claim a capability we do not have."
            (cons :values (agent-shell-elicitation--initial-values fields))
            (cons :status 'pending)))
     ;; Track as active so out-of-turn gating treats the form as in-turn
-    ;; content, the way an in-flight `session/prompt' does.
+    ;; content, the way an in-flight `session/prompt' does.  With an idle
+    ;; prompt waiting for input it is not, and belongs above that prompt.
     (agent-shell-elicitation--ensure-state state)
-    (map-put! state :active-requests
-              (cons (list (cons :method "elicitation/create")
-                          (cons :id request-id))
-                    (map-elt state :active-requests)))
+    (unless (with-current-buffer (map-elt state :buffer)
+              (and (agent-shell--live-input-prompt-p comint-last-prompt)
+                   (not (shell-maker-busy))))
+      (map-put! state :active-requests
+                (cons (list (cons :method "elicitation/create")
+                            (cons :id request-id))
+                      (map-elt state :active-requests))))
     (agent-shell-elicitation--render :state state :id request-id)
     (agent-shell-elicitation--jump-in-all-buffers :state state)
     ;; A form left unanswered blocks the turn exactly as an unanswered
