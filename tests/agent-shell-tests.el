@@ -226,10 +226,12 @@
                       ("t3" . ((:group-id . "g2") (:status . "in_progress")))
                       ("t4" . ((:status . "pending")))
                       ("t5" . ((:status . "completed")))
-                      ("t6" . ((:title . "No status"))))))
+                      ("t6" . ((:title . "No status")))
+                      ;; Only an open permission request needs an answer.
+                      ("t7" . ((:permission-request-id . 0))))))
     ;; Unfinished calls stay, along with their group siblings.
     (should (equal (mapcar #'car (agent-shell--unfinished-tool-calls :tool-calls tool-calls))
-                   '("t2" "t3" "t4"))))
+                   '("t2" "t3" "t4" "t7"))))
 
   ;; A turn whose calls all finished leaves nothing behind.
   (should-not (agent-shell--unfinished-tool-calls
@@ -11447,6 +11449,24 @@ Returns the eight characters at each, like:
                       (map-elt agent-shell--state :pending-prompts))))
             :busy t)
            (list "just the filenames\n\nsorted by size" nil))))
+
+(ert-deftest agent-shell--prompt-queue-codex-goal-text-merges-test ()
+  "Codex treats /goal with further text as ordinary input, so it may merge."
+  (require 'agent-shell-codex-app-server)
+  (with-temp-buffer
+    (let ((major-mode 'agent-shell-mode)
+          (agent-shell-persistent-prompt-enabled nil)
+          (agent-shell-prompt-queue-merge t)
+          (agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+          submitted)
+      (map-put! agent-shell--state :client '((:backend . codex-app-server)))
+      (map-put! agent-shell--state :available-commands '(((name . "goal"))))
+      (map-put! agent-shell--state :pending-prompts '("three" "/goal with text"))
+      (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+                 (lambda (&rest args) (push (plist-get args :text) submitted))))
+        (agent-shell--prompt-queue-process-next))
+      (should (equal submitted '("three\n\n/goal with text")))
+      (should-not (map-elt agent-shell--state :pending-prompts)))))
 
 (ert-deftest agent-shell--prompt-queue-process-next-without-merge-test ()
   "With merging off, only the first queued prompt is submitted."

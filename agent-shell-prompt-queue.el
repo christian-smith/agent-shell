@@ -36,6 +36,7 @@
 (require 'cl-lib)
 
 (declare-function agent-shell-codex-app-server-local-command "agent-shell-codex-app-server")
+(declare-function agent-shell-codex-app-server-client-p "agent-shell-codex-app-server")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function agent-shell--update-fragment "agent-shell")
 (declare-function agent-shell--shell-buffer "agent-shell")
@@ -96,9 +97,14 @@ When nil, prompts are sent one turn each, in the order they were queued."
 (defun agent-shell--runs-alone-p (prompt)
   "Return non-nil if PROMPT is a command, which other text would change.
 Merged after another prompt, a slash command is only text; merged before
-one, it takes that prompt as its arguments."
+one, it takes that prompt as its arguments.
+Codex local commands are commands only when bare, so an advertised Codex
+name with further text stays ordinary input and may merge."
   (or (agent-shell--local-command-p prompt)
-      (and (string-match (rx string-start (* space) "/" (group (+ (not space)))) prompt)
+      (and (not (and (fboundp 'agent-shell-codex-app-server-client-p)
+                     (agent-shell-codex-app-server-client-p
+                      (map-elt agent-shell--state :client))))
+           (string-match (rx string-start (* space) "/" (group (+ (not space)))) prompt)
            (let ((name (match-string 1 prompt)))
              (seq-some (lambda (command) (equal (map-elt command 'name) name))
                        (map-elt agent-shell--state :available-commands))))))

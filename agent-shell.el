@@ -3811,7 +3811,10 @@ See https://agentclientprotocol.com/rfds/session-compaction."
                 (chunk (map-nested-elt update '(content text)))
                 ((stringp (map-elt update 'error)) (map-elt update 'error))
                 ((and summary (or (consp summary) (vectorp summary)))
-                 (mapconcat (lambda (block) (or (map-elt block 'text) "")) summary "")))))
+                 (mapconcat (lambda (block) (or (map-elt block 'text) "")) summary ""))
+                ;; A null summary discards the streamed one, but an empty
+                ;; body would leave it on screen.
+                ((map-contains-key update 'summary) "No summary was saved."))))
     (agent-shell--update-fragment
      :state state
      ;; A compaction can start in one turn and end in another.
@@ -5705,7 +5708,8 @@ A turn can end with tool calls still running (subagents carry on past
 it), and their tool_call_update notifications arrive out of turn.  Keep
 those calls, so an update still finds the title and kind it was rendered
 with, along with their group siblings, so the group header still counts
-every member.  Everything else is no longer needed.
+every member.  Keep calls with an open permission request too, or it
+could not be answered.  Everything else is no longer needed.
 
   (agent-shell--unfinished-tool-calls
    :tool-calls \\='((\"t1\" . ((:group-id . \"g1\") (:status . \"completed\")))
@@ -5714,8 +5718,9 @@ every member.  Everything else is no longer needed.
   ;; => ((\"t2\" . ((:group-id . \"g2\") (:status . \"completed\")))
   ;;     (\"t3\" . ((:group-id . \"g2\") (:status . \"pending\"))))"
   (let ((unfinished (seq-filter (lambda (pair)
-                                  (member (map-elt (cdr pair) :status)
-                                          '("pending" "in_progress")))
+                                  (or (map-elt (cdr pair) :permission-request-id)
+                                      (member (map-elt (cdr pair) :status)
+                                              '("pending" "in_progress"))))
                                 tool-calls)))
     (seq-filter (lambda (pair)
                   (or (memq pair unfinished)
@@ -12023,61 +12028,67 @@ CANCELLED: Non-nil if the request was cancelled instead of selecting an option.
 STATE: The buffer-local agent-shell session state.
 TOOL-CALL-ID: The tool call identifier.
 MESSAGE-TEXT: Optional message to display after sending the response."
-  (acp-send-response
-   :client client
-   :response (acp-make-session-request-permission-response
-              :request-id request-id
-              :cancelled cancelled
-              :option-id option-id))
-  ;; Kill any diff buffer opened for this tool call, suppressing the
-  ;; on-exit callback since the permission is already being resolved.
-  (when-let* ((diff-buf (map-nested-elt state (list :tool-calls tool-call-id :diff-buffer))))
-    (agent-shell-diff-kill-buffer diff-buf))
-  ;; Ensure in the shell buffer for state operations, as this
-  ;; function may be invoked from a viewport buffer.
-  (with-current-buffer (map-elt state :buffer)
-    ;; Hide permission after sending response.
-    ;; block-id must be the same as the one used as
-    ;; agent-shell--update-fragment param by "session/request_permission".
-    (agent-shell--delete-fragment
-     :state state
-     :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
-     :block-id (format "permission-%s" tool-call-id))
-    ;; Note: Tool call data is no longer deleted here intentionally.
-    ;; Subsequent tool_call_update notifications still need the data.
-    ;; It gets cleared at end of turn once its group finishes.
-    ;;
-    ;; Do clear :permission-request-id so consumers can distinguish
-    ;; between a pending permission request and one already answered.
-    (when-let* ((tool-calls (map-elt state :tool-calls))
-                (tool-call (map-elt tool-calls tool-call-id)))
-      (map-put! tool-calls tool-call-id
-                (map-delete tool-call :permission-request-id)))
-    (agent-shell--cancel-idle-timer)
-    (agent-shell--emit-event
-     :event 'permission-response
-     :data (list (cons :request-id request-id)
-                 (cons :tool-call-id tool-call-id)
-                 (cons :option-id option-id)
-                 (cons :cancelled cancelled)))
-    (when message-text
-      (message "%s" message-text))
-    (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state)))
+  ;; A withdrawal or a second click must not answer the same request again.
+  ;; Request id 0 is a valid id, so compare the stored id rather than its truth.
+  (when (equal request-id
+               (map-nested-elt state (list :tool-calls tool-call-id :permission-request-id)))
+    (acp-send-response
+     :client client
+     :response (acp-make-session-request-permission-response
+                :request-id request-id
+                :cancelled cancelled
+                :option-id option-id))
+    ;; Kill any diff buffer opened for this tool call, suppressing the
+    ;; on-exit callback since the permission is already being resolved.
+    (when-let* ((diff-buf (map-nested-elt state (list :tool-calls tool-call-id :diff-buffer))))
+      (agent-shell-diff-kill-buffer diff-buf))
+    ;; Ensure in the shell buffer for state operations, as this
+    ;; function may be invoked from a viewport buffer.
+    (with-current-buffer (map-elt state :buffer)
+      ;; Hide permission after sending response.
+      ;; block-id must be the same as the one used as
+      ;; agent-shell--update-fragment param by "session/request_permission".
+      (agent-shell--delete-fragment
+       :state state
+       :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
+       :block-id (format "permission-%s" tool-call-id))
+      ;; Note: Tool call data is no longer deleted here intentionally.
+      ;; Subsequent tool_call_update notifications still need the data.
+      ;; It gets cleared at end of turn once its group finishes.
+      ;;
+      ;; Do clear :permission-request-id so consumers can distinguish
+      ;; between a pending permission request and one already answered.
+      (when-let* ((tool-calls (map-elt state :tool-calls))
+                  (tool-call (map-elt tool-calls tool-call-id)))
+        (map-put! tool-calls tool-call-id
+                  (map-delete tool-call :permission-request-id)))
+      (agent-shell--cancel-idle-timer)
+      (agent-shell--emit-event
+       :event 'permission-response
+       :data (list (cons :request-id request-id)
+                   (cons :tool-call-id tool-call-id)
+                   (cons :option-id option-id)
+                   (cons :cancelled cancelled)))
+      (when message-text
+        (message "%s" message-text))
+      (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state))))
 
 (defun agent-shell--withdraw-request (state request-id)
   "Settle STATE's permission or form REQUEST-ID, which the agent withdrew.
 For example, always allowing one request can settle others like it.  The
-agent still expects a response, so answer that it was cancelled."
-  (unless (agent-shell-elicitation--respond :state state :id request-id :action 'cancel)
-    (when-let* ((entry (seq-find (lambda (entry)
-                                   (equal (map-elt (cdr entry) :permission-request-id) request-id))
-                                 (map-elt state :tool-calls))))
-      (agent-shell--send-permission-response
-       :client (map-elt state :client)
-       :request-id request-id
-       :cancelled t
-       :state state
-       :tool-call-id (car entry)))))
+agent still expects a response, so answer that it was cancelled.
+A missing id matches no request: answered tool calls also have no id."
+  (when request-id
+    (unless (agent-shell-elicitation--respond :state state :id request-id :action 'cancel)
+      (when-let* ((entry (seq-find (lambda (entry)
+                                     (equal (map-elt (cdr entry) :permission-request-id) request-id))
+                                   (map-elt state :tool-calls))))
+        (agent-shell--send-permission-response
+         :client (map-elt state :client)
+         :request-id request-id
+         :cancelled t
+         :state state
+         :tool-call-id (car entry))))))
 
 (cl-defun agent-shell--resolve-permission-choice-to-action (&key choice actions)
   "Resolve `agent-shell-diff' CHOICE to permission action from ACTIONS.

@@ -327,9 +327,13 @@ VALUE is the status or update; ROOT defaults to root."
          ;; A running prompt is cancelled as usual.
          (funcall report "root" '((status . "active")))
          (setq sent nil)
+         (map-put! state :opencode-retry
+                   (list (cons :at (+ (float-time) 30))
+                         (cons :description "Provider retry 1")))
          (let ((shell-maker--busy t)) (agent-shell-interrupt))
          (should cancelled)
-         (should-not sent))
+         (should-not sent)
+         (should-not (map-elt state :opencode-retry)))
        (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
 
 (ert-deftest agent-shell-opencode-commands-wait-for-the-turn-test ()
@@ -393,11 +397,18 @@ VALUE is the status or update; ROOT defaults to root."
                           ((sessionUpdate . "compaction_update") (compactionId . "c") (status . "completed")
                            (summary . [((type . "text") (text . "Summary"))]))
                           ((sessionUpdate . "compaction_update") (compactionId . "d") (status . "failed")
-                           (summary . nil) (error . "Too large"))))
+                           (summary . nil) (error . "Too large"))
+                          ((sessionUpdate . "compaction_summary_chunk") (compactionId . "e")
+                           (content (type . "text") (text . "Partial")))
+                          ((sessionUpdate . "compaction_update") (compactionId . "e") (status . "cancelled")
+                           (summary . nil))
+                          ;; Without a summary, the streamed text stays.
+                          ((sessionUpdate . "compaction_update") (compactionId . "f") (status . "completed"))))
           (agent-shell--on-notification
            :state state :acp-notification `((method . "session/update") (params (update . ,update)))))
         (should (equal (nreverse rendered)
-                       '(("c" nil nil) ("c" "Sum" t) ("c" "Summary" nil) ("d" "Too large" nil))))
+                       '(("c" nil nil) ("c" "Sum" t) ("c" "Summary" nil) ("d" "Too large" nil)
+                         ("e" "Partial" t) ("e" "No summary was saved." nil) ("f" nil nil))))
         (agent-shell--list-sessions :state state :cwd "/example" :on-success (lambda (found) (setq sessions found)))
         (should (equal sessions '(((sessionId . "root")))))))))
 
@@ -444,7 +455,20 @@ VALUE is the status or update; ROOT defaults to root."
          ;; A request already answered needs nothing more.
          (setq sent nil)
          (funcall withdraw 2)
-         (should-not sent))))))
+         (should-not sent)
+         ;; A missing id must not match a tool call whose permission was answered.
+         (map-put! state :tool-calls '(("a" (:status . "completed"))))
+         (agent-shell--on-notification
+          :state state
+          :acp-notification '((method . "$/cancel_request") (params)))
+         (should-not sent)
+         ;; Answering again after the withdrawal sends nothing further.
+         (map-put! state :tool-calls '(("b" (:permission-request-id . 1) (:status . "pending"))))
+         (funcall withdraw 1)
+         (should (= (length sent) 1))
+         (agent-shell--send-permission-response
+          :client nil :request-id 1 :cancelled t :state state :tool-call-id "b")
+         (should (= (length sent) 1)))))))
 
 (ert-deftest agent-shell-opencode-retry-and-prompt-note-test ()
   "A scheduled retry shows as waiting, and the prompt tells of a running goal."

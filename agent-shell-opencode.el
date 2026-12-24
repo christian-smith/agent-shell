@@ -320,6 +320,11 @@ Unlike the identifier, this also holds for configurations derived from
         ("initialize" (agent-shell-opencode--negotiate request))
         ((or "session/new" "session/load" "session/resume" "session/fork")
          (agent-shell-opencode--add-directories request))
+        ("session/prompt"
+         ;; Nor that a prompt ended with its retry still scheduled.
+         (unless (agent-shell-status-display--goal-active-p)
+           (agent-shell--put-state state :opencode-retry nil))
+         request)
         (_ request)))))
 
 (defun agent-shell-opencode--negotiate (request)
@@ -642,6 +647,10 @@ OpenCode takes a command steered into a turn for ordinary text."
 Return nil when there is none, leaving a running prompt to the usual
 `session/cancel', which OpenCode ignores otherwise.  Closing a session
 interrupts it and detaches it from the client, so attach it again."
+  ;; OpenCode does not report that an interrupt dropped a scheduled retry.
+  (when (map-elt state :opencode-retry)
+    (agent-shell--put-state state :opencode-retry nil)
+    (agent-shell-status-display--refresh))
   (when (and (not (shell-maker-busy))
              (not (agent-shell--active-requests-p state))
              (or (agent-shell-status-display--goal-active-p)
@@ -660,6 +669,7 @@ interrupts it and detaches it from the client, so attach it again."
        (lambda (_)
          (with-current-buffer buffer
            (agent-shell--put-state state :opencode-worked-at nil)
+           (agent-shell--put-state state :opencode-retry nil)
            ;; Their updates stop with the old attachment.
            (dolist (entry (map-elt (agent-shell-opencode--children state) :children))
              (when (memq (map-elt (cdr entry) :status) '(created running))
@@ -1037,11 +1047,19 @@ Sessions open in a shell are not offered."
                 (choice (if choices (completing-read "Delete session: " choices nil t)
                           (user-error "No saved sessions to delete"))))
            (when (yes-or-no-p (format "Permanently delete %s? " choice))
-             (acp-send-request
-              :client (map-elt state :client) :buffer buffer
-              :request (acp-make-session-delete-request :session-id (cdr (assoc choice choices)))
-              :on-success (lambda (_) (message "Deleted %s" choice))
-              :on-failure fail))))))))
+             (let ((id (cdr (assoc choice choices))))
+               ;; The list was taken before the confirmation.
+               (when (seq-some (lambda (shell)
+                                 (equal id (map-nested-elt
+                                            (buffer-local-value 'agent-shell--state shell)
+                                            '(:session :id))))
+                               (agent-shell-buffers))
+                 (user-error "That session is open in a shell"))
+               (acp-send-request
+                :client (map-elt state :client) :buffer buffer
+                :request (acp-make-session-delete-request :session-id id)
+                :on-success (lambda (_) (message "Deleted %s" choice))
+                :on-failure fail)))))))))
 
 ;;;###autoload
 (defun agent-shell-opencode-login ()
