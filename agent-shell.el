@@ -1748,6 +1748,7 @@ through to `acp-make-client')."
         (cons :stream-render-timer nil)
         (cons :sleep-token nil)
         (cons :status-display-failed nil)
+        (cons :goal nil)
         (cons :status-display-subscription nil)
         (cons :completion-followers nil)
         (cons :active-requests nil)
@@ -11117,7 +11118,9 @@ For example, a broken image renderer must not prevent the next prompt."
                        (agent-shell--emit-event
                         :event 'turn-complete
                         :data data)
-                       (agent-shell--start-idle-timer :event 'turn-complete :data data))
+                       ;; A goal works on past the turn that set it.
+                       (unless (agent-shell-status-display--goal-active-p)
+                         (agent-shell--start-idle-timer :event 'turn-complete :data data)))
                      ;; Update viewport header (longer busy)
                      (when-let* ((viewport-buffer (agent-shell-viewport--buffer
                                                    :shell-buffer shell-buffer

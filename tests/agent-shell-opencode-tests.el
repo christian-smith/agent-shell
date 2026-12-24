@@ -78,6 +78,79 @@
           (should (equal notices (list (concat source " (Research): context compaction completed")
                                        (concat source ": scheduled retry 2 at 12:00Z")))))))))
 
+(defun agent-shell-opencode-tests--call-with-goal-shell (body)
+  "Call BODY in an idle shell on session root with a live agent process.
+BODY receives a function reporting a session's goal and the process."
+  (with-temp-buffer
+    (setq major-mode 'agent-shell-mode)
+    (let* ((agent-shell--state (agent-shell--make-state
+                                :buffer (current-buffer)
+                                :agent-config (agent-shell-opencode-make-agent-config)))
+           (process (start-process "fake-opencode" nil "cat"))
+           (shell-maker--config (make-shell-maker-config :name "agent"))
+           (shell-maker--busy nil))
+      (set-process-query-on-exit-flag process nil)
+      (map-put! agent-shell--state :init-finished t)
+      (map-put! agent-shell--state :client
+                (list (cons :process process)))
+      (map-put! (map-elt agent-shell--state :session) :id "root")
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell-status-display--being-read-p) #'ignore))
+            (funcall body
+                     (lambda (session-id value)
+                       (should-not
+                        (agent-shell-opencode--observe-notification
+                         `((:state . ,agent-shell--state)
+                           (:acp-notification
+                            (method . "session/update")
+                            (params (sessionId . ,session-id)
+                                    (update (sessionUpdate . "session_info_update")
+                                            (_meta (opencode/goal . ,value)))))))))
+                     process))
+        (when (process-live-p process) (delete-process process))))))
+
+(ert-deftest agent-shell-opencode-goal-counts-as-active-test ()
+  "A goal keeps the shell active between turns until OpenCode ends it."
+  (dolist (end '((((status . "paused") (reason . "Out of rounds")) . " [goal paused]")
+                 (((status . "complete")))
+                 (nil)))
+    (agent-shell-opencode-tests--call-with-goal-shell
+     (lambda (report process)
+       (let ((label (lambda ()
+                      (let ((name (agent-shell-status-display--name)))
+                        (when (string-match " \\[goal.*\\'" name) (match-string 0 name)))))
+             idle)
+         (cl-letf (((symbol-function 'agent-shell--start-idle-timer)
+                    (lambda (&rest args) (push (plist-get args :event) idle))))
+           ;; A shell started before the slot existed gains it.
+           (setq agent-shell--state (assq-delete-all :goal agent-shell--state))
+           (funcall report "other" '((status . "active")))
+           (should (eq (agent-shell-status-display--status) 'seen))
+           (should-not (funcall label))
+           (funcall report "root" '((status . "active") (objective . "Ship 100%") (rounds . 0)))
+           (should (eq (agent-shell-status-display--status) 'active))
+           (should (equal (substring-no-properties (funcall label)) " [goal]"))
+           (should (string-search "Ship 100%" (get-text-property 1 'help-echo (funcall label))))
+           ;; Metadata without a goal leaves it alone.
+           (agent-shell-opencode--observe-notification
+            `((:state . ,agent-shell--state)
+              (:acp-notification
+               (method . "session/update")
+               (params (sessionId . "root")
+                       (update (sessionUpdate . "session_info_update") (title . "Goal"))))))
+           (should (eq (agent-shell-status-display--status) 'active))
+           (should-not idle)
+           (funcall report "root" (car end))
+           (should (eq (agent-shell-status-display--status) 'ready))
+           (should (equal (when-let* ((text (funcall label))) (substring-no-properties text))
+                          (cdr end)))
+           (should (equal idle '(turn-complete)))
+           ;; A dead agent cannot report the end of its goal.
+           (funcall report "root" '((status . "active")))
+           (delete-process process)
+           (should-not (agent-shell-status-display--goal-active-p))
+           (should-not (funcall label))))))))
+
 (ert-deftest agent-shell-opencode-child-capability-test ()
   "Both profiles request the dedicated stream without losing ACP capabilities."
   (dolist (config (list (agent-shell-opencode-make-agent-config)

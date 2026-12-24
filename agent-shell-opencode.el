@@ -47,6 +47,7 @@
 (declare-function agent-shell--prompt-input "agent-shell")
 (declare-function agent-shell--state "agent-shell")
 (declare-function agent-shell--save-tool-call "agent-shell")
+(declare-function agent-shell-status-display--set-goal "agent-shell-status-display")
 
 (defvar agent-shell-outgoing-request-decorator-functions)
 
@@ -284,8 +285,35 @@ conversation.  Leave ordinary session updates to the shell."
       (progn
         (agent-shell-opencode--observe-child event)
         t)
+    (agent-shell-opencode--observe-goal event)
     (agent-shell-opencode--observe-status event)
     nil))
+
+(defun agent-shell-opencode--make-goal (goal)
+  "Convert OpenCode's GOAL object to the shell's goal alist, or nil."
+  (when (consp goal)
+    (list (cons :status (map-elt goal 'status))
+          (cons :objective (map-elt goal 'objective))
+          (cons :reason (map-elt goal 'reason)))))
+
+(defun agent-shell-opencode--observe-goal (event)
+  "Record the goal carried by a session information update in EVENT.
+OpenCode sends it whenever the goal changes, including each round it
+starts by itself: status \"active\" while it keeps working, then
+\"paused\" or \"complete\", or null once cleared.
+
+It is not sent when a session is loaded.  Do not read it through
+`opencode api' instead: that reaches another server than the one
+`opencode acp' runs, and a server pauses goals started by others."
+  (let ((params (map-nested-elt event '(:acp-notification params)))
+        (buffer (map-nested-elt event '(:state :buffer))))
+    (when-let* (((equal (map-nested-elt params '(update sessionUpdate)) "session_info_update"))
+                (goal (assq 'opencode/goal (map-nested-elt params '(update _meta))))
+                ((buffer-live-p buffer)))
+      (with-current-buffer buffer
+        (agent-shell-status-display--set-goal
+         (map-elt params 'sessionId)
+         (agent-shell-opencode--make-goal (cdr goal)))))))
 
 (defun agent-shell-opencode--observe-status (event)
   "Report retry and compaction markers in EVENT without provider errors."
