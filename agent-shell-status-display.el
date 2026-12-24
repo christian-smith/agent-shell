@@ -157,15 +157,13 @@ The agent then works between turns too."
 
 (defun agent-shell-status-display--set-goal (session-id goal)
   "Record GOAL, as reported by the agent for SESSION-ID.
-GOAL is an alist of :status, :objective and :reason, or nil once cleared.
+GOAL is an alist of :status, :objective, :reason, :round and :max-rounds,
+or nil once cleared.
 A goal ending outside a turn counts as a turn ending."
   (when (equal session-id (map-nested-elt agent-shell--state '(:session :id)))
     (let ((was-active (agent-shell-status-display--goal-active-p)))
       (agent-shell--put-state agent-shell--state :goal
-                              (list (cons :session-id session-id)
-                                    (cons :status (map-elt goal :status))
-                                    (cons :objective (map-elt goal :objective))
-                                    (cons :reason (map-elt goal :reason))))
+                              (cons (cons :session-id session-id) goal))
       (let ((active (agent-shell-status-display--goal-active-p)))
         (cond
          ((and active (not was-active))
@@ -174,8 +172,12 @@ A goal ending outside a turn counts as a turn ending."
          ((and was-active (not active) (not (shell-maker-busy)))
           (agent-shell-status-display--mark-unread)
           (agent-shell--start-idle-timer :event 'turn-complete))))
-      (agent-shell-status-display--note-status (agent-shell-status-display--status))
-      (force-mode-line-update))))
+      (agent-shell-status-display--refresh))))
+
+(defun agent-shell-status-display--refresh ()
+  "Note this shell's current state, which hidden shells do not redisplay."
+  (agent-shell-status-display--note-status (agent-shell-status-display--status))
+  (force-mode-line-update))
 
 (defun agent-shell-status-display--goal-label ()
   "Return the mode-line label of an unfinished goal, or nil.
@@ -188,6 +190,9 @@ For example, \" [goal]\" while active and \" [goal paused]\" once paused."
                   (format " [goal %s]" (replace-regexp-in-string "%" "%%" status t t)))
                 'help-echo (string-join
                             (delq nil (list (concat "Goal " status)
+                                            (when-let* ((round (map-elt goal :round))
+                                                        (max (map-elt goal :max-rounds)))
+                                              (format "Round %s of %s" round max))
                                             (map-elt goal :objective)
                                             (map-elt goal :reason)))
                             "\n"))))

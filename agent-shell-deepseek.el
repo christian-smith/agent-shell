@@ -37,6 +37,9 @@
 (autoload 'agent-shell-opencode--observe-notification "agent-shell-opencode")
 (autoload 'agent-shell-opencode--api-command "agent-shell-opencode")
 (autoload 'agent-shell-opencode--set-session-name "agent-shell-opencode")
+(autoload 'agent-shell-opencode--handle-busy-prompt "agent-shell-opencode")
+(autoload 'agent-shell-opencode--background-work "agent-shell-opencode")
+(autoload 'agent-shell-opencode--interrupt "agent-shell-opencode")
 (declare-function agent-shell--make-acp-client "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
 
@@ -128,6 +131,9 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :session-name-handler (when (agent-shell-opencode--api-command agent-shell-deepseek-acp-command)
                            #'agent-shell-opencode--set-session-name)
    :notification-handler #'agent-shell-opencode--observe-notification
+   :busy-prompt-handler #'agent-shell-opencode--handle-busy-prompt
+   :background-work-function #'agent-shell-opencode--background-work
+   :interrupt-function #'agent-shell-opencode--interrupt
    :mode-line-name "DeepSeek"
    :buffer-name "DeepSeek"
    :shell-prompt "DeepSeek> "

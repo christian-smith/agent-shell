@@ -172,13 +172,16 @@ BODY receives a function reporting a session's goal and the process."
         (should (eq (map-nested-elt capabilities '(_meta opencode/child-session-updates)) t))
         (should (eq (map-nested-elt capabilities '(fs readTextFile)) t))
         (should (equal (json-serialize (map-elt capabilities 'elicitation)) "{\"form\":{}}"))
-        (should-not (map-nested-elt capabilities '(session compaction)))
+        (should (equal (json-serialize (map-elt capabilities 'session)) "{\"compaction\":{}}"))
         (should (map-elt decorated :test-decoration))
         (should (equal request original))
         (let ((prompt (acp-make-session-prompt-request :session-id "root" :prompt [])))
           (should (eq prompt (agent-shell-opencode--decorate-request
                               `((:state . ,agent-shell--state) (:acp-request . ,prompt))))))
-        (map-put! agent-shell--state :agent-config '((:identifier . other)))
+        ;; A configuration derived under another identifier still qualifies.
+        (map-put! config :identifier 'opencode-remote)
+        (should (agent-shell-opencode--shell-p agent-shell--state))
+        (map-put! agent-shell--state :agent-config '((:identifier . opencode)))
         (should (eq request (agent-shell-opencode--decorate-request
                              `((:state . ,agent-shell--state) (:acp-request . ,request)))))))))
 
@@ -193,6 +196,209 @@ VALUE is the status or update; ROOT defaults to root."
              (depth . 1) (title . "Explore sources")
              (type . ,type)
              ,(cons (if (equal type "status") 'status 'update) value)))))
+
+(ert-deftest agent-shell-opencode-additional-directories-test ()
+  "Configured directories go with every request that opens a session."
+  (with-temp-buffer
+    (let* ((state (agent-shell--make-state :buffer (current-buffer)
+                                           :agent-config (agent-shell-opencode-make-agent-config)))
+           (request (acp-make-session-new-request :cwd "/example"))
+           (decorate (lambda () (agent-shell-opencode--decorate-request
+                                 `((:state . ,state) (:acp-request . ,request))))))
+      (should (eq request (funcall decorate)))
+      (let ((agent-shell-opencode-additional-directories '("/example/shared/" "/ssh:host:/data")))
+        (should (equal (map-nested-elt (funcall decorate) '(:params additionalDirectories))
+                       ["/example/shared" "/data"]))
+        (should-not (map-nested-elt request '(:params additionalDirectories)))))))
+
+(ert-deftest agent-shell-opencode-goal-paused-by-another-process-test ()
+  "A goal stops showing as active once another process must have paused it."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let* ((shell (current-buffer))
+            (state agent-shell--state)
+            (status (lambda () (map-nested-elt state '(:goal :status))))
+            (announce
+             (lambda (from)
+               (agent-shell-opencode--observe-process
+                `((:state . ,from)
+                  (:acp-notification
+                   (method . "session/update")
+                   (params (update (sessionUpdate . "available_commands_update"))))))))
+            other)
+       (map-put! (map-elt state :client) :process (map-nested-elt state '(:client :process)))
+       (with-temp-buffer
+         (setq other (agent-shell--make-state :buffer (current-buffer)
+                                              :agent-config (copy-alist (map-elt state :agent-config))))
+         (map-put! other :client (list (cons :process nil)))
+         (setq-local agent-shell--state other)
+         (cl-letf (((symbol-function 'agent-shell-buffers)
+                    (lambda (&rest _) (list shell (current-buffer))))
+                   ((symbol-function 'message) #'ignore)
+                   ((symbol-function 'agent-shell--start-idle-timer) #'ignore))
+           (funcall announce state)
+           (with-current-buffer shell (funcall report "root" '((status . "active"))))
+           ;; The same process reporting commands again changes nothing.
+           (funcall announce state)
+           (should (equal (funcall status) "active"))
+           ;; Another agent's process has another database.
+           (map-put! (map-elt other :agent-config) :identifier 'opencode-remote)
+           (funcall announce other)
+           (should (equal (funcall status) "active"))
+           (map-put! (map-elt other :agent-config) :identifier 'opencode)
+           (map-put! other :client (list (cons :process nil)))
+           (funcall announce other)
+           (should (equal (funcall status) "paused"))
+           ;; Processes this Emacs did not start show only as silence.
+           (with-current-buffer shell
+             (funcall report "root" '((status . "active")))
+             (agent-shell--put-state state :opencode-watched-at (float-time))
+             (agent-shell--put-state state :opencode-heard-at (- (float-time) 1700))
+             (agent-shell-opencode--recheck state)
+             (should (equal (funcall status) "active"))
+             (agent-shell--put-state state :opencode-heard-at (- (float-time) 1900))
+             (agent-shell--put-state state :tool-calls '(("t" (:status . "in_progress"))))
+             (agent-shell-opencode--recheck state)
+             (should (equal (funcall status) "active"))
+             (agent-shell--put-state state :tool-calls nil)
+             (agent-shell-opencode--recheck state)
+             (should (equal (funcall status) "paused")))))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-work-outside-a-prompt-test ()
+  "Output and children outside a prompt show as waiting until they end."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let* ((state agent-shell--state)
+            (update (lambda (kind)
+                      (agent-shell-opencode--observe-notification
+                       `((:state . ,state)
+                         (:acp-notification
+                          (method . "session/update")
+                          (params (sessionId . "root") (update (sessionUpdate . ,kind))))))))
+            (child (lambda (status)
+                     (agent-shell-opencode--observe-notification
+                      (agent-shell-opencode-tests--child-event state "child" "status" status)))))
+       (funcall update "usage_update")
+       (should (eq (agent-shell-status-display--status) 'seen))
+       ;; A prompt owns its output.
+       (map-put! state :active-requests '(((:method . "session/prompt"))))
+       (funcall update "agent_message_chunk")
+       (map-put! state :active-requests nil)
+       (should (eq (agent-shell-status-display--status) 'seen))
+       (funcall update "agent_message_chunk")
+       (should (eq (agent-shell-status-display--status) 'waiting))
+       (map-put! state :opencode-worked-at (- (float-time) 60))
+       (map-put! state :tool-calls '(("t" (:status . "in_progress"))))
+       (should (eq (agent-shell-status-display--status) 'waiting))
+       (map-put! state :tool-calls nil)
+       (agent-shell-opencode--recheck state)
+       (should (eq (agent-shell-status-display--status) 'ready))
+       (funcall child "running")
+       (should (equal (agent-shell-opencode--background-work state nil) '("Explore sources")))
+       (should-not (agent-shell-opencode--background-work state t))
+       (funcall child "completed")
+       (should (eq (agent-shell-status-display--status) 'ready))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-interrupt-between-turns-test ()
+  "Interrupting outside a prompt closes and reattaches the session."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let ((state agent-shell--state) (agent-shell-confirm-interrupt nil) sent cancelled)
+       (cl-letf (((symbol-function 'acp-send-request) (lambda (&rest args) (push args sent)))
+                 ((symbol-function 'acp-send-notification) (lambda (&rest _) (setq cancelled t)))
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                 ((symbol-function 'message) #'ignore))
+         ;; An idle session is left alone: OpenCode deletes an unused one on close.
+         (agent-shell-interrupt)
+         (should cancelled)
+         (should-not sent)
+         (setq cancelled nil)
+         (funcall report "root" '((status . "active")))
+         (agent-shell-interrupt)
+         (should-not cancelled)
+         (should (equal (map-nested-elt (plist-get (car sent) :request) '(:method)) "session/close"))
+         (funcall (plist-get (car sent) :on-success) nil)
+         (should (equal (map-nested-elt state '(:goal :status)) "paused"))
+         (should (equal (map-nested-elt (plist-get (car sent) :request) '(:method)) "session/resume"))
+         (should (equal (map-nested-elt (plist-get (car sent) :request) '(:params sessionId)) "root"))
+         ;; A running prompt is cancelled as usual.
+         (funcall report "root" '((status . "active")))
+         (setq sent nil)
+         (let ((shell-maker--busy t)) (agent-shell-interrupt))
+         (should cancelled)
+         (should-not sent))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-commands-wait-for-the-turn-test ()
+  "Commands are queued under their own name instead of steered as text."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let ((state agent-shell--state) sent submitted)
+       (map-put! state :supports-steering t)
+       (map-put! state :available-commands
+                 '(((name . "goal")) ((name . "compact")) ((name . "review-skill"))))
+       (cl-letf (((symbol-function 'acp-send-request) (lambda (&rest args) (push args sent)))
+                 ((symbol-function 'shell-maker-busy) (lambda (&rest _) t))
+                 ((symbol-function 'message) #'ignore)
+                 ((symbol-function 'agent-shell--insert-to-shell-buffer)
+                  (lambda (&rest args) (push (plist-get args :text) submitted))))
+         (agent-shell--prompt-queue-enqueue :prompt "first")
+         (should (agent-shell--prompt-queue-handle-busy "/Goal Ship /it"))
+         (agent-shell--prompt-queue-enqueue :prompt "last")
+         (should-not sent)
+         (should (equal (map-elt state :pending-prompts) '("first" "/goal Ship /it" "last")))
+         ;; OpenCode attaches skills to steered input, so these go at once.
+         (should (agent-shell--prompt-queue-handle-busy "/review-skill now"))
+         (should (agent-shell--prompt-queue-handle-busy "/etc/hosts is wrong"))
+         (should (= (length sent) 2))
+         (dotimes (_ 3) (agent-shell--prompt-queue-process-next))
+         (should (equal (nreverse submitted) '("first" "/goal Ship /it" "last"))))))))
+
+(ert-deftest agent-shell-opencode-goal-command-test ()
+  "The goal command submits /goal and explains OpenCode's length limit."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let (submitted)
+       (map-put! agent-shell--state :available-commands '(((name . "goal"))))
+       (cl-letf (((symbol-function 'agent-shell-shell-buffer) (lambda (&rest _) (current-buffer)))
+                 ((symbol-function 'agent-shell-initialized-p) #'always)
+                 ((symbol-function 'agent-shell--prompt-input) #'ignore)
+                 ((symbol-function 'agent-shell-insert)
+                  (lambda (&rest args) (push (plist-get args :text) submitted))))
+         (agent-shell-opencode-goal "Ship it")
+         (agent-shell-opencode-goal "pause")
+         (should-error (agent-shell-opencode-goal (make-string 4001 ?x)) :type 'user-error)
+         (should (equal submitted '("/goal pause" "/goal Ship it"))))))))
+
+(ert-deftest agent-shell-opencode-compaction-and-session-list-test ()
+  "Compactions share one fragment, and subagent sessions are not offered."
+  (with-temp-buffer
+    (let ((state (agent-shell--make-state :buffer (current-buffer))) rendered sessions)
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args)
+                   (push (list (plist-get args :block-id) (plist-get args :body) (plist-get args :append))
+                         rendered)))
+                ((symbol-function 'agent-shell--send-request)
+                 (lambda (&rest args)
+                   (funcall (plist-get args :on-success)
+                            '((sessions . [((sessionId . "child")
+                                            (_meta (opencode/child-session (id . "child"))))
+                                           ((sessionId . "root"))]))))))
+        (dolist (update '(((sessionUpdate . "compaction_update") (compactionId . "c") (status . "in_progress"))
+                          ((sessionUpdate . "compaction_summary_chunk") (compactionId . "c")
+                           (content (type . "text") (text . "Sum")))
+                          ((sessionUpdate . "compaction_update") (compactionId . "c") (status . "completed")
+                           (summary . [((type . "text") (text . "Summary"))]))
+                          ((sessionUpdate . "compaction_update") (compactionId . "d") (status . "failed")
+                           (summary . nil) (error . "Too large"))))
+          (agent-shell--on-notification
+           :state state :acp-notification `((method . "session/update") (params (update . ,update)))))
+        (should (equal (nreverse rendered)
+                       '(("c" nil nil) ("c" "Sum" t) ("c" "Summary" nil) ("d" "Too large" nil))))
+        (agent-shell--list-sessions :state state :cwd "/example" :on-success (lambda (found) (setq sessions found)))
+        (should (equal sessions '(((sessionId . "root")))))))))
 
 (ert-deftest agent-shell-opencode-child-notifications-and-views-test ()
   "Dedicated child text and lifecycle never enter the parent conversation."
@@ -214,6 +420,7 @@ VALUE is the status or update; ROOT defaults to root."
                      (lambda (&rest args) (setq callback (plist-get args :on-notification))))
                     ((symbol-function 'agent-shell--on-notification)
                      (lambda (&rest args) (push args core-updates)))
+                    ((symbol-function 'agent-shell-status-display--refresh) #'ignore)
                     ((symbol-function 'pop-to-buffer) #'ignore))
             (agent-shell--subscribe-to-client-events :state state)
             (dolist (status '("created" "running"))
@@ -279,9 +486,10 @@ VALUE is the status or update; ROOT defaults to root."
            (agent-shell-opencode--history-limit 64))
       (map-put! state :session '((:id . "root")))
       (map-put! other :session '((:id . "root")))
-      (dolist (id '("first" "second" "third"))
-        (agent-shell-opencode--observe-notification
-         (agent-shell-opencode-tests--child-event state id "status" "running")))
+      (cl-letf (((symbol-function 'agent-shell-status-display--refresh) #'ignore))
+        (dolist (id '("first" "second" "third"))
+          (agent-shell-opencode--observe-notification
+           (agent-shell-opencode-tests--child-event state id "status" "running"))))
       (should (equal (map-keys (map-elt (agent-shell-opencode--children state) :children))
                      '("third" "second")))
       (agent-shell-opencode--observe-notification
@@ -409,7 +617,7 @@ VALUE is the status or update; ROOT defaults to root."
                 ((symbol-function 'process-exit-status) (lambda (_) 0)))
         (agent-shell-rename-session title)
         (should (equal profile "/example/profile"))
-        (should (equal (butlast argv) '("/profiles/opencode-private" "api" "session.update"
+        (should (equal (butlast argv) '("/profiles/opencode-private" "api" "session.update" "--standalone"
                                         "--param" "sessionID=ses_active" "--data")))
         (should (equal (gethash "title" (json-parse-string (car (last argv)))) title))
         (should (equal original (buffer-name)))

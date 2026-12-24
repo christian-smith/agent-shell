@@ -1049,6 +1049,7 @@ this to `fixed' buffer-locally, so its name sticks."
                                               busy-prompt-handler
                                               session-name-handler
                                               background-work-function
+                                              interrupt-function
                                               notice-filter-function
                                               icon-name
                                               install-instructions
@@ -1118,6 +1119,9 @@ Keyword arguments:
 - BACKGROUND-WORK-FUNCTION: Optional function called with the shell
   state and whether a prompt is running.  Return descriptions of work
   the agent still does, for the mode line, or nil.
+- INTERRUPT-FUNCTION: Optional function called with the shell state when
+  the user interrupts.  Return non-nil when handled, or nil to send the
+  usual `session/cancel'.  For agents whose work outlives a prompt.
 - NOTICE-FILTER-FUNCTION: Optional function called with each notice
   line from this agent.  Return the text to show, or nil to drop it.
   Runs before `agent-shell-notice-filter-function'.
@@ -1154,6 +1158,7 @@ Returns an alist with all specified values."
     (:busy-prompt-handler . ,busy-prompt-handler)              ;; function
     (:session-name-handler . ,session-name-handler)            ;; function
     (:background-work-function . ,background-work-function)    ;; function
+    (:interrupt-function . ,interrupt-function)                ;; function
     (:notice-filter-function . ,notice-filter-function)        ;; function
     (:icon-name . ,icon-name)
     (:install-instructions . ,install-instructions)
@@ -3348,11 +3353,15 @@ See also `agent-shell-confirm-interrupt'."
            ;; agent keeps waiting for one that is never coming.
            (agent-shell-elicitation--cancel-pending :state (agent-shell--state))
            ;; Then send the cancel notification
-           (acp-send-notification
-            :client (map-elt (agent-shell--state) :client)
-            :notification (acp-make-session-cancel-notification
-                           :session-id (map-nested-elt (agent-shell--state) '(:session :id))
-                           :reason "User cancelled"))))
+           (unless (when-let* ((function (map-nested-elt (agent-shell--state)
+                                                         '(:agent-config :interrupt-function)))
+                               ((functionp function)))
+                     (funcall function (agent-shell--state)))
+             (acp-send-notification
+              :client (map-elt (agent-shell--state) :client)
+              :notification (acp-make-session-cancel-notification
+                             :session-id (map-nested-elt (agent-shell--state) '(:session :id))
+                             :reason "User cancelled")))))
         (t
          ;; No session id means the agent is still bootstrapping, so there
          ;; is no turn to cancel.  Refuse exactly as `agent-shell-submit'
@@ -3786,6 +3795,35 @@ members render under (see `agent-shell--activity-group-namespace')."
     (agent-shell--put-state state :activity-group-namespace
                             (map-elt state :request-count)))
   (agent-shell--activity-group-latest-id state))
+
+(defun agent-shell--render-compaction (state update)
+  "Render the compaction UPDATE in STATE's shell, one fragment per compaction.
+For example, an UPDATE completing a compaction, whose body becomes the
+summary that replaced the earlier conversation:
+
+  ((sessionUpdate . \"compaction_update\") (compactionId . \"msg_1\")
+   (status . \"completed\") (summary . [((type . \"text\") (text . \"...\"))]))
+
+See https://agentclientprotocol.com/rfds/session-compaction."
+  (let* ((chunk (equal (map-elt update 'sessionUpdate) "compaction_summary_chunk"))
+         (summary (map-elt update 'summary))
+         (body (cond
+                (chunk (map-nested-elt update '(content text)))
+                ((stringp (map-elt update 'error)) (map-elt update 'error))
+                ((and summary (or (consp summary) (vectorp summary)))
+                 (mapconcat (lambda (block) (or (map-elt block 'text) "")) summary "")))))
+    (agent-shell--update-fragment
+     :state state
+     ;; A compaction can start in one turn and end in another.
+     :namespace-id "compaction"
+     :block-id (map-elt update 'compactionId)
+     :label-left (propertize "Context compaction" 'font-lock-face 'agent-shell-section-heading)
+     :label-right (propertize (string-replace "_" " " (if chunk "in_progress"
+                                                        (or (map-elt update 'status) "")))
+                              'font-lock-face 'agent-shell-secondary)
+     :body body
+     :append chunk
+     :above-last-prompt (not (agent-shell--active-requests-p state)))))
 
 (defun agent-shell--put-state (state key value)
   "Set KEY to VALUE in STATE, adding the slot if STATE lacks it.
@@ -4775,6 +4813,10 @@ Clears STATE's `:expanded-activity-group'."
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
            ;; Note: This is session-level state, no need to set :last-entry-type
            nil)
+          ((member (map-nested-elt acp-notification '(params update sessionUpdate))
+                   '("compaction_update" "compaction_summary_chunk"))
+           (agent-shell--render-compaction state (map-nested-elt acp-notification '(params update)))
+           (map-put! state :last-entry-type "compaction_update"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "session_push_end")
            ;; Before the turn ends, or a queued prompt dispatched by
            ;; `on-finished' takes over the pending chunk's namespace.
@@ -10201,7 +10243,10 @@ message when a request fails or the agent repeats a cursor."
    :on-success
    (lambda (acp-response)
      (let ((all-sessions (append sessions
-                                 (append (or (map-elt acp-response 'sessions) '()) nil)))
+                                 ;; OpenCode lists its subagents' sessions too.
+                                 (seq-remove (lambda (acp-session)
+                                               (map-nested-elt acp-session '(_meta opencode/child-session)))
+                                             (append (or (map-elt acp-response 'sessions) '()) nil))))
            (next-cursor (map-elt acp-response 'nextCursor)))
        (cond
         ((or (not next-cursor)
