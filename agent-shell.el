@@ -1718,6 +1718,7 @@ through to `acp-make-client')."
         (cons :last-agent-message-id nil)
         (cons :chunked-group-count 0)
         (cons :activity-group-count 0)
+        (cons :activity-group-namespace nil)
         (cons :activity-thoughts nil)
         (cons :expanded-activity-group nil)
         (cons :activity-group-expansion-deadlines nil)
@@ -3775,12 +3776,35 @@ Advances STATE's `:activity-group-count' unless `:last-entry-type' keeps
 the run open (see `agent-shell--activity-group-run-entry-types'),
 mirroring the `:chunked-group-count' pattern used for message/thought
 chunks.  Shared by tool-call and thought rendering so both land in the
-same group."
+same group.  A new run also records the fragment namespace all of its
+members render under (see `agent-shell--activity-group-namespace')."
   (unless (member (map-elt state :last-entry-type)
                   agent-shell--activity-group-run-entry-types)
-    (map-put! state :activity-group-count
-              (1+ (or (map-elt state :activity-group-count) 0))))
+    (agent-shell--put-state state :activity-group-count
+                            (1+ (or (map-elt state :activity-group-count) 0)))
+    (agent-shell--put-state state :activity-group-namespace
+                            (map-elt state :request-count)))
   (agent-shell--activity-group-latest-id state))
+
+(defun agent-shell--put-state (state key value)
+  "Set KEY to VALUE in STATE, adding the slot if STATE lacks it.
+A shell started before KEY was introduced has no slot for it, and
+`map-put!' cannot add one in place."
+  (if-let* ((entry (assq key state)))
+      (setcdr entry value)
+    (nconc state (list (cons key value)))))
+
+(defun agent-shell--activity-group-namespace (state &optional tool-call-id)
+  "Return the fragment namespace of STATE's current activity run.
+
+With TOOL-CALL-ID, return the namespace of the group that tool call
+belongs to.  The request count changes with every prompt, so a group
+keeps the one it started under and its later members and updates still
+find it."
+  (or (if tool-call-id
+          (map-nested-elt state (list :tool-calls tool-call-id :namespace-id))
+        (map-elt state :activity-group-namespace))
+      (map-elt state :request-count)))
 
 (defun agent-shell--activity-group-latest-id (state)
   "Return the id of the most recently started activity group in STATE.
@@ -3802,7 +3826,10 @@ group.  The run counter is shared with thoughts via
 `agent-shell--activity-group-current-id'."
   (or (map-nested-elt state `(:tool-calls ,tool-call-id :group-id))
       (let ((group-id (agent-shell--activity-group-current-id state)))
-        (agent-shell--save-tool-call state tool-call-id (list (cons :group-id group-id)))
+        (agent-shell--save-tool-call
+         state tool-call-id
+         (list (cons :group-id group-id)
+               (cons :namespace-id (agent-shell--activity-group-namespace state))))
         group-id)))
 
 (defconst agent-shell--tool-call-status-precedence
@@ -4144,8 +4171,10 @@ Built-in options:
 This is a plain variable rather than a `defcustom' while the header
 style settles; promote it once the rendering choice is worth exposing.")
 
-(defun agent-shell--refresh-activity-group-header (state group-id)
+(defun agent-shell--refresh-activity-group-header (state group-id &optional namespace-id)
   "Relabel GROUP-ID's header in STATE from its tool calls and thoughts.
+NAMESPACE-ID is the fragment namespace the header was rendered under (nil
+for STATE's request count).
 Delegates to `agent-shell-activity-group-header-label-function'.
 No-op while that function has nothing to summarize (an empty group)."
   (when-let* ((label (funcall agent-shell-activity-group-header-label-function
@@ -4153,6 +4182,7 @@ No-op while that function has nothing to summarize (an empty group)."
                                     (cons :group-id group-id)))))
     (agent-shell--update-fragment
      :state state
+     :namespace-id namespace-id
      :block-id group-id
      :label-left label
      :above-last-prompt (not (agent-shell--active-requests-p state)))))
@@ -4199,9 +4229,7 @@ tools while the latest activity group policy is active."
 
 (defun agent-shell--set-activity-group-expansion-deadlines (state deadlines)
   "Set STATE's activity-group expansion DEADLINES."
-  (if-let* ((entry (assq :activity-group-expansion-deadlines state)))
-      (setcdr entry deadlines)
-    (nconc state (list (cons :activity-group-expansion-deadlines deadlines)))))
+  (agent-shell--put-state state :activity-group-expansion-deadlines deadlines))
 
 (defun agent-shell--collapse-activity-group-when-ready (state buffer group)
   "Collapse GROUP in STATE once its minimum visibility time has elapsed.
@@ -4349,9 +4377,11 @@ Clears STATE's `:expanded-activity-group'."
                   (tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
                   (new-tool-call (not (map-nested-elt state (list :tool-calls tool-call-id :group-id))))
                   (group-id (agent-shell--activity-group-id state tool-call-id))
+                  (namespace-id (agent-shell--activity-group-namespace state tool-call-id))
                   (tool-call (map-nested-elt state `(:tool-calls ,tool-call-id))))
              (agent-shell--update-fragment
               :state state
+              :namespace-id namespace-id
               :block-id tool-call-id
               :create-new new-tool-call
               :label-left (map-elt tool-call-labels :status)
@@ -4362,8 +4392,9 @@ Clears STATE's `:expanded-activity-group'."
               :expanded (agent-shell--note-tool-use-expansion
                          state group-id tool-call)
               :above-last-prompt (not (agent-shell--active-requests-p state)))
-             (agent-shell--refresh-activity-group-header state group-id)
-             (agent-shell--sync-activity-group-fold :state state :group-id group-id)
+             (agent-shell--refresh-activity-group-header state group-id namespace-id)
+             (agent-shell--sync-activity-group-fold
+              :state state :group-id group-id :namespace-id namespace-id)
              ;; Display plan as markdown block if present
              (when (map-nested-elt acp-notification '(params update rawInput plan))
                (agent-shell--update-fragment
@@ -4392,21 +4423,17 @@ Clears STATE's `:expanded-activity-group'."
                          content
                          'face 'agent-shell-thought-body
                          'font-lock-face 'agent-shell-thought-body))
-                  ;; Out of turn, key under a dedicated namespace so the
-                  ;; thought forms its own fragment rather than coalescing
-                  ;; into the previous turn's final thought (same request-count
-                  ;; and group-count).  ACP's ContentChunk.messageId is the
-                  ;; spec's intended discriminator here, but it is optional and
-                  ;; only populated by newer agents, so we group by turn
-                  ;; boundary instead.
-                  (namespace-id (unless (agent-shell--active-requests-p state)
-                                  "out-of-turn"))
                   ;; Share the tool-call run counter so a thought lands in
                   ;; the same activity group as the surrounding tool calls.
                   ;; Read before `:last-entry-type' is advanced below;
                   ;; stable across a thought's streamed chunks since
                   ;; "agent_thought_chunk" keeps the run open.
-                  (group-id (agent-shell--activity-group-current-id state)))
+                  (group-id (agent-shell--activity-group-current-id state))
+                  ;; The run's namespace, whether or not a turn is active, so
+                  ;; thoughts and tool calls share one group.  The turn's end
+                  ;; clears `:last-entry-type', which keeps an out of turn
+                  ;; thought from coalescing into the turn's final one.
+                  (namespace-id (agent-shell--activity-group-namespace state)))
              (when new-thought-p
                (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
                (agent-shell--append-transcript
@@ -4447,7 +4474,7 @@ Clears STATE's `:expanded-activity-group'."
                    ;; streams), so relabeling on every chunk repeats an
                    ;; identical update and its buffer scan.
                    (agent-shell--count-group-thought state group-id)
-                   (agent-shell--refresh-activity-group-header state group-id)
+                   (agent-shell--refresh-activity-group-header state group-id namespace-id)
                    (agent-shell--sync-activity-group-fold
                     :state state :group-id group-id :namespace-id namespace-id))
                (agent-shell--update-streamed-fragment
@@ -4568,6 +4595,7 @@ Clears STATE's `:expanded-activity-group'."
                        ((map-elt tool-call :permission-request-id)))
              (agent-shell--update-fragment
               :state state
+              :namespace-id (map-elt tool-call :permission-namespace-id)
               :block-id (format "permission-%s" tool-call-id)
               :body (with-current-buffer (map-elt state :buffer)
                       (agent-shell--make-tool-call-permission-text
@@ -4626,10 +4654,16 @@ Clears STATE's `:expanded-activity-group'."
                                                    :permission-request-id)))
                ;; block-id must be the same as the one used as
                ;; agent-shell--update-fragment param by "session/request_permission".
-               (agent-shell--delete-fragment :state state :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
+               (agent-shell--delete-fragment
+                :state state
+                :namespace-id (map-nested-elt state (list :tool-calls
+                                                          (map-nested-elt acp-notification '(params update toolCallId))
+                                                          :permission-namespace-id))
+                :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
              (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                     (tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
                     (group-id (agent-shell--activity-group-id state tool-call-id))
+                    (namespace-id (agent-shell--activity-group-namespace state tool-call-id))
                     (tool-call (map-nested-elt state `(:tool-calls ,tool-call-id)))
                     (saved-command (map-nested-elt state `(:tool-calls ,tool-call-id :command)))
                     ;; Prepend fenced command to body for Bash-like
@@ -4659,6 +4693,7 @@ Clears STATE's `:expanded-activity-group'."
                                     (agent-shell--format-tool-call-input saved-input)))))
                (agent-shell--update-fragment
                 :state state
+                :namespace-id namespace-id
                 :block-id (map-nested-elt acp-notification '(params update toolCallId))
                 :create-new tool-newly-grouped
                 :label-left (map-elt tool-call-labels :status)
@@ -4681,8 +4716,9 @@ Clears STATE's `:expanded-activity-group'."
                 :expanded (agent-shell--note-tool-use-expansion
                            state group-id tool-call)
                 :above-last-prompt (not (agent-shell--active-requests-p state)))
-               (agent-shell--refresh-activity-group-header state group-id)
-               (agent-shell--sync-activity-group-fold :state state :group-id group-id))
+               (agent-shell--refresh-activity-group-header state group-id namespace-id)
+               (agent-shell--sync-activity-group-fold
+                :state state :group-id group-id :namespace-id namespace-id))
              ;; Only advance the run boundary when this update introduced a new
              ;; tool call (appended at the end).  An in-place update of an
              ;; earlier tool must not erase an intervening entry's boundary.
@@ -4793,6 +4829,7 @@ Clears STATE's `:expanded-activity-group'."
                         (cons :status (map-nested-elt acp-request '(params toolCall status)))
                         (cons :kind (map-nested-elt acp-request '(params toolCall kind)))
                         (cons :permission-request-id (map-elt acp-request 'id))
+                        (cons :permission-namespace-id (map-elt state :request-count))
                         (cons :permission-actions (agent-shell--make-permission-actions
                                                    (map-nested-elt acp-request '(params options)))))
                   (when-let* ((raw-input (map-nested-elt acp-request '(params toolCall rawInput))))
@@ -4832,6 +4869,7 @@ Clears STATE's `:expanded-activity-group'."
              ;; in agent-shell--delete-fragment param.
              (agent-shell--update-fragment
               :state state
+              :namespace-id (map-elt state :request-count)
               :block-id (format "permission-%s" tool-call-id)
               :body (with-current-buffer (map-elt state :buffer)
                       (agent-shell--make-tool-call-permission-text
@@ -4857,6 +4895,9 @@ Clears STATE's `:expanded-activity-group'."
                 :event 'permission-request
                 :data data)
                (agent-shell--start-idle-timer :event 'permission-request :data data))
+             ;; Start a run if none is open.  Otherwise a tool call first
+             ;; seen after this request would join the previous run's group.
+             (agent-shell--activity-group-current-id state)
              (map-put! state :last-entry-type "session/request_permission"))))
         ((equal (map-elt acp-request 'method) "fs/read_text_file")
          (agent-shell--on-fs-read-text-file-request
@@ -6553,8 +6594,10 @@ variable (see makunbound)"))
           (agent-shell--display-buffer shell-buffer))))
     shell-buffer))
 
-(cl-defun agent-shell--delete-fragment (&key state block-id)
-  "Delete fragment with STATE and BLOCK-ID."
+(cl-defun agent-shell--delete-fragment (&key state namespace-id block-id)
+  "Delete fragment with STATE and BLOCK-ID.
+NAMESPACE-ID is the namespace it was rendered under, defaulting to
+STATE's request count."
   (when-let* (((map-elt state :buffer))
               (viewport-buffer (agent-shell-viewport--buffer
                                 :shell-buffer (map-elt state :buffer)
@@ -6564,14 +6607,18 @@ variable (see makunbound)"))
               ((with-current-buffer viewport-buffer
                  (derived-mode-p 'agent-shell-viewport-view-mode))))
     (with-current-buffer viewport-buffer
-      (agent-shell-ui-delete-fragment :namespace-id (map-elt state :request-count) :block-id block-id :no-undo t)))
+      (agent-shell-ui-delete-fragment
+       :namespace-id (or namespace-id (map-elt state :request-count))
+       :block-id block-id :no-undo t)))
   (with-current-buffer (map-elt state :buffer)
     (unless (and (derived-mode-p 'agent-shell-mode)
                  (equal (current-buffer)
                         (map-elt state :buffer)))
       (error "Editing the wrong buffer: %s" (current-buffer)))
     (let ((input-start (agent-shell--prompt-input-start)))
-      (agent-shell-ui-delete-fragment :namespace-id (map-elt state :request-count) :block-id block-id :no-undo t)
+      (agent-shell-ui-delete-fragment
+       :namespace-id (or namespace-id (map-elt state :request-count))
+       :block-id block-id :no-undo t)
       ;; A deletion above the prompt pulled any unsubmitted input up, so the
       ;; undo entries recorded for it point at the shifted text.
       (unless (equal input-start (agent-shell--prompt-input-start))
@@ -11020,6 +11067,8 @@ For example, a broken image renderer must not prevent the next prompt."
                    (agent-shell--separate-transcript-after-agent-message
                     :last-entry-type (map-elt (agent-shell--state) :last-entry-type)
                     :file-path agent-shell--transcript-file)
+                   ;; Work continuing past the turn starts a run of its own.
+                   (map-put! (agent-shell--state) :last-entry-type nil)
                    ;; Tool call details are no longer needed after
                    ;; a session prompt request is finished, unless
                    ;; their updates are still arriving out of turn.
@@ -11104,6 +11153,7 @@ Continue?" (agent-shell--prompt-queue-summary)))
                    (agent-shell--separate-transcript-after-agent-message
                     :last-entry-type (map-elt agent-shell--state :last-entry-type)
                     :file-path agent-shell--transcript-file)
+                   (map-put! agent-shell--state :last-entry-type nil)
                    ;; The turn is over, so tidy up its tool calls and
                    ;; forms just as a successful turn does.
                    (map-put! agent-shell--state :tool-calls
@@ -11938,7 +11988,10 @@ MESSAGE-TEXT: Optional message to display after sending the response."
     ;; Hide permission after sending response.
     ;; block-id must be the same as the one used as
     ;; agent-shell--update-fragment param by "session/request_permission".
-    (agent-shell--delete-fragment :state state :block-id (format "permission-%s" tool-call-id))
+    (agent-shell--delete-fragment
+     :state state
+     :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
+     :block-id (format "permission-%s" tool-call-id))
     ;; Note: Tool call data is no longer deleted here intentionally.
     ;; Subsequent tool_call_update notifications still need the data.
     ;; It gets cleared at end of turn once its group finishes.

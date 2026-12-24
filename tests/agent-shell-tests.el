@@ -9357,6 +9357,169 @@ group-id helper alone."
       (should (equal "activity-1" (map-nested-elt state '(:tool-calls "A" :group-id))))
       (should (equal "activity-2" (map-nested-elt state '(:tool-calls "B" :group-id)))))))
 
+(defun agent-shell-tests--activity-blocks ()
+  "Return rendered groups and members as (QUALIFIED-ID . GROUP-ID) in order."
+  (let ((position (point-min))
+        blocks)
+    (while (< position (point-max))
+      (when-let* ((state (get-text-property position 'agent-shell-ui-state))
+                  ((or (map-elt state :group-id) (eq (map-elt state :kind) 'group)))
+                  (block (cons (map-elt state :qualified-id) (map-elt state :group-id)))
+                  ((not (equal block (car blocks)))))
+        (push block blocks))
+      (setq position (next-single-property-change
+                      position 'agent-shell-ui-state nil (point-max))))
+    (nreverse blocks)))
+
+(defun agent-shell-tests--call-with-activity-shell (body)
+  "Call BODY in a shell rendering activity, with functions to drive it.
+BODY receives NOTIFY, taking a session update kind, an id or text and a
+status, and END-TURN, which answers the pending prompt."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (let ((agent-shell--stream-render-interval nil)
+           (agent-shell-activity-group-expand-by-default 'latest)
+           (agent-shell-show-busy-indicator nil)
+           (agent-shell-show-usage-at-turn-end nil)
+           (agent-shell--transcript-file nil)
+           on-success)
+       (map-put! agent-shell--state :request-count 3)
+       (map-put! agent-shell--state :agent-config '((:mode-line-name . "Agent")))
+       (cl-letf (((symbol-function 'agent-shell--send-request)
+                  (lambda (&rest args) (setq on-success (plist-get args :on-success))))
+                 ((symbol-function 'agent-shell--finish-output) #'ignore)
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore))
+         (agent-shell--send-command :prompt "/goal ship it" :shell-buffer (current-buffer))
+         (map-put! agent-shell--state :active-requests '(((:method . "session/prompt"))))
+         (funcall
+          body
+          (lambda (kind id &optional status)
+            (agent-shell--on-notification
+             :state agent-shell--state
+             :acp-notification
+             `((method . "session/update")
+               (params (update (sessionUpdate . ,kind)
+                               ,@(if status
+                                     `((toolCallId . ,id) (title . ,id)
+                                       (kind . "execute") (status . ,status))
+                                   `((content (type . "text") (text . ,id)))))))))
+          (lambda ()
+            (map-put! agent-shell--state :active-requests nil)
+            (funcall on-success '((stopReason . "end_turn"))))))))))
+
+(ert-deftest agent-shell--activity-out-of-turn-shares-one-group-test ()
+  "Thoughts and tools of a run after the turn share one group, in order."
+  (agent-shell-tests--call-with-activity-shell
+   (lambda (notify end-turn)
+     (funcall notify "tool_call" "before" "completed")
+     (funcall end-turn)
+     (funcall notify "agent_thought_chunk" "Think")
+     (funcall notify "agent_thought_chunk" "ing")
+     (funcall notify "tool_call" "a" "pending")
+     (funcall notify "tool_call_update" "a" "completed")
+     (funcall notify "agent_thought_chunk" "More")
+     ;; An unrelated request in flight must not split the run.
+     (map-put! agent-shell--state :active-requests '(((:method . "session/set_model"))))
+     (funcall notify "agent_thought_chunk" " thoughts")
+     (map-put! agent-shell--state :active-requests nil)
+     (funcall notify "tool_call" "b" "pending")
+     (should (equal (agent-shell-tests--activity-blocks)
+                    '(("3-activity-1")
+                      ("3-before" . "3-activity-1")
+                      ("3-activity-2")
+                      ("3-1-agent_thought_chunk" . "3-activity-2")
+                      ("3-a" . "3-activity-2")
+                      ("3-2-agent_thought_chunk" . "3-activity-2")
+                      ("3-b" . "3-activity-2"))))
+     (let ((text (buffer-substring-no-properties (point-min) (point-max))))
+       (should (string-match-p "Thinking" text))
+       (should (string-match-p "More thoughts" text)))
+     ;; Only the running group is open, and it folds when the agent answers.
+     (let ((collapsed (lambda (id)
+                        (map-elt (get-text-property
+                                  (map-elt (agent-shell-ui--group-header-range id) :start)
+                                  'agent-shell-ui-state)
+                                 :collapsed))))
+       (should (funcall collapsed "3-activity-1"))
+       (should-not (funcall collapsed "3-activity-2"))
+       (funcall notify "agent_message_chunk" "Done")
+       (should (funcall collapsed "3-activity-2"))))))
+
+(ert-deftest agent-shell--activity-out-of-turn-matches-in-viewport-test ()
+  "The viewport shows an out of turn run in the same groups as the shell."
+  (let ((viewport (generate-new-buffer " *agent-shell-viewport-activity-test*")))
+    (unwind-protect
+        (agent-shell-tests--call-with-activity-shell
+         (lambda (notify end-turn)
+           (funcall end-turn)
+           (with-current-buffer viewport
+             (setq major-mode 'agent-shell-viewport-view-mode))
+           (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                      (lambda (&rest _) viewport)))
+             (funcall notify "agent_thought_chunk" "Thinking")
+             (funcall notify "tool_call" "a" "pending")
+             (funcall notify "agent_thought_chunk" "More")
+             (funcall notify "tool_call_update" "a" "completed")
+             (let ((blocks (agent-shell-tests--activity-blocks)))
+               (should (= (length blocks) 4))
+               (should (equal blocks (with-current-buffer viewport
+                                       (agent-shell-tests--activity-blocks)))))
+             (funcall notify "agent_message_chunk" "Done")
+             (with-current-buffer viewport
+               (should (map-elt (get-text-property
+                                 (map-elt (agent-shell-ui--group-header-range "3-activity-1") :start)
+                                 'agent-shell-ui-state)
+                                :collapsed))))))
+      (kill-buffer viewport))))
+
+(ert-deftest agent-shell--activity-late-update-keeps-original-group-test ()
+  "A tool finishing after its turn, or during a later one, stays in place."
+  (dolist (later-prompt '(nil t))
+    (agent-shell-tests--call-with-activity-shell
+     (lambda (notify end-turn)
+       (funcall notify "tool_call" "slow" "in_progress")
+       (funcall end-turn)
+       (when later-prompt
+         (map-put! agent-shell--state :request-count 4)
+         (agent-shell--send-command :prompt "next" :shell-buffer (current-buffer))
+         (map-put! agent-shell--state :active-requests '(((:method . "session/prompt")))))
+       (funcall notify "tool_call" "new" "pending")
+       (funcall notify "tool_call_update" "slow" "completed")
+       (let ((group (if later-prompt "4-activity-2" "3-activity-2")))
+         (should (equal (agent-shell-tests--activity-blocks)
+                        `(("3-activity-1")
+                          ("3-slow" . "3-activity-1")
+                          (,group)
+                          (,(if later-prompt "4-new" "3-new") . ,group)))))
+       ;; Its header reflects the completion.
+       (let ((header (agent-shell-ui--group-header-range "3-activity-1")))
+         (should (string-match-p
+                  "Ran a command"
+                  (buffer-substring-no-properties (map-elt header :start)
+                                                  (map-elt header :end)))))))))
+
+(ert-deftest agent-shell--permission-out-of-turn-run-test ()
+  "A permission opens its tool's run and is removed after a later prompt."
+  (agent-shell-tests--call-with-activity-shell
+   (lambda (notify end-turn)
+     (funcall notify "tool_call" "before" "completed")
+     (funcall end-turn)
+     (cl-letf (((symbol-function 'agent-shell-jump-to-latest-permission-button-row) #'ignore)
+               ((symbol-function 'agent-shell--make-tool-call-permission-text)
+                (lambda (&rest _) "Allow this?")))
+       (agent-shell--on-request
+        :state agent-shell--state
+        :acp-request '((method . "session/request_permission") (id . 7)
+                       (params (toolCall (toolCallId . "ask") (title . "ask")
+                                         (kind . "execute") (status . "pending"))
+                               (options . []))))
+       (should (string-match-p "Allow this\\?" (buffer-string)))
+       (map-put! agent-shell--state :request-count 4)
+       (funcall notify "tool_call_update" "ask" "completed"))
+     (should-not (string-match-p "Allow this\\?" (buffer-string)))
+     (should (equal (map-nested-elt agent-shell--state '(:tool-calls "ask" :group-id))
+                    "activity-2")))))
+
 (ert-deftest agent-shell--tool-notifications-skip-unnecessary-fragment-searches-test ()
   "New tools create fragments once; only pending permissions need deletion."
   (let ((state (agent-shell--make-state :buffer (current-buffer)))
