@@ -469,7 +469,10 @@ FORCE implies it.
 
 RENDER-IMAGES, when non-nil (the default), replaces `![alt](url)'
 markup with displayed images where the URL resolves to an image
-file; nil leaves the markup as-is.  IMAGE-CACHE-DIRECTORY is where
+file.  With `explicit', only markup carrying the text property
+`agent-shell-markdown-explicit-image' renders, so a tool can return
+an image alongside literal examples.  With nil all images remain
+as text.  IMAGE-CACHE-DIRECTORY is where
 remote (http) image URLs are downloaded and cached; when nil
 \(the default), remote images are not fetched and their markup is
 left as text.  HIGHLIGHT-BLOCKS, when non-nil
@@ -566,15 +569,17 @@ block is left as literal text."
           (agent-shell-markdown--replace-images
            :avoid-ranges avoid-ranges
            :image-cache-directory image-cache-directory
+           :explicit-only (eq render-images 'explicit)
            :complete (or force complete))
-          (agent-shell-markdown--replace-image-file-paths
-           :avoid-ranges avoid-ranges
-           :image-cache-directory image-cache-directory)
-          ;; After the link pass, which leaves the link's target on its
-          ;; title for this pass to find.
-          (agent-shell-markdown--replace-image-link-lines
-           :avoid-ranges avoid-ranges
-           :image-cache-directory image-cache-directory))
+          (unless (eq render-images 'explicit)
+            (agent-shell-markdown--replace-image-file-paths
+             :avoid-ranges avoid-ranges
+             :image-cache-directory image-cache-directory)
+            ;; After the link pass, which leaves the link's target on its
+            ;; title for this pass to find.
+            (agent-shell-markdown--replace-image-link-lines
+             :avoid-ranges avoid-ranges
+             :image-cache-directory image-cache-directory)))
         ;; After the markup passes, so a URL already consumed as a
         ;; `[title](url)' destination or an image's is not seen again.
         (agent-shell-markdown--linkify-urls :avoid-ranges avoid-ranges)
@@ -1536,8 +1541,11 @@ has fully streamed in after it, returns nil."
         (goto-char pos)
         (looking-at-p "{[^}\n]*\\'"))))
 
-(cl-defun agent-shell-markdown--replace-images (&key avoid-ranges image-cache-directory complete)
+(cl-defun agent-shell-markdown--replace-images (&key avoid-ranges image-cache-directory complete explicit-only)
   "Replace `![alt](url)' image markup with displayed images.
+
+When EXPLICIT-ONLY, require the `agent-shell-markdown-explicit-image'
+property supplied by the producer of an image attachment.
 
 If URL resolves to an existing local file that is image-supported
 and a graphical display is available, the full markup is replaced
@@ -1580,6 +1588,13 @@ For example, the buffer \"see ![logo](logo.png)\" becomes
                      markup-start markup-end avoid-ranges)))
         (cond
          (avoid (goto-char (cdr avoid)))
+         ((or (and explicit-only
+                   (not (get-text-property markup-start 'agent-shell-markdown-explicit-image)))
+              (save-excursion
+                (goto-char markup-start)
+                (beginning-of-line)
+                (looking-at-p (rx (or "    " (seq (* " ") "\t"))))))
+          nil)
          ;; Mid-stream, the image may still gain a trailing `{width= ...}'
          ;; attribute block that hasn't fully arrived.  Rendering now would
          ;; freeze the image and orphan those attributes as literal text on
@@ -1750,9 +1765,9 @@ the cursor enters the image (see
 file becomes a link opening it (see
 `agent-shell-markdown--linkify-url'), a path standing on a line of its
 own being something to open, unlike one passing by in prose.  Lines
-inside any of AVOID-RANGES are left untouched, as are unresolvable
-paths.  A path on
-a remote host, such as over TRAMP, is shown from a copy in
+inside any of AVOID-RANGES and indented code lines are left untouched,
+as are unresolvable paths.  A path on a remote host, such as over
+TRAMP, is shown from a copy in
 IMAGE-CACHE-DIRECTORY, and left untouched when that is nil (see
 `agent-shell-markdown--local-image-path').
 
@@ -1762,7 +1777,7 @@ renders the image in place of that text, and one containing just
   (let* ((case-fold-search t)
          ;; Any extension: whether it names an image or a document is
          ;; settled once the path resolves.
-         (regex "^[ \t]*\\(\\(?:file://\\|[/~.]\\)[^ \t\n]*\\.[[:alnum:]]+\\)[ \t]*$"))
+         (regex "^ \\{0,3\\}\\(\\(?:file://\\|[/~.]\\)[^ \t\n]*\\.[[:alnum:]]+\\)[ \t]*$"))
     (goto-char (point-min))
     (while (re-search-forward regex nil t)
       (let* ((line-start (match-beginning 0))
@@ -6513,22 +6528,23 @@ seconds (`url-copy-file' itself has no timeout), the response must be HTTP
 start with that prefix (e.g. \"image/\").  FILE is left untouched unless the
 response passes every check, so an error page is never written in place of
 the expected content.  Returns nil rather than signaling on any failure."
-  (when-let* ((buffer (url-retrieve-synchronously url t t timeout)))
-    (unwind-protect
-        (with-current-buffer buffer
-          (goto-char (point-min))
-          (when (and (re-search-forward "^HTTP/[0-9.]+ 200" nil t)
-                     (or (not content-type-prefix)
-                         (save-excursion
-                           (re-search-forward
-                            (concat "^Content-Type:[ \t]*" (regexp-quote content-type-prefix))
-                            nil t)))
-                     (re-search-forward "\r?\n\r?\n" nil t))
-            (make-directory (file-name-directory file) t)
-            (let ((coding-system-for-write 'no-conversion))
-              (write-region (point) (point-max) file))
-            file))
-      (kill-buffer buffer))))
+  (ignore-errors
+    (when-let* ((buffer (url-retrieve-synchronously url t t timeout)))
+      (unwind-protect
+          (with-current-buffer buffer
+            (goto-char (point-min))
+            (when (and (re-search-forward "^HTTP/[0-9.]+ 200" nil t)
+                       (or (not content-type-prefix)
+                           (save-excursion
+                             (re-search-forward
+                              (concat "^Content-Type:[ \t]*" (regexp-quote content-type-prefix))
+                              nil t)))
+                       (re-search-forward "\r?\n\r?\n" nil t))
+              (make-directory (file-name-directory file) t)
+              (let ((coding-system-for-write 'no-conversion))
+                (write-region (point) (point-max) file))
+              file))
+        (kill-buffer buffer)))))
 
 (defun agent-shell-markdown--fetch-remote-image (url image-cache-directory)
   "Download the remote image at URL into IMAGE-CACHE-DIRECTORY; return its path.
@@ -7207,9 +7223,9 @@ RANGE is `((:start . MARKER) (:end . MARKER))' (see
 `agent-shell-markdown--make-range') spanning the opening fence line
 to the start of the line after the closing fence (or `point-max'
 while open).  Fence widths pair like CommonMark: an opening fence
-of N backticks (N>=3) is closed only by a fence line with M>=N
-backticks, so a 4-backtick fence wraps any 3-backtick inner fence
-as body rather than terminating on it.
+of N backticks or tildes (N>=3) is closed only by a fence line with
+at least N of the same character.  For example, a four-backtick fence
+can contain a three-backtick fence.
 
 The avoid-range projection in `agent-shell-markdown-replace-markup'
 and `agent-shell-markdown--update-watermark' read the `:block'
@@ -7227,6 +7243,7 @@ returns one descriptor with :language \"math\", :body
   (let ((source-blocks '())
         (open-start nil)
         (open-count nil)
+        (open-delimiter nil)
         (open-language nil)
         (open-depth nil)
         (body-start nil)
@@ -7237,7 +7254,7 @@ returns one descriptor with :language \"math\", :body
               (rx bol
                   (group (zero-or-more (regexp agent-shell-markdown--blockquote-marker-regexp)))
                   (zero-or-more blank)
-                  (group (>= 3 "`"))
+                  (group (or (>= 3 "`") (>= 3 "~")))
                   (zero-or-more blank)
                   (group (zero-or-more (or alphanumeric "-" "+" "#")))
                   (zero-or-more not-newline))
@@ -7250,6 +7267,7 @@ returns one descriptor with :language \"math\", :body
            ;; A closing fence carries no info string, so an inner
            ;; "```elisp" is body of an open "```markdown" block.
            ((and open-count (>= count open-count)
+                 (eq open-delimiter (char-after (match-beginning 2)))
                  (= depth open-depth)
                  (string-blank-p (buffer-substring-no-properties
                                   (match-end 2) (match-end 0))))
@@ -7272,6 +7290,7 @@ returns one descriptor with :language \"math\", :body
            ((not open-count)
             (setq open-start (match-beginning 0)
                   open-count count
+                  open-delimiter (char-after (match-beginning 2))
                   open-depth depth
                   open-language (downcase
                                  (buffer-substring-no-properties

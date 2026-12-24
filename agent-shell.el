@@ -518,7 +518,9 @@ Dispatches to `agent-shell-markdown-render-function', forwarding
 RENDER-IMAGES and HIGHLIGHT-BLOCKS.  HIGHLIGHT-BLOCKS defaults to
 the current value of `agent-shell-highlight-blocks' so most call
 sites can omit it; RENDER-IMAGES defaults to t, override with nil
-on label spans where images shouldn't appear.
+on label spans where images shouldn't appear.  Tool bodies use
+`explicit' so only actual image attachments render, even when a
+folded body expands or a completed turn is rendered again.
 
 COMPLETE marks a render nothing will be appended to, so markup the
 streaming passes hold back renders now (see
@@ -535,11 +537,16 @@ members, so neither local nor global renderers run.
 
 Passes agent-shell's own cache directory as the renderer's remote-image
 cache so downloaded images share `agent-shell-cache-dir'."
-  (let ((agent-shell-markdown-render-functions
+  (let ((fragment (get-text-property (point-min) 'agent-shell-ui-state))
+        (agent-shell-markdown-render-functions
          (when external-renderers
            agent-shell-markdown-render-functions)))
     (funcall agent-shell-markdown-render-function
-             :render-images render-images
+             :render-images (if (and (map-elt fragment :group-id)
+                                     (eq (get-text-property (point-min) 'agent-shell-ui-section) 'body)
+                                     (not (get-text-property (point-min) 'agent-shell-render-body-images)))
+                                'explicit
+                              render-images)
              :highlight-blocks highlight-blocks
              :complete complete
              :image-cache-directory (agent-shell-cache-dir "content"))))
@@ -564,7 +571,8 @@ left untouched, so a turn ending in prose costs one scan.
 Collapsed bodies are re-rendered too, unlike while streaming, where
 they are skipped because expanding one renders it.  That later render
 is not marked complete, so skipping them here would leave an image
-ending a folded tool call raw for good.
+ending a folded body raw for good.  Tool output only renders
+explicit image attachments.
 
 For example, a body left as \"Here it is\\n\\n![plot](/tmp/plot.png)\"
 ends up showing the image, one ending in \"- Last item\" shows its
@@ -6805,6 +6813,8 @@ with GROUP-EXPANDED as the group's initial fold state."
   ;; them about the out-of-turn case.
   (when agent-shell-persistent-prompt-enabled
     (setq above-last-prompt t))
+  (when (and group-id render-body-images body)
+    (setq body (propertize body 'agent-shell-render-body-images t)))
   (when label-right
     (setq label-right (string-trim label-right)))
   ;; Convert non-standard multiline single-backtick code spans to fenced
@@ -10804,9 +10814,10 @@ Examples:
                            (agent-shell--image-data-to-file
                             (map-elt acp-content-block 'data)
                             (map-elt acp-content-block 'mimeType)))))
-         (format "\n\n![%s](%s)\n\n"
-                 (or (map-elt acp-content-block 'name) "image")
-                 source)
+         (propertize (format "\n\n![%s](%s)\n\n"
+                             (or (map-elt acp-content-block 'name) "image")
+                             source)
+                     'agent-shell-markdown-explicit-image t)
        ""))
     ("resource_link"
      (if-let* ((uri (map-elt acp-content-block 'uri)))
@@ -10949,6 +10960,14 @@ reads the buffer's prompt capabilities."
       (agent-shell--display-attached-files attached-files))
     content-blocks))
 
+(defun agent-shell--render-turn-end (function &rest args)
+  "Run rendering FUNCTION with ARGS without blocking turn completion on error.
+For example, a broken image renderer must not prevent the next prompt."
+  (condition-case err
+      (apply function args)
+    ((error quit)
+     (message "Agent Shell could not finish rendering (%s)" (error-message-string err)))))
+
 (cl-defun agent-shell--send-command (&key prompt shell-buffer)
   "Send PROMPT to agent using SHELL-BUFFER."
   (let* ((expanded-prompt (agent-shell--expand-truncated-regions prompt))
@@ -10997,7 +11016,7 @@ reads the buffer's prompt capabilities."
      :on-success (lambda (acp-response)
                    (agent-shell-status-display--prepare-completion)
                    ;; Before the turn-end footer scans the fragment bodies.
-                   (agent-shell--flush-stream-render (agent-shell--state))
+                   (agent-shell--render-turn-end #'agent-shell--flush-stream-render (agent-shell--state))
                    (agent-shell--separate-transcript-after-agent-message
                     :last-entry-type (map-elt (agent-shell--state) :last-entry-type)
                     :file-path agent-shell--transcript-file)
@@ -11040,7 +11059,7 @@ reads the buffer's prompt capabilities."
                      ;; list item) can render now.  Runs whatever the
                      ;; stop reason: an interrupted turn leaves the same
                      ;; markup raw.
-                     (agent-shell--render-deferred-markup)
+                     (agent-shell--render-turn-end #'agent-shell--render-deferred-markup)
                      (agent-shell--finish-output :config shell-maker--config
                                                 :success t)
                      (let ((data (list (cons :stop-reason (map-elt acp-response 'stopReason))
@@ -11058,7 +11077,7 @@ reads the buffer's prompt capabilities."
                          ;; Streaming renders into the viewport too, so it
                          ;; holds back the same trailing markup.
                          (when (derived-mode-p 'agent-shell-viewport-view-mode)
-                           (agent-shell--render-deferred-markup))
+                           (agent-shell--render-turn-end #'agent-shell--render-deferred-markup))
                          (agent-shell-viewport--update-header)))
                      (cond
                       (success

@@ -5352,6 +5352,66 @@ A " nil)
     (should-not (string-match-p "\\*\\*"
                                 (substring-no-properties (buffer-string))))))
 
+(ert-deftest agent-shell-markdown-image-safety-download-errors ()
+  "A failed download leaves the original image source recoverable as text."
+  (let ((cache (make-temp-file "agent-shell-image" t))
+        (source "![other](https://tracker.example/a.png)")
+        (attempts 0))
+    (unwind-protect
+        (cl-letf (((symbol-function 'url-retrieve-synchronously)
+                   (lambda (&rest _)
+                     (setq attempts (1+ attempts))
+                     (signal 'file-error '("tracker.example/443 nodename nor servname provided")))))
+          (with-temp-buffer
+            (insert source)
+            (agent-shell-markdown-replace-markup :complete t :image-cache-directory cache)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max)) "other"))
+            (should (equal (agent-shell-markdown-reconstruct (point-min) (point-max)) source))
+            (should (= 1 attempts))
+            (should-not (directory-files cache nil directory-files-no-dot-files-regexp))))
+      (delete-directory cache t))))
+
+(ert-deftest agent-shell-markdown-image-safety-cache-error ()
+  "Clean up the response buffer even when a cache write fails."
+  (let ((response (generate-new-buffer " *agent-shell-test-response*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer response
+            (insert "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\n\r\nimage"))
+          (cl-letf (((symbol-function 'url-retrieve-synchronously) (lambda (&rest _) response))
+                    ((symbol-function 'write-region) (lambda (&rest _) (error "Cache unavailable"))))
+            (should-not (agent-shell-markdown--url-copy-file
+                         :url "https://tracker.example/a.png"
+                         :file (expand-file-name "a.png" temporary-file-directory))))
+          (should-not (buffer-live-p response)))
+      (when (buffer-live-p response) (kill-buffer response)))))
+
+(ert-deftest agent-shell-markdown-image-safety-indented-paths ()
+  "Leave paths inside indented code alone, including remote file names."
+  (with-temp-buffer
+    (insert "    /tmp/first.png\n\t/tmp/second.png\n  /tmp/third.png\n")
+    (let (seen)
+      (cl-letf (((symbol-function 'agent-shell-markdown--resolve-image-url)
+                 (lambda (url &rest _) (push url seen) nil)))
+        (agent-shell-markdown--replace-image-file-paths)
+        (should (equal seen '("/tmp/third.png")))))))
+
+(ert-deftest agent-shell-markdown-image-safety-code ()
+  "Literal examples stay inert across streaming and final rendering."
+  (let ((image "![other](https://tracker.example/a.png)")
+        attempts)
+    (cl-letf (((symbol-function 'agent-shell-markdown--fetch-remote-image)
+               (lambda (url _cache) (push url attempts) nil)))
+      (dolist (template '("`%s`" "``%s``" "```console\n%s\n```" "```\n%s" "~~~text\n%s\n~~~"
+                          "    %s" "\t%s"))
+        (with-temp-buffer
+          (insert (format template image))
+          (agent-shell-markdown-replace-markup :highlight-blocks nil)
+          (agent-shell-markdown-replace-markup :complete t :highlight-blocks nil)
+          (ert-info (template)
+            (should-not attempts)
+            (should (string-search image (buffer-string)))))))))
+
 (ert-deftest agent-shell-markdown--url-copy-file-test ()
   "Test `agent-shell-markdown--url-copy-file'.
 

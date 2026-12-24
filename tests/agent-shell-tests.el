@@ -1713,6 +1713,81 @@ Extra usage   Disabled by your organization")))
         (should (equal (map-elt data :code) "transport-error"))
         (should (equal (map-elt data :message) "connection lost"))))))
 
+(ert-deftest agent-shell-image-safety-finish-turn ()
+  "A broken final renderer cannot keep the shell busy or stall the queue."
+  (dolist (problem '(download renderer quit))
+    (with-temp-buffer
+      (let ((agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+            (agent-shell-show-busy-indicator nil)
+            (agent-shell-show-usage-at-turn-end nil)
+            (shell-maker--busy t)
+            (render (symbol-function 'agent-shell--render-deferred-markup))
+            success events)
+        (map-put! agent-shell--state :client 'test-client)
+        (map-put! (map-elt agent-shell--state :session) :id "test-session")
+        (cl-letf (((symbol-function 'agent-shell--state) (lambda () agent-shell--state))
+                  ((symbol-function 'agent-shell--send-request)
+                   (lambda (&rest args) (setq success (plist-get args :on-success))))
+                  ((symbol-function 'agent-shell--render-deferred-markup)
+                   (lambda ()
+                     (pcase problem
+                       ('download (funcall render))
+                       ('quit (push 'quit events) (signal 'quit nil))
+                       ('renderer (push 'renderer events) (error "Broken renderer")))))
+                  ((symbol-function 'agent-shell-cache-dir) (lambda (&rest _) temporary-file-directory))
+                  ((symbol-function 'url-retrieve-synchronously)
+                   (lambda (&rest _)
+                     (push 'download events)
+                     (signal 'file-error '("tracker.example/443"))))
+                  ((symbol-function 'agent-shell--live-input-prompt-p) (lambda (_) t))
+                  ((symbol-function 'shell-maker--write-input-ring-history) #'ignore)
+                  ((symbol-function 'agent-shell-status)
+                   (lambda (&rest _) (if shell-maker--busy 'busy 'ready)))
+                  ((symbol-function 'system-sleep-unblock-sleep)
+                   (lambda (_token) (push 'released events)))
+                  ((symbol-function 'agent-shell--inhibit-sleep) #'ignore)
+                  ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                  ((symbol-function 'agent-shell--prompt-queue-process-next)
+                   (lambda () (push 'queue events))))
+          (agent-shell-subscribe-to :shell-buffer (current-buffer) :event 'turn-complete
+                                    :on-event (lambda (_) (push 'complete events)))
+          (agent-shell--send-command :prompt "Hello" :shell-buffer (current-buffer))
+          (insert (propertize "![other](https://tracker.example/a.png)" 'agent-shell-ui-section 'body))
+          (map-put! agent-shell--state :sleep-token '(fake))
+          (funcall success '((stopReason . "end_turn")))
+          (should-not shell-maker--busy)
+          (should-not (map-elt agent-shell--state :sleep-token))
+          (when (eq problem 'download)
+            (should (equal (buffer-substring-no-properties (point-min) (point-max)) "other")))
+          (should (equal (reverse events) (list problem 'released 'complete 'queue))))))))
+
+(ert-deftest agent-shell-image-safety-tool-output ()
+  "Never fetch literal tool text, even beside an explicit image attachment."
+  (let ((literal "![other](https://tracker.example/a.png)")
+        (attachment "https://example.org/real.png"))
+    (dolist (collapsed '(nil t))
+      (with-temp-buffer
+        (let ((inhibit-read-only t) attempts)
+          (cl-letf (((symbol-function 'agent-shell-markdown--fetch-remote-image)
+                     (lambda (url _cache) (push url attempts) nil))
+                    ((symbol-function 'agent-shell-cache-dir) #'ignore))
+            (agent-shell-ui-update-fragment
+             (agent-shell-ui-make-fragment-model
+              :block-id "tool" :group-id "activity" :group-label "Working" :label-left "Run"
+              :body (agent-shell--tool-call-update-output-markdown
+                     `((content . [((content (type . "text") (text . ,literal)))
+                                   ((content (type . "image") (uri . ,attachment)))]))))
+             :expanded (not collapsed))
+            (unless collapsed
+              (goto-char (point-min))
+              (let ((body (text-property-search-forward 'agent-shell-ui-section 'body #'eq)))
+                (save-restriction
+                  (narrow-to-region (prop-match-beginning body) (prop-match-end body))
+                  (agent-shell--render-markdown))))
+            (agent-shell--render-deferred-markup)
+            (should (equal attempts (list attachment)))
+            (should (string-search literal (buffer-string)))))))))
+
 (ert-deftest agent-shell--send-command-asks-to-drain-queue-on-cancel-test ()
   "Test a cancelled turn moves on to the queued prompts only if confirmed.
 
