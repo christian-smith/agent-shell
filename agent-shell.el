@@ -3807,19 +3807,20 @@ summary that replaced the earlier conversation:
 See https://agentclientprotocol.com/rfds/session-compaction."
   (let* ((chunk (equal (map-elt update 'sessionUpdate) "compaction_summary_chunk"))
          (summary (map-elt update 'summary))
+         (summary-text (when (and summary (or (consp summary) (vectorp summary)))
+                         (mapconcat (lambda (block) (or (map-elt block 'text) "")) summary "")))
          (body (cond
                 (chunk (map-nested-elt update '(content text)))
                 ((stringp (map-elt update 'error)) (map-elt update 'error))
-                ((and summary (or (consp summary) (vectorp summary)))
-                 (mapconcat (lambda (block) (or (map-elt block 'text) "")) summary ""))
-                ;; A null summary discards the streamed one, but an empty
-                ;; body would leave it on screen.
+                ((and summary-text (not (string-empty-p summary-text))) summary-text)
+                ;; A null or empty summary discards the streamed one, but an
+                ;; empty body would leave it on screen.
                 ((map-contains-key update 'summary) "No summary was saved."))))
     (agent-shell--update-fragment
      :state state
      ;; A compaction can start in one turn and end in another.
      :namespace-id "compaction"
-     :block-id (map-elt update 'compactionId)
+     :block-id (or (map-elt update 'compactionId) "compaction")
      :label-left (propertize "Context compaction" 'font-lock-face 'agent-shell-section-heading)
      :label-right (propertize (string-replace "_" " " (if chunk "in_progress"
                                                         (or (map-elt update 'status) "")))
@@ -11918,14 +11919,14 @@ For example:
                        (define-key map (kbd char)
                                    (lambda ()
                                      (interactive)
-                                     (agent-shell--send-permission-response
-                                      :client client
-                                      :request-id (map-elt tool-call :permission-request-id)
-                                      :option-id (map-elt action :option-id)
-                                      :state state
-                                      :tool-call-id tool-call-id
-                                      :message-text (map-elt action :option))
-                                     (when (equal (map-elt action :kind) "reject_once")
+                                     (when (and (agent-shell--send-permission-response
+                                                 :client client
+                                                 :request-id (map-elt tool-call :permission-request-id)
+                                                 :option-id (map-elt action :option-id)
+                                                 :state state
+                                                 :tool-call-id tool-call-id
+                                                 :message-text (map-elt action :option))
+                                                (equal (map-elt action :kind) "reject_once"))
                                        ;; No point in rejecting the change but letting
                                        ;; the agent continue (it doesn't know why you
                                        ;; have rejected the change).
@@ -11995,14 +11996,14 @@ For example:
                           :help (map-elt action :label)
                           :action (lambda ()
                                     (interactive)
-                                    (agent-shell--send-permission-response
-                                     :client client
-                                     :request-id (map-elt tool-call :permission-request-id)
-                                     :option-id (map-elt action :option-id)
-                                     :state state
-                                     :tool-call-id tool-call-id
-                                     :message-text (format "Selected: %s" (map-elt action :option)))
-                                    (when (equal (map-elt action :kind) "reject_once")
+                                    (when (and (agent-shell--send-permission-response
+                                                :client client
+                                                :request-id (map-elt tool-call :permission-request-id)
+                                                :option-id (map-elt action :option-id)
+                                                :state state
+                                                :tool-call-id tool-call-id
+                                                :message-text (format "Selected: %s" (map-elt action :option)))
+                                               (equal (map-elt action :kind) "reject_once"))
                                       ;; No point in rejecting the change but letting
                                       ;; the agent continue (it doesn't know why you
                                       ;; have rejected the change).
@@ -12030,8 +12031,15 @@ TOOL-CALL-ID: The tool call identifier.
 MESSAGE-TEXT: Optional message to display after sending the response."
   ;; A withdrawal or a second click must not answer the same request again.
   ;; Request id 0 is a valid id, so compare the stored id rather than its truth.
-  (when (equal request-id
-               (map-nested-elt state (list :tool-calls tool-call-id :permission-request-id)))
+  (when (and request-id
+             (equal request-id
+                    (map-nested-elt state (list :tool-calls tool-call-id :permission-request-id))))
+    ;; Clear :permission-request-id first so re-entrant callbacks cannot
+    ;; answer the same request twice.
+    (when-let* ((tool-calls (map-elt state :tool-calls))
+                (tool-call (map-elt tool-calls tool-call-id)))
+      (map-put! tool-calls tool-call-id
+                (map-delete tool-call :permission-request-id)))
     (acp-send-response
      :client client
      :response (acp-make-session-request-permission-response
@@ -12052,16 +12060,6 @@ MESSAGE-TEXT: Optional message to display after sending the response."
        :state state
        :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
        :block-id (format "permission-%s" tool-call-id))
-      ;; Note: Tool call data is no longer deleted here intentionally.
-      ;; Subsequent tool_call_update notifications still need the data.
-      ;; It gets cleared at end of turn once its group finishes.
-      ;;
-      ;; Do clear :permission-request-id so consumers can distinguish
-      ;; between a pending permission request and one already answered.
-      (when-let* ((tool-calls (map-elt state :tool-calls))
-                  (tool-call (map-elt tool-calls tool-call-id)))
-        (map-put! tool-calls tool-call-id
-                  (map-delete tool-call :permission-request-id)))
       (agent-shell--cancel-idle-timer)
       (agent-shell--emit-event
        :event 'permission-response
@@ -12071,7 +12069,8 @@ MESSAGE-TEXT: Optional message to display after sending the response."
                    (cons :cancelled cancelled)))
       (when message-text
         (message "%s" message-text))
-      (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state))))
+      (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state))
+    t))
 
 (defun agent-shell--withdraw-request (state request-id)
   "Settle STATE's permission or form REQUEST-ID, which the agent withdrew.
@@ -12167,21 +12166,20 @@ ACTIONS as per `agent-shell--make-permission-action'."
                                      (action (agent-shell--resolve-permission-choice-to-action
                                               :choice choice
                                               :actions actions)))
-                               (progn
-                                 (agent-shell--send-permission-response
-                                  :client client
-                                  :request-id request-id
-                                  :option-id (map-elt action :option-id)
-                                  :state state
-                                  :tool-call-id tool-call-id
-                                  :message-text (map-elt action :option))
-                                 (when (eq choice 'reject)
-                                   ;; No point in rejecting the change but letting
-                                   ;; the agent continue (it doesn't know why you
-                                   ;; have rejected the change).
-                                   ;; May as well interrupt so you can course-correct.
-                                   (with-current-buffer shell-buffer
-                                     (agent-shell-interrupt t))))
+                               (when (and (agent-shell--send-permission-response
+                                           :client client
+                                           :request-id request-id
+                                           :option-id (map-elt action :option-id)
+                                           :state state
+                                           :tool-call-id tool-call-id
+                                           :message-text (map-elt action :option))
+                                          (eq choice 'reject))
+                                 ;; No point in rejecting the change but letting
+                                 ;; the agent continue (it doesn't know why you
+                                 ;; have rejected the change).
+                                 ;; May as well interrupt so you can course-correct.
+                                 (with-current-buffer shell-buffer
+                                   (agent-shell-interrupt t)))
                              (message "Ignored"))))))
           ;; Track the diff buffer in tool-call state so it can be
           ;; cleaned up when the permission is resolved externally.

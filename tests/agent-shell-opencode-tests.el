@@ -805,5 +805,141 @@ VALUE is the status or update; ROOT defaults to root."
       (should (equal sent (acp-make-session-set-title-request :session-id "ses_current" :title "New")))
       (should ok))))
 
+(ert-deftest agent-shell-opencode-prompt-note-lifecycle-test ()
+  "The prompt note clears on submit, returns on turn end, and updates on child status."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let* ((state agent-shell--state)
+            (note (lambda ()
+                    (when (overlayp agent-shell-opencode--prompt-note)
+                      (substring-no-properties
+                       (overlay-get agent-shell-opencode--prompt-note 'before-string))))))
+       (insert "OpenCode> half-typed draft")
+       (setq-local comint-last-prompt (cons (copy-marker 1) (copy-marker 11)))
+       (funcall report "root" '((status . "active") (rounds . 1) (maxRounds . 10)))
+       (should (string-prefix-p "Working on the goal, round 1 of 10." (funcall note)))
+       ;; Output landing above the prompt leaves note on the prompt and draft intact.
+       (let ((agent-shell-persistent-prompt-enabled t))
+         (agent-shell--with-buffer-narrowed-to (car comint-last-prompt)
+           (goto-char (point-max))
+           (insert "Agent output\n")))
+       (should (equal (buffer-string) "Agent output\nOpenCode> half-typed draft"))
+       (should (= (overlay-start agent-shell-opencode--prompt-note)
+                  (marker-position (car comint-last-prompt))))
+       (should (= (overlay-end agent-shell-opencode--prompt-note)
+                  (marker-position (cdr comint-last-prompt))))
+       ;; Submitting a prompt clears the note immediately instead of stranding it.
+       (let ((shell-maker--busy t))
+         (agent-shell-opencode--decorate-request
+          `((:state . ,state) (:acp-request . ((:method . "session/prompt"))))))
+       (should-not (funcall note))
+       ;; Finishing the turn restores the note immediately while the goal is active.
+       (agent-shell-opencode--on-turn-end)
+       (should (string-prefix-p "Working on the goal, round 1 of 10." (funcall note)))
+       ;; Child status updates refresh the note immediately outside a goal.
+       (cl-letf (((symbol-function 'agent-shell--start-idle-timer) #'ignore))
+         (funcall report "root" '((status . "complete"))))
+       (should-not (funcall note))
+       (agent-shell-opencode--observe-notification
+        (agent-shell-opencode-tests--child-event state "child" "status" "running"))
+       (should (string-prefix-p "Explore sources." (funcall note)))
+       (agent-shell-opencode--observe-notification
+        (agent-shell-opencode-tests--child-event state "child" "status" "completed"))
+       (should-not (funcall note))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-cross-turn-elicitation-namespace-test ()
+  "An elicitation that outlasts its turn re-renders in its original namespace."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let ((state agent-shell--state) namespaces)
+       (map-put! state :request-count 1)
+       (cl-letf (((symbol-function 'acp-send-response) #'ignore)
+                 ((symbol-function 'agent-shell--update-fragment)
+                  (lambda (&rest args) (push (plist-get args :namespace-id) namespaces)))
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                 ((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers) #'ignore)
+                 ((symbol-function 'agent-shell-elicitation--jump-in-all-buffers) #'ignore))
+         (agent-shell--on-request
+          :state state
+          :acp-request '((id . 0) (method . "elicitation/create")
+                         (params (mode . "form") (message . "Continue?")
+                                 (requestedSchema (type . "object")
+                                                  (properties (ok (type . "boolean")))))))
+         (agent-shell-elicitation--clear :state state)
+         ;; A later turn advances :request-count; settling still targets namespace 1.
+         (map-put! state :request-count 2)
+         (agent-shell--on-notification
+          :state state
+          :acp-notification '((method . "$/cancel_request") (params (requestId . 0))))
+         (should (equal namespaces '(1 1))))))))
+
+(ert-deftest agent-shell-opencode-double-interrupt-and-tool-cleanup-test ()
+  "A second interrupt while closing is ignored, and closed tools are cleared."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let ((state agent-shell--state) (agent-shell-confirm-interrupt nil) sent)
+       (map-put! state :tool-calls '(("t1" (:status . "in_progress"))
+                                     ("t2" (:status . "pending") (:permission-request-id . 5))))
+       (cl-letf (((symbol-function 'acp-send-request) (lambda (&rest args) (push args sent)))
+                 ((symbol-function 'acp-send-response) #'ignore)
+                 ((symbol-function 'agent-shell--delete-fragment) #'ignore)
+                 ((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers) #'ignore)
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                 ((symbol-function 'message) #'ignore))
+         (funcall report "root" '((status . "active")))
+         (agent-shell-interrupt)
+         (agent-shell-interrupt)
+         (should (= (length sent) 1))
+         (should (equal (map-elt (plist-get (car sent) :request) :method) "session/close"))
+         (funcall (plist-get (car sent) :on-success) nil)
+         (should-not (agent-shell-opencode--running-tool-p state))
+         (funcall (plist-get (car sent) :on-success) '((configOptions . [])))
+         (should-not (map-elt state :opencode-interrupting)))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-delete-session-edge-cases-test ()
+  "Refusals report messages instead of signalling inside async response handlers."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let (sent notices)
+       (cl-letf (((symbol-function 'agent-shell-opencode--shell-state) (lambda () agent-shell--state))
+                 ((symbol-function 'agent-shell-initialized-p) (lambda () t))
+                 ((symbol-function 'agent-shell-buffers) (lambda () (list (current-buffer))))
+                 ((symbol-function 'agent-shell-cwd) (lambda () "/tmp"))
+                 ((symbol-function 'agent-shell--list-sessions)
+                  (lambda (&rest args)
+                    (funcall (plist-get args :on-success)
+                             '(((sessionId . "root") (title . "Open"))))))
+                 ((symbol-function 'acp-send-request)
+                  (lambda (&rest args) (push args sent)))
+                 ((symbol-function 'message)
+                  (lambda (fmt &rest args) (push (apply #'format fmt args) notices))))
+         (agent-shell-opencode-delete-session)
+         (should-not sent)
+         (should (equal notices '("No saved sessions to delete"))))))))
+
+(ert-deftest agent-shell-opencode-child-standard-compaction-and-empty-summary-test ()
+  "Child standard compaction updates and empty summary arrays are handled."
+  (with-temp-buffer
+    (let ((state (agent-shell--make-state :buffer (current-buffer))) rendered)
+      (map-put! state :session '((:id . "root")))
+      (cl-letf (((symbol-function 'agent-shell--update-fragment)
+                 (lambda (&rest args) (push (plist-get args :body) rendered))))
+        (agent-shell-opencode--observe-notification
+         (agent-shell-opencode-tests--child-event
+          state "child" "update"
+          '((sessionUpdate . "compaction_update") (compactionId . "c1") (status . "completed"))))
+        (let ((child (map-nested-elt (agent-shell-opencode--children state) '(:children "child"))))
+          (should (string-match-p "Context compaction: completed" (map-elt child :history))))
+        (agent-shell--on-notification
+         :state state
+         :acp-notification '((method . "session/update")
+                             (params (update (sessionUpdate . "compaction_update")
+                                             (compactionId . "c2")
+                                             (status . "completed")
+                                             (summary . [])))))
+        (should (equal rendered '("No summary was saved.")))))))
+
 (provide 'agent-shell-opencode-tests)
 ;;; agent-shell-opencode-tests.el ends here

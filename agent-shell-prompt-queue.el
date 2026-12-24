@@ -104,7 +104,7 @@ name with further text stays ordinary input and may merge."
       (and (not (and (fboundp 'agent-shell-codex-app-server-client-p)
                      (agent-shell-codex-app-server-client-p
                       (map-elt agent-shell--state :client))))
-           (string-match (rx string-start (* space) "/" (group (+ (not space)))) prompt)
+           (string-match (rx string-start (* (any space "\n\r")) "/" (group (+ (not (any space "\n\r"))))) prompt)
            (let ((name (match-string 1 prompt)))
              (seq-some (lambda (command) (equal (map-elt command 'name) name))
                        (map-elt agent-shell--state :available-commands))))))

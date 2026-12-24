@@ -1326,6 +1326,7 @@ would claim a capability we do not have."
      state request-id
      (list (cons :id request-id)
            (cons :tool-call-id tool-call-id)
+           (cons :namespace-id (map-elt state :request-count))
            ;; The adapter emits the `tool_call' before the elicitation
            ;; referencing it, so a question already showing as that
            ;; call's title would otherwise be rendered twice.
@@ -1369,6 +1370,7 @@ so every interaction mutates state and pushes a freshly built body."
   (when-let* ((elicitation (agent-shell-elicitation--get state id)))
     (agent-shell--update-fragment
      :state state
+     :namespace-id (map-elt elicitation :namespace-id)
      :block-id (format "elicitation-%s" id)
      :body (with-current-buffer (map-elt state :buffer)
              (agent-shell-elicitation--make-text
@@ -1392,7 +1394,9 @@ request rather than a session -- has no tool call behind it, so the
 settled form stays as the only record of what was asked."
   (if (agent-shell-elicitation--tool-call-records-p :state state :id id)
       (agent-shell--delete-fragment
-       :state state :block-id (format "elicitation-%s" id))
+       :state state
+       :namespace-id (map-elt (agent-shell-elicitation--get state id) :namespace-id)
+       :block-id (format "elicitation-%s" id))
     (agent-shell-elicitation--render :state state :id id)))
 
 (cl-defun agent-shell-elicitation--tool-call-records-p (&key state id)
