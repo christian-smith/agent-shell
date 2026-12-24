@@ -54,6 +54,7 @@
              sent notices)
         (map-put! agent-shell--state :agent-config config)
         (cl-letf (((symbol-function 'agent-shell--update-bootstrapping-fragment) #'ignore)
+                  ((symbol-function 'agent-shell-status-display--refresh) #'ignore)
                   ((symbol-function 'agent-shell--send-request)
                    (lambda (&rest args) (setq sent (plist-get args :request))))
                   ((symbol-function 'message)
@@ -399,6 +400,111 @@ VALUE is the status or update; ROOT defaults to root."
                        '(("c" nil nil) ("c" "Sum" t) ("c" "Summary" nil) ("d" "Too large" nil))))
         (agent-shell--list-sessions :state state :cwd "/example" :on-success (lambda (found) (setq sessions found)))
         (should (equal sessions '(((sessionId . "root")))))))))
+
+;; OpenCode withdraws a question once it is settled elsewhere, and lets one
+;; asked by a subagent outlast the prompt.
+(ert-deftest agent-shell-opencode-withdrawn-and-lasting-questions-test ()
+  "Withdrawn questions settle, and a turn's end keeps unanswered ones."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let ((state agent-shell--state) sent
+           (withdraw (lambda (id)
+                       (agent-shell--on-notification
+                        :state agent-shell--state
+                        :acp-notification `((method . "$/cancel_request")
+                                            (params (requestId . ,id)))))))
+       (cl-letf (((symbol-function 'acp-send-response)
+                  (lambda (&rest args) (push (plist-get args :response) sent)))
+                 ((symbol-function 'agent-shell--update-fragment) #'ignore)
+                 ((symbol-function 'agent-shell--delete-fragment) #'ignore)
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                 ((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers) #'ignore)
+                 ((symbol-function 'agent-shell-elicitation--jump-in-all-buffers) #'ignore))
+         (map-put! state :tool-calls '(("a" (:permission-request-id . 0) (:status . "pending"))
+                                       ("b" (:permission-request-id . 1) (:status . "pending"))))
+         (funcall withdraw 0)
+         (should (equal (map-nested-elt (car sent) '(:result outcome outcome)) "cancelled"))
+         (should-not (agent-shell--permission-pending-p :tool-call-id "a"))
+         (should (agent-shell--permission-pending-p :tool-call-id "b"))
+         (map-put! state :tool-calls nil)
+         (agent-shell--on-request
+          :state state
+          :acp-request '((id . 2) (method . "elicitation/create")
+                         (params (mode . "form") (message . "Which?")
+                                 (requestedSchema (type . "object")
+                                                  (properties (pick (type . "string")))))))
+         (agent-shell-elicitation--clear :state state)
+         (should (agent-shell-elicitation--pending-p))
+         (should-not (agent-shell--active-requests-p state))
+         (funcall withdraw 2)
+         (should (equal (map-nested-elt (car sent) '(:result action)) "cancel"))
+         (should-not (agent-shell-elicitation--pending-p))
+         (agent-shell-elicitation--clear :state state)
+         (should-not (map-elt state :elicitations))
+         ;; A request already answered needs nothing more.
+         (setq sent nil)
+         (funcall withdraw 2)
+         (should-not sent))))))
+
+(ert-deftest agent-shell-opencode-retry-and-prompt-note-test ()
+  "A scheduled retry shows as waiting, and the prompt tells of a running goal."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let* ((state agent-shell--state)
+            (retry (lambda (value)
+                     (agent-shell-opencode--observe-notification
+                      `((:state . ,state)
+                        (:acp-notification
+                         (method . "session/update")
+                         (params (sessionId . "root")
+                                 (update (sessionUpdate . "session_info_update")
+                                         (_meta (opencode/retry . ,value)))))))))
+            (note (lambda ()
+                    (when (overlayp agent-shell-opencode--prompt-note)
+                      (substring-no-properties
+                       (overlay-get agent-shell-opencode--prompt-note 'before-string)))))
+            (inhibit-message t))
+       (insert "OpenCode> ")
+       (setq-local comint-last-prompt (cons (copy-marker (point-min)) (copy-marker (point-max))))
+       (funcall report "root" '((status . "active") (rounds . 2) (maxRounds . 50)))
+       (should (string-prefix-p "Working on the goal, round 2 of 50.  Type" (funcall note)))
+       (let ((shell-maker--busy t))
+         (funcall retry `((attempt . 2) (error (type . "provider.internal"))
+                          (nextRetryAt . ,(format-time-string "%FT%T.000Z" (time-add nil 30) t))))
+         (should-not (funcall note))
+         (should (eq (agent-shell-status-display--status) 'waiting))
+         (should (string-match-p "Provider retry 2 at .* (provider.internal)"
+                                 (car (agent-shell-opencode--background-work state t))))
+         (funcall retry nil)
+         (should (eq (agent-shell-status-display--status) 'active)))
+       (cl-letf (((symbol-function 'agent-shell--start-idle-timer) #'ignore))
+         (funcall report "root" '((status . "complete"))))
+       (should-not (funcall note))
+       (when-let* ((timer (map-elt state :opencode-watch-timer))) (cancel-timer timer))))))
+
+(ert-deftest agent-shell-opencode-delete-session-test ()
+  "Deleting offers saved sessions that no shell has open."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (let (sent offered (inhibit-message t))
+       (cl-letf (((symbol-function 'agent-shell-opencode--shell-state) (lambda () agent-shell--state))
+                 ((symbol-function 'agent-shell-initialized-p) (lambda () t))
+                 ((symbol-function 'agent-shell-buffers) (lambda () (list (current-buffer))))
+                 ((symbol-function 'agent-shell-cwd) (lambda () "/tmp"))
+                 ((symbol-function 'agent-shell--list-sessions)
+                  (lambda (&rest args)
+                    (funcall (plist-get args :on-success)
+                             '(((sessionId . "root") (title . "Open"))
+                               ((sessionId . "old") (title . "Saved"))))))
+                 ((symbol-function 'completing-read)
+                  (lambda (_prompt choices &rest _) (setq offered choices) (caar choices)))
+                 ((symbol-function 'yes-or-no-p) (lambda (_) t))
+                 ((symbol-function 'acp-send-request)
+                  (lambda (&rest args) (setq sent (plist-get args :request)))))
+         (agent-shell-opencode-delete-session)
+         (should (equal (mapcar #'cdr offered) '("old")))
+         (should (equal (map-elt sent :method) "session/delete"))
+         (should (equal (map-nested-elt sent '(:params sessionId)) "old")))))))
 
 (ert-deftest agent-shell-opencode-child-notifications-and-views-test ()
   "Dedicated child text and lifecycle never enter the parent conversation."

@@ -53,6 +53,8 @@
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function agent-shell--mcp-servers "agent-shell")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
+(declare-function agent-shell--list-sessions "agent-shell")
+(declare-function agent-shell--live-input-prompt-p "agent-shell-prompt")
 (declare-function agent-shell--put-state "agent-shell")
 (declare-function agent-shell--resolve-path "agent-shell")
 (declare-function agent-shell--save-config-options "agent-shell")
@@ -69,6 +71,7 @@
 
 (defvar agent-shell--state)
 (defvar comint-input-ring)
+(defvar comint-last-prompt)
 
 (defvar agent-shell-outgoing-request-decorator-functions)
 
@@ -367,7 +370,50 @@ conversation.  Leave ordinary session updates to the shell."
     (agent-shell-opencode--observe-process event)
     (agent-shell-opencode--observe-goal event)
     (agent-shell-opencode--observe-status event)
+    (agent-shell-opencode--update-prompt-note (map-elt event :state))
     nil))
+
+(defvar-local agent-shell-opencode--prompt-note nil
+  "Overlay above the input prompt while OpenCode works without a prompt.")
+
+(defun agent-shell-opencode--update-prompt-note (state)
+  "Say above STATE's input prompt what OpenCode works on by itself, if anything.
+The prompt is live between turns, which alone would read as finished.
+For example:
+
+  Working on the goal, round 2 of 50.  Type to add a message, C-c C-c to stop.
+  OpenCode>"
+  (when (buffer-live-p (map-elt state :buffer))
+    (with-current-buffer (map-elt state :buffer)
+      (if-let* (((agent-shell--live-input-prompt-p comint-last-prompt))
+                ((not (shell-maker-busy)))
+                (work (if (agent-shell-status-display--goal-active-p)
+                          (let ((goal (agent-shell-status-display--goal)))
+                            (concat "Working on the goal"
+                                    (when (and (map-elt goal :round) (map-elt goal :max-rounds))
+                                      (format ", round %s of %s" (map-elt goal :round)
+                                              (map-elt goal :max-rounds)))))
+                        (when-let* ((work (agent-shell-opencode--background-work state nil)))
+                          (string-join work ", "))))
+                (start (marker-position (car comint-last-prompt)))
+                (end (marker-position (cdr comint-last-prompt)))
+                (note (propertize
+                       (concat work (substitute-command-keys
+                                     ".  Type to add a message, \\<agent-shell-mode-map>\\[agent-shell-interrupt] to stop.\n"))
+                       'face 'agent-shell-secondary)))
+          (progn
+            (unless (overlayp agent-shell-opencode--prompt-note)
+              ;; Output lands before the prompt, so keep it out of the overlay.
+              (setq agent-shell-opencode--prompt-note (make-overlay start end nil t)))
+            ;; Runs for every update, so avoid needless redisplay.
+            (unless (and (eql (overlay-start agent-shell-opencode--prompt-note) start)
+                         (eql (overlay-end agent-shell-opencode--prompt-note) end))
+              (move-overlay agent-shell-opencode--prompt-note start end))
+            (unless (equal (overlay-get agent-shell-opencode--prompt-note 'before-string) note)
+              (overlay-put agent-shell-opencode--prompt-note 'before-string note)))
+        (when (overlayp agent-shell-opencode--prompt-note)
+          (delete-overlay agent-shell-opencode--prompt-note)
+          (setq agent-shell-opencode--prompt-note nil))))))
 
 (defun agent-shell-opencode--make-goal (goal)
   "Convert OpenCode's GOAL object to the shell's goal alist, or nil."
@@ -487,12 +533,18 @@ wakes a session, so OpenCode also works while no prompt is running."
 
 (defun agent-shell-opencode--background-work (state busy)
   "Return descriptions of work in STATE outside a prompt, or nil.
-While BUSY with a prompt, OpenCode's work is part of that prompt."
-  (when-let* (((not busy))
-              (process (map-nested-elt state '(:client :process)))
+While BUSY with a prompt, OpenCode's work is part of that prompt, and
+only a scheduled provider retry counts, since it holds the prompt up."
+  (when-let* ((process (map-nested-elt state '(:client :process)))
               ((process-live-p process)))
-    (or (agent-shell-opencode--running-children state)
-        (when-let* ((worked-at (map-elt state :opencode-worked-at))
+    (or (when-let* (((or busy (agent-shell-status-display--goal-active-p)))
+                    (retry (map-elt state :opencode-retry))
+                    ;; An interrupt drops the retry without reporting it.
+                    ((< (float-time) (+ (map-elt retry :at) 60))))
+          (list (map-elt retry :description)))
+        (unless busy (agent-shell-opencode--running-children state))
+        (when-let* (((not busy))
+                    (worked-at (map-elt state :opencode-worked-at))
                     ;; A goal has its own label and counts as active.
                     ((not (agent-shell-status-display--goal-active-p)))
                     ((agent-shell-opencode--recent-p
@@ -526,6 +578,7 @@ While BUSY with a prompt, OpenCode's work is part of that prompt."
         (agent-shell-opencode--pause-goal
          "No update for 31 minutes, so another OpenCode process likely paused it"))
       (agent-shell-status-display--refresh)
+      (agent-shell-opencode--update-prompt-note state)
       (agent-shell-opencode--watch state))))
 
 (defun agent-shell-opencode--command-name (state prompt)
@@ -613,6 +666,7 @@ interrupts it and detaches it from the client, so attach it again."
                (setf (map-elt (cdr entry) :status) 'detached)))
            (agent-shell-opencode--pause-goal "Stopped by the user")
            (agent-shell-status-display--refresh)
+           (agent-shell-opencode--update-prompt-note state)
            (acp-send-request
             :client client :buffer buffer
             :request (acp-make-session-resume-request
@@ -644,6 +698,8 @@ interrupts it and detaches it from the client, so attach it again."
                             (when-let* ((title (map-nested-elt meta '(opencode/child-session title))))
                               (format " (%s)" title))
                             ":")))
+        (when (and (assq 'opencode/retry meta) (not (map-elt meta 'opencode/child-session)))
+          (agent-shell-opencode--note-retry (map-elt event :state) (map-elt meta 'opencode/retry)))
         ;; Don't echo provider error bodies or trigger another retry.
         (when-let* ((retry (map-elt meta 'opencode/retry)))
           (message "%s scheduled retry %s at %s%s" source
@@ -651,6 +707,20 @@ interrupts it and detaches it from the client, so attach it again."
                    (if-let* ((type (map-nested-elt retry '(error type)))) (format " (%s)" type) "")))
         (when-let* ((status (map-nested-elt meta '(opencode/compaction status))))
           (message "%s context compaction %s" source status))))))
+
+(defun agent-shell-opencode--note-retry (state retry)
+  "Show in STATE's shell that OpenCode waits for RETRY, or stopped if nil."
+  (when (buffer-live-p (map-elt state :buffer))
+    (with-current-buffer (map-elt state :buffer)
+      (agent-shell--put-state
+       state :opencode-retry
+       (when-let* ((at (ignore-errors (float-time (date-to-time (map-elt retry 'nextRetryAt))))))
+         (list (cons :at at)
+               (cons :description
+                     (format "Provider retry %s at %s (%s)" (map-elt retry 'attempt)
+                             (format-time-string "%T" at)
+                             (or (map-nested-elt retry '(error type)) "unknown error"))))))
+      (agent-shell-status-display--refresh))))
 
 (defun agent-shell-opencode--children (state)
   "Return STATE's bounded child cache for its current session."
@@ -933,6 +1003,45 @@ ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue."
   (when (> (length action) 4000)
     (user-error "OpenCode limits a goal to 4000 characters.  Save it to a file and set a goal naming that file"))
   (agent-shell-opencode--submit-command "goal" action))
+
+;;;###autoload
+(defun agent-shell-opencode-delete-session ()
+  "Permanently delete a saved OpenCode or DeepSeek session of this project.
+Sessions open in a shell are not offered."
+  (interactive)
+  (let* ((state (agent-shell-opencode--shell-state))
+         (buffer (map-elt state :buffer))
+         (fail (lambda (acp-error &rest _)
+                 (message "OpenCode did not delete a session: %s"
+                          (or (map-elt acp-error 'message) "unknown error")))))
+    (with-current-buffer buffer
+      (unless (agent-shell-initialized-p)
+        (user-error "Starting agent, please wait"))
+      (agent-shell--list-sessions
+       :state state :buffer buffer
+       :cwd (agent-shell--resolve-path (agent-shell-cwd))
+       :on-failure fail
+       :on-success
+       (lambda (sessions)
+         (let* ((open (mapcar (lambda (shell)
+                                (map-nested-elt (buffer-local-value 'agent-shell--state shell)
+                                                '(:session :id)))
+                              (agent-shell-buffers)))
+                (choices (seq-keep (lambda (session)
+                                     (let ((id (map-elt session 'sessionId)))
+                                       (unless (member id open)
+                                         (cons (format "%s  %s  %s" (map-elt session 'title)
+                                                       (map-elt session 'updatedAt) id)
+                                               id))))
+                                   sessions))
+                (choice (if choices (completing-read "Delete session: " choices nil t)
+                          (user-error "No saved sessions to delete"))))
+           (when (yes-or-no-p (format "Permanently delete %s? " choice))
+             (acp-send-request
+              :client (map-elt state :client) :buffer buffer
+              :request (acp-make-session-delete-request :session-id (cdr (assoc choice choices)))
+              :on-success (lambda (_) (message "Deleted %s" choice))
+              :on-failure fail))))))))
 
 ;;;###autoload
 (defun agent-shell-opencode-login ()

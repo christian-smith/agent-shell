@@ -416,7 +416,7 @@ For opencode coding agent, install with:
 curl -fsSL https://opencode.ai/install | bash
 #+end_src
 
-OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. Scheduled retries and context compactions appear in Emacs messages. OpenCode manages retries itself.
+OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. A question that OpenCode withdraws, for example because always allowing one request settled others like it, is marked cancelled. While OpenCode waits to retry a provider request, the mode line shows =[waiting 1]= with the time and error type in its tooltip. OpenCode manages retries itself.
 
 Use =M-x agent-shell-rename-session= to save a title for the current OpenCode session, or choose =Rename saved session...= in the resume picker. This also works with DeepSeek running through =opencode= or =opencode-private=. When ACP lacks title support, Agent Shell uses the same OpenCode executable and environment to run =api session.update=. This requires an OpenCode CLI with that operation. Renaming sends no model prompt.
 
@@ -426,11 +426,11 @@ When a session has a goal set with OpenCode's =/goal= command, the mode line sho
 
 Every OpenCode shell runs its own server on a shared database, and a server opening its first session pauses the goals that other servers were pursuing. Agent Shell shows those goals as paused; continue each with =/goal resume= in its own shell. If something outside Emacs paused the goal, the label changes after 31 minutes without updates.
 
-OpenCode can work while no prompt runs: slash commands return at once, and finished background work wakes the session. The mode line then shows =[waiting]= with the number of running child sessions, or 1 for other work. =M-x agent-shell-interrupt= also stops this work and an active goal. A slash command submitted while OpenCode is busy is queued until the turn ends, because OpenCode would read it as plain text. Skills and ordinary prompts can be steered into the turn.
+OpenCode can work while no prompt runs: slash commands return at once, and finished background work wakes the session. The input prompt stays available during such work and during a goal, with a line above it saying what OpenCode is working on. Text entered there joins that work. Except during a goal, the mode line also shows =[waiting]= with the number of running child sessions, or 1 for other work. =M-x agent-shell-interrupt= also stops this work and an active goal. A slash command submitted while OpenCode is busy is queued until the turn ends, because OpenCode would read it as plain text. Skills and ordinary prompts can be steered into the turn.
 
 Run =M-x agent-shell-opencode-compact= to submit the built-in =/compact= command when OpenCode advertises it. Wait until the shell is idle and the input area is empty so the command leaves your draft alone. Compactions appear in the shell with the summary that replaced the earlier conversation.
 
-Set =agent-shell-opencode-additional-directories= to directories outside the project that OpenCode may access without asking. Run =M-x agent-shell-opencode-login= to sign in to a model provider.
+Set =agent-shell-opencode-additional-directories= to directories outside the project that OpenCode may access without asking. Run =M-x agent-shell-opencode-login= to sign in to a model provider, and =M-x agent-shell-opencode-delete-session= to permanently delete a saved session that no shell has open.
 
 See https://opencode.ai/ for details.
 
@@ -1625,6 +1625,7 @@ always go to Evil modes if you need to with ~C-z~).
 |                                                       | agent-shell-openai-start-codex                          | Start an interactive Codex agent shell.                                        |
 |                                                       | agent-shell-openclaw-start-agent                        | Start an interactive OpenClaw agent shell.                                     |
 |                                                       | agent-shell-opencode-compact                            | Compact the current OpenCode or DeepSeek session.                              |
+|                                                       | agent-shell-opencode-delete-session                     | Permanently delete a saved OpenCode or DeepSeek session.                       |
 |                                                       | agent-shell-opencode-goal                               | Set, pause, resume or clear the current session's goal.                        |
 |                                                       | agent-shell-opencode-login                              | Sign in to a model provider through OpenCode.                                  |
 |                                                       | agent-shell-opencode-show-children                      | Show child sessions of OpenCode or DeepSeek.                                   |
