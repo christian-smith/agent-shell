@@ -873,6 +873,39 @@ VALUE is the status or update; ROOT defaults to root."
           :acp-notification '((method . "$/cancel_request") (params (requestId . 0))))
          (should (equal namespaces '(1 1))))))))
 
+(ert-deftest agent-shell-opencode-write-goal-test ()
+  "The goal the agent writes is queued once its turn ends, and only then."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (_report _process)
+     (map-put! agent-shell--state :available-commands '(((name . "goal"))))
+     (let* (submitted fail
+            (run (lambda (chunks event data)
+                   (map-put! agent-shell--state :pending-prompts nil)
+                   (agent-shell-opencode-write-goal "the parser")
+                   (dolist (chunk chunks)
+                     (agent-shell--emit-event :event 'agent-message-chunk
+                                              :data `((:text-chunk . ,chunk))))
+                   (should-not (map-elt agent-shell--state :pending-prompts))
+                   (agent-shell--emit-event :event event :data data)
+                   (should-not (map-elt agent-shell--state :event-subscriptions))
+                   (map-elt agent-shell--state :pending-prompts)))
+            (done '((:stop-reason . "end_turn"))))
+       (cl-letf (((symbol-function 'agent-shell--prompt-input) #'ignore)
+                 ((symbol-function 'message) #'ignore)
+                 ((symbol-function 'agent-shell-insert)
+                  (lambda (&rest args)
+                    (when fail (error "Not sent"))
+                    (setq submitted (plist-get args :text)))))
+         (should (equal (funcall run '("I put it in <goal> tags.\n<go" "al>\nShip it\n\nTest it" "\n</goal>") 'turn-complete done)
+                        '("/goal Ship it\n\nTest it")))
+         (should (string-suffix-p "The goal should cover: the parser" submitted))
+         (should-not (funcall run '("No goal") 'turn-complete done))
+         (should-not (funcall run '("<goal>Ship it</goal>") 'turn-complete '((:stop-reason . "cancelled"))))
+         (should-not (funcall run '("<goal>Ship it</goal>") 'turn-failed nil))
+         (setq fail t)
+         (should-error (agent-shell-opencode-write-goal))
+         (should-not (map-elt agent-shell--state :event-subscriptions)))))))
+
 (ert-deftest agent-shell-opencode-long-goal-test ()
   "A goal over OpenCode's limit is saved whole, and the goal sent names the file."
   (let* ((directory (make-temp-file "agent-shell-goals-" t))

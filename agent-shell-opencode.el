@@ -44,6 +44,8 @@
 (declare-function agent-shell-shell-buffer "agent-shell")
 (declare-function agent-shell-initialized-p "agent-shell")
 (declare-function agent-shell-insert "agent-shell")
+(declare-function agent-shell-subscribe-to "agent-shell")
+(declare-function agent-shell-unsubscribe "agent-shell")
 (declare-function agent-shell--prompt-input "agent-shell")
 (declare-function agent-shell--state "agent-shell")
 (declare-function agent-shell--save-tool-call "agent-shell")
@@ -1098,8 +1100,9 @@ lifecycle.  Refuse active turns and nonempty drafts."
   (interactive)
   (agent-shell-opencode--submit-command "compact"))
 
-(defun agent-shell-opencode--submit-command (name &optional arguments)
-  "Submit the advertised command NAME with ARGUMENTS in the current shell."
+(defun agent-shell-opencode--command-buffer (name)
+  "Return the current shell's buffer if the command NAME can be submitted now.
+Signal the reason otherwise."
   (let* ((state (agent-shell-opencode--shell-state))
          (buffer (map-elt state :buffer)))
     (with-current-buffer buffer
@@ -1111,9 +1114,14 @@ lifecycle.  Refuse active turns and nonempty drafts."
                         (map-elt state :available-commands))
         (user-error "This server has not advertised /%s" name))
       (when (agent-shell--prompt-input)
-        (user-error "Submit or clear the current draft first"))
-      (agent-shell-insert :text (string-join (delq nil (list (concat "/" name) arguments)) " ")
-                          :submit t :no-focus t :shell-buffer buffer))))
+        (user-error "Submit or clear the current draft first")))
+    buffer))
+
+(defun agent-shell-opencode--submit-command (name &optional arguments)
+  "Submit the advertised command NAME with ARGUMENTS in the current shell."
+  (agent-shell-insert :text (string-join (delq nil (list (concat "/" name) arguments)) " ")
+                      :submit t :no-focus t
+                      :shell-buffer (agent-shell-opencode--command-buffer name)))
 
 ;;;###autoload
 (defun agent-shell-opencode-goal (action)
@@ -1131,6 +1139,64 @@ An objective can have any length (see `agent-shell-opencode--shorten-goal')."
   (when (string-empty-p (string-trim action))
     (user-error "No objective given"))
   (agent-shell-opencode--submit-command "goal" action))
+
+(defconst agent-shell-opencode--write-goal-prompt
+  "Write an ambitious goal for this effort. You will then pursue it unattended, round after round, and a reviewer will check after each round whether it is met.
+
+State the outcome, the scope and constraints, and how to verify that it is complete. Include the context you need or name the files that hold it, because this conversation may be compacted. Keep to the scope and permissions I have given you. Prefer at most 4000 characters, but use more if something important would be lost.
+
+Do not start on the goal in this turn. End your reply with the complete goal between <goal> and </goal> tags. It is set automatically when this turn ends."
+  "Prompt with which `agent-shell-opencode-write-goal' asks for a goal.")
+
+(defun agent-shell-opencode--written-goal (reply)
+  "Return the goal between the last <goal> tags in REPLY, or nil.
+For example:
+
+  \"Here it is: <goal>Ship it</goal>\" => \"Ship it\""
+  (with-temp-buffer
+    (insert reply)
+    (when-let* ((end (search-backward "</goal>" nil t))
+                ((search-backward "<goal>" nil t))
+                (goal (string-trim (buffer-substring (match-end 0) end)))
+                ((not (string-empty-p goal))))
+      goal)))
+
+;;;###autoload
+(defun agent-shell-opencode-write-goal (&optional focus)
+  "Have the agent write a goal for the current work, then set it.
+FOCUS says what the goal should cover, if not the conversation so far.
+Interrupting the turn in which the agent writes the goal sets none."
+  (interactive (list (read-string "What should the goal cover? (default: the work so far) ")))
+  (let ((buffer (agent-shell-opencode--command-buffer "goal"))
+        (reply "")
+        token)
+    (setq token
+          (agent-shell-subscribe-to
+           :shell-buffer buffer
+           :on-event
+           (lambda (event)
+             (pcase (map-elt event :event)
+               ('agent-message-chunk
+                (setq reply (concat reply (map-nested-elt event '(:data :text-chunk)))))
+               ((or 'turn-complete 'turn-failed 'clean-up)
+                (agent-shell-unsubscribe :subscription token)
+                (when (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
+                  (if-let* ((goal (agent-shell-opencode--written-goal reply)))
+                      ;; The shell submits its queue right after this event.
+                      (agent-shell--prompt-queue-enqueue :prompt (concat "/goal " goal))
+                    (message "%s: no goal was set, as the reply has none between <goal> tags"
+                             (buffer-name buffer)))))))))
+    (condition-case err
+        (agent-shell-insert
+         :shell-buffer buffer
+         :text (concat agent-shell-opencode--write-goal-prompt
+                       (unless (string-blank-p (or focus ""))
+                         (concat "\n\nThe goal should cover: " (string-trim focus))))
+         :submit t :no-focus t)
+      (error
+       (with-current-buffer buffer
+         (agent-shell-unsubscribe :subscription token))
+       (signal (car err) (cdr err))))))
 
 ;;;###autoload
 (defun agent-shell-opencode-delete-session ()
