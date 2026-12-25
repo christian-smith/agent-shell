@@ -50,6 +50,7 @@
 (declare-function agent-shell--active-input-accepted "agent-shell")
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
+(declare-function agent-shell--dot-subdir "agent-shell")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function agent-shell--mcp-servers "agent-shell")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
@@ -329,8 +330,54 @@ Unlike the identifier, this also holds for configurations derived from
          (unless (agent-shell-status-display--goal-active-p)
            (agent-shell--put-state state :opencode-retry nil))
          (agent-shell-opencode--update-prompt-note state)
-         request)
+         (agent-shell-opencode--shorten-goal request))
         (_ request)))))
+
+(defconst agent-shell-opencode--goal-limit 4000
+  "Longest goal OpenCode accepts, in UTF-16 units.  It has no setting for this.")
+
+(defun agent-shell-opencode--shorten-goal (request)
+  "Return the prompt REQUEST, moving a goal too long for OpenCode to a file.
+The goal sent instead starts the same way and names the file.  OpenCode
+repeats it each round, so the file stays known after a compaction.
+For example:
+
+  /goal Port the parser...
+
+  => /goal Port the ... [Cut short.  The complete objective is in the
+     file /project/.agent-shell/goals/20261225-072337-120.md. ...]"
+  (let* ((case-fold-search nil)
+         (size (lambda (text) (/ (length (encode-coding-string text 'utf-16le)) 2)))
+         (blocks (append (map-nested-elt request '(:params prompt)) nil))
+         (text-p (lambda (block) (equal (map-elt block 'type) "text")))
+         (text (mapconcat (lambda (block) (map-elt block 'text))
+                          (seq-filter text-p blocks) "\n"))
+         (objective (when (string-match (rx string-start (* (any " \t\n\r"))
+                                            "/goal" (+ (any " \t\n\r")))
+                                        text)
+                      (string-trim (substring text (match-end 0)))))
+         ;; OpenCode joins the words of a command with single spaces.
+         (joined (when objective (string-join (split-string objective) " "))))
+    (if (or (not joined) (<= (funcall size joined) agent-shell-opencode--goal-limit))
+        request
+      (let* ((file (expand-file-name (format-time-string "%Y%m%d-%H%M%S-%3N.md")
+                                     (agent-shell--dot-subdir "goals")))
+             (note (format "... [Cut short.  The complete objective is in the file %s.  Read all of that file before you start, and again whenever its contents are no longer in the conversation.  The objective is met only when everything in that file is done.]"
+                           (file-local-name (agent-shell--resolve-path file))))
+             (room (- agent-shell-opencode--goal-limit (funcall size note)))
+             (start (substring joined 0 (min room (length joined))))
+             (coding-system-for-write 'utf-8-unix))
+        ;; Characters outside the basic plane take two units each.
+        (when (> (funcall size start) room)
+          (setq start (substring start 0 (/ room 2))))
+        (write-region (concat objective "\n") nil file nil 'silent nil 'excl)
+        (message "OpenCode limits a goal to %d characters, so the whole goal is in %s"
+                 agent-shell-opencode--goal-limit file)
+        (setq request (copy-tree request))
+        (setf (map-elt (map-elt request :params) 'prompt)
+              (vconcat (list `((type . "text") (text . ,(concat "/goal " start note))))
+                       (seq-remove text-p blocks)))
+        request))))
 
 (defun agent-shell-opencode--negotiate (request)
   "Return the initialize REQUEST asking for child sessions and compaction.
@@ -1062,7 +1109,8 @@ lifecycle.  Refuse active turns and nonempty drafts."
 ;;;###autoload
 (defun agent-shell-opencode-goal (action)
   "Set, pause, resume or clear the current session's goal.
-ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue."
+ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue.
+An objective can have any length (see `agent-shell-opencode--shorten-goal')."
   (interactive
    (let* ((state (agent-shell-opencode--shell-state))
           (goal (with-current-buffer (map-elt state :buffer) (agent-shell-status-display--goal)))
@@ -1073,8 +1121,6 @@ ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue."
      (list (if (equal choice "set") (read-string "Objective: ") choice))))
   (when (string-empty-p (string-trim action))
     (user-error "No objective given"))
-  (when (> (length action) 4000)
-    (user-error "OpenCode limits a goal to 4000 characters.  Save it to a file and set a goal naming that file"))
   (agent-shell-opencode--submit-command "goal" action))
 
 ;;;###autoload

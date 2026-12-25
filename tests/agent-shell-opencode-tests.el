@@ -374,7 +374,6 @@ VALUE is the status or update; ROOT defaults to root."
                   (lambda (&rest args) (push (plist-get args :text) submitted))))
          (agent-shell-opencode-goal "Ship it")
          (agent-shell-opencode-goal "pause")
-         (should-error (agent-shell-opencode-goal (make-string 4001 ?x)) :type 'user-error)
          (should (equal submitted '("/goal pause" "/goal Ship it"))))))))
 
 (ert-deftest agent-shell-opencode-compaction-and-session-list-test ()
@@ -873,6 +872,44 @@ VALUE is the status or update; ROOT defaults to root."
           :state state
           :acp-notification '((method . "$/cancel_request") (params (requestId . 0))))
          (should (equal namespaces '(1 1))))))))
+
+(ert-deftest agent-shell-opencode-long-goal-test ()
+  "A goal over OpenCode's limit is saved whole, and the goal sent names the file."
+  (let* ((directory (make-temp-file "agent-shell-goals-" t))
+         (agent-shell-dot-subdir-function (lambda (subdir) (expand-file-name subdir directory)))
+         (attachment '((type . "resource_link") (name . "a") (uri . "file:///a")))
+         (shorten (lambda (text)
+                    (append (map-nested-elt
+                             (agent-shell-opencode--shorten-goal
+                              `((:method . "session/prompt")
+                                (:params (sessionId . "s")
+                                         (prompt . [((type . "text") (text . ,text)) ,attachment]))))
+                             '(:params prompt))
+                            nil)))
+         (size (lambda (text) (/ (length (encode-coding-string text 'utf-16le)) 2))))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-cwd) (lambda () directory))
+                  ((symbol-function 'message) #'ignore))
+          ;; Whatever OpenCode accepts goes out unchanged, as do other prompts.
+          (dolist (text (list "/goal pause"
+                              (concat "/goal " (make-string 4000 ?x))
+                              (concat "/goal a" (make-string 5000 ?\n) "b")
+                              (concat "/goals " (make-string 5000 ?x))
+                              (make-string 5000 ?x)))
+            (should (equal (map-elt (car (funcall shorten text)) 'text) text)))
+          (should-not (file-exists-p (expand-file-name "goals" directory)))
+          (dolist (objective (list (concat "First line\nSecond line\n" (make-string 5000 ?x))
+                                   (make-string 3000 #x1f600)))
+            (let* ((blocks (funcall shorten (concat "/goal " objective)))
+                   (sent (string-remove-prefix "/goal " (map-elt (car blocks) 'text)))
+                   (file (and (string-match "in the file \\(.+?\\.md\\)\\." sent)
+                              (match-string 1 sent))))
+              (should (<= (funcall size sent) 4000))
+              (should (string-prefix-p (substring objective 0 10) sent))
+              (should (equal (cdr blocks) (list attachment)))
+              (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                             (concat objective "\n"))))))
+      (delete-directory directory t))))
 
 (ert-deftest agent-shell-opencode-double-interrupt-and-tool-cleanup-test ()
   "A second interrupt while closing is ignored, and closed tools are cleared."
