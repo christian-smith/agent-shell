@@ -1127,7 +1127,8 @@ Signal the reason otherwise."
 (defun agent-shell-opencode-goal (action)
   "Set, pause, resume or clear the current session's goal.
 ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue.
-An objective can have any length (see `agent-shell-opencode--shorten-goal')."
+An objective can have any length (see `agent-shell-opencode--shorten-goal').
+If it is blank, have the agent write one with `agent-shell-opencode-write-goal'."
   (interactive
    (let* ((state (agent-shell-opencode--shell-state))
           (goal (with-current-buffer (map-elt state :buffer) (agent-shell-status-display--goal)))
@@ -1135,10 +1136,12 @@ An objective can have any length (see `agent-shell-opencode--shorten-goal')."
                    (format "Goal (%s): " (or (map-elt goal :status) "none reported"))
                    '("set" "pause" "resume" "clear") nil t nil nil
                    (pcase (map-elt goal :status) ("active" "pause") ("paused" "resume") (_ "set")))))
-     (list (if (equal choice "set") (read-string "Objective: ") choice))))
-  (when (string-empty-p (string-trim action))
-    (user-error "No objective given"))
-  (agent-shell-opencode--submit-command "goal" action))
+     (list (if (equal choice "set")
+               (read-string "Objective (empty to have the agent write it): ")
+             choice))))
+  (if (string-blank-p action)
+      (agent-shell-opencode-write-goal)
+    (agent-shell-opencode--submit-command "goal" action)))
 
 (defconst agent-shell-opencode--write-goal-prompt
   "Write an ambitious goal for this effort. You will then pursue it unattended, round after round, and a reviewer will check after each round whether it is met.

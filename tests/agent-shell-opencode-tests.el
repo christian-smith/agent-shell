@@ -362,7 +362,7 @@ VALUE is the status or update; ROOT defaults to root."
          (should (equal (nreverse submitted) '("first" "/goal Ship /it" "last"))))))))
 
 (ert-deftest agent-shell-opencode-goal-command-test ()
-  "The goal command submits /goal and explains OpenCode's length limit."
+  "The goal command submits /goal, or asks the agent for a goal if given none."
   (agent-shell-opencode-tests--call-with-goal-shell
    (lambda (_report _process)
      (let (submitted)
@@ -374,7 +374,9 @@ VALUE is the status or update; ROOT defaults to root."
                   (lambda (&rest args) (push (plist-get args :text) submitted))))
          (agent-shell-opencode-goal "Ship it")
          (agent-shell-opencode-goal "pause")
-         (should (equal submitted '("/goal pause" "/goal Ship it"))))))))
+         (should (equal submitted '("/goal pause" "/goal Ship it")))
+         (agent-shell-opencode-goal " ")
+         (should (equal (car submitted) agent-shell-opencode--write-goal-prompt)))))))
 
 (ert-deftest agent-shell-opencode-compaction-and-session-list-test ()
   "Compactions share one fragment, and subagent sessions are not offered."
