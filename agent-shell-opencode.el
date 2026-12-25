@@ -51,6 +51,7 @@
 (declare-function agent-shell--active-requests-p "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell--dot-subdir "agent-shell")
+(declare-function agent-shell--dot-subdir-in-repo "agent-shell")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function agent-shell--mcp-servers "agent-shell")
 (declare-function agent-shell--prompt-queue-enqueue "agent-shell-prompt-queue")
@@ -72,6 +73,7 @@
 (declare-function term-char-mode "term")
 (declare-function term-mode "term")
 
+(defvar agent-shell-dot-subdir-function)
 (defvar agent-shell--state)
 (defvar agent-shell-persistent-prompt-enabled)
 (defvar comint-input-ring)
@@ -360,7 +362,14 @@ For example:
          (joined (when objective (string-join (split-string objective) " "))))
     (if (or (not joined) (<= (funcall size joined) agent-shell-opencode--goal-limit))
         request
-      (let* ((file (expand-file-name (format-time-string "%Y%m%d-%H%M%S-%3N.md")
+      (let* ((directory-function agent-shell-dot-subdir-function)
+             ;; The agent reads the file, so it must be on the agent's host.
+             (agent-shell-dot-subdir-function
+              (if (equal (file-remote-p (funcall directory-function "goals"))
+                         (file-remote-p (agent-shell-cwd)))
+                  directory-function
+                #'agent-shell--dot-subdir-in-repo))
+             (file (expand-file-name (format-time-string "%Y%m%d-%H%M%S-%3N.md")
                                      (agent-shell--dot-subdir "goals")))
              (note (format "... [Cut short.  The complete objective is in the file %s.  Read all of that file before you start, and again whenever its contents are no longer in the conversation.  The objective is met only when everything in that file is done.]"
                            (file-local-name (agent-shell--resolve-path file))))
@@ -368,8 +377,8 @@ For example:
              (start (substring joined 0 (min room (length joined))))
              (coding-system-for-write 'utf-8-unix))
         ;; Characters outside the basic plane take two units each.
-        (when (> (funcall size start) room)
-          (setq start (substring start 0 (/ room 2))))
+        (while (> (funcall size start) room)
+          (setq start (substring start 0 (- (/ (1+ (- (funcall size start) room)) 2)))))
         (write-region (concat objective "\n") nil file nil 'silent nil 'excl)
         (message "OpenCode limits a goal to %d characters, so the whole goal is in %s"
                  agent-shell-opencode--goal-limit file)
