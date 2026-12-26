@@ -13778,6 +13778,13 @@ For example:
         (cons "session_id" (map-nested-elt agent-shell--state '(:session :id)))
         (cons "model" (map-nested-elt agent-shell--state '(:session :model-id)))))
 
+(defvar-local agent-shell--transcript-incomplete nil
+  "Non-nil when some output of this shell is missing from its transcript.
+The shell then holds the only copy of that output.")
+
+(defvar-local agent-shell--transcript-written nil
+  "Path of the transcript this shell last wrote output to.")
+
 (defun agent-shell--ensure-transcript-file ()
   "Return the transcript file path, creating it with header if needed.
 
@@ -13802,6 +13809,9 @@ the transcript only when the working directory no longer exists."
 
 ")
              nil filepath nil 'no-message)
+            ;; A file that vanished took the earlier output with it.
+            (when (equal filepath agent-shell--transcript-written)
+              (setq agent-shell--transcript-incomplete t))
             (message "Created %s"
                      (agent-shell--shorten-paths filepath t)))
         (error
@@ -13951,10 +13961,6 @@ For example:
     (mapconcat #'identity (nreverse result) "\n")))
 
 
-(defvar-local agent-shell--transcript-incomplete nil
-  "Non-nil when some output of this shell is missing from its transcript.
-The shell then holds the only copy of that output.")
-
 (cl-defun agent-shell--append-transcript (&key text file-path agent-message-key)
   "Append TEXT to the transcript at FILE-PATH.
 Note a failure in `agent-shell--transcript-incomplete'.
@@ -13969,7 +13975,8 @@ unless the previous write was a chunk of the same message."
       (condition-case err
           (progn
             (write-region text nil file-path t 'no-message)
-            (setq agent-shell--transcript-agent-message message))
+            (setq agent-shell--transcript-written file-path
+                  agent-shell--transcript-agent-message message))
         (error
          (setq agent-shell--transcript-incomplete t)
          (message "Transcript write failed; will retry: %s"

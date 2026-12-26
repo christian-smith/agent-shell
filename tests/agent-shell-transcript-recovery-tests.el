@@ -48,5 +48,23 @@
                                      (buffer-string)))))
       (delete-directory root t))))
 
+(ert-deftest agent-shell-transcript-notes-lost-file ()
+  "A transcript recreated after it vanished misses the earlier output."
+  (let* ((root (make-temp-file "transcript-lost-" t))
+         (file (expand-file-name "transcript.md" root)))
+    (unwind-protect
+        (with-temp-buffer
+          (setq major-mode 'agent-shell-mode)
+          (setq default-directory (file-name-as-directory root))
+          (setq-local agent-shell--transcript-file file)
+          (agent-shell--append-transcript :text "one\n" :file-path file)
+          (agent-shell--append-transcript :text "two\n" :file-path file)
+          (should-not agent-shell--transcript-incomplete)
+          (delete-file file)
+          (agent-shell--append-transcript :text "three\n" :file-path file)
+          (should (file-exists-p file))
+          (should agent-shell--transcript-incomplete))
+      (delete-directory root t))))
+
 (provide 'agent-shell-transcript-recovery-tests)
 ;;; agent-shell-transcript-recovery-tests.el ends here
