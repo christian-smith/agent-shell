@@ -13951,11 +13951,17 @@ For example:
     (mapconcat #'identity (nreverse result) "\n")))
 
 
+(defvar-local agent-shell--transcript-incomplete nil
+  "Non-nil when some output of this shell is missing from its transcript.
+The shell then holds the only copy of that output.")
+
 (cl-defun agent-shell--append-transcript (&key text file-path agent-message-key)
   "Append TEXT to the transcript at FILE-PATH.
+Note a failure in `agent-shell--transcript-incomplete'.
 When AGENT-MESSAGE-KEY identifies a streamed chunk, write a heading
 unless the previous write was a chunk of the same message."
-  (when (and file-path (agent-shell--ensure-transcript-file))
+  (if (not (and file-path (agent-shell--ensure-transcript-file)))
+      (setq agent-shell--transcript-incomplete t)
     (let ((message (when agent-message-key (cons file-path agent-message-key))))
       (when (and message (not (equal message agent-shell--transcript-agent-message)))
         (setq text (concat (format "\n## Agent (%s)\n\n" (format-time-string "%F %T"))
@@ -13965,6 +13971,7 @@ unless the previous write was a chunk of the same message."
             (write-region text nil file-path t 'no-message)
             (setq agent-shell--transcript-agent-message message))
         (error
+         (setq agent-shell--transcript-incomplete t)
          (message "Transcript write failed; will retry: %s"
                   (error-message-string err)))))))
 

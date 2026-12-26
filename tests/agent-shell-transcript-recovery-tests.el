@@ -13,11 +13,14 @@
           (setq default-directory (file-name-as-directory root))
           (setq-local agent-shell--transcript-file file)
           (agent-shell--append-transcript :text "original\n" :file-path file)
+          (should-not agent-shell--transcript-incomplete)
           (cl-letf (((symbol-function 'write-region)
                      (lambda (&rest _) (signal 'file-error '("No space left on device")))))
             (agent-shell--append-transcript :text "failed\n" :file-path file))
           (should (equal agent-shell--transcript-file file))
           (agent-shell--append-transcript :text "resumed\n" :file-path file)
+          ;; Later writes do not bring back what is missing.
+          (should agent-shell--transcript-incomplete)
           (with-temp-buffer
             (insert-file-contents file)
             (should (string-suffix-p "original\nresumed\n" (buffer-string)))))
