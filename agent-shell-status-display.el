@@ -67,6 +67,12 @@ stays unread until its window is selected or used."
 (defvar-local agent-shell-status-display--unread nil
   "Non-nil when this shell's last turn ended unseen.")
 
+(defvar agent-shell-status-display-unread-function #'always
+  "Function that decides whether an ended turn counts as unseen.
+It is called without arguments in the shell.  When it returns nil, for
+example because the turn only answered another program, the shell shows as
+idle.  Questions and failures always show.")
+
 (defvar-local agent-shell-status-display--last-status nil
   "Display state the mode line last showed, to notice work ending.")
 
@@ -284,9 +290,12 @@ and Emacs was used within `agent-shell-status-display-read-idle-seconds'."
          (or (null idle) (< (float-time idle) agent-shell-status-display-read-idle-seconds)))))
 
 (defun agent-shell-status-display--mark-unread ()
-  "Mark the current shell's ended turn unseen unless the user is reading it."
+  "Mark the current shell's ended turn unseen unless the user is reading it.
+`agent-shell-status-display-unread-function' can keep it seen too."
   (setq agent-shell-status-display--unread
-        (not (agent-shell-status-display--being-read-p)))
+        (and (not (agent-shell-status-display--being-read-p))
+             (funcall agent-shell-status-display-unread-function)
+             t))
   (force-mode-line-update t))
 
 (defun agent-shell-status-display--mark-read (&rest _)
@@ -308,7 +317,8 @@ end of waiting counts as a turn ending."
       (setq agent-shell-status-display--since (current-time)))
     (setq agent-shell-status-display--last-status status)
     (if (and (eq previous 'waiting) (eq status 'seen)
-             (not (agent-shell-status-display--being-read-p)))
+             (not (agent-shell-status-display--being-read-p))
+             (funcall agent-shell-status-display-unread-function))
         (progn (setq agent-shell-status-display--unread t)
                (setq agent-shell-status-display--last-status 'ready)
                'ready)

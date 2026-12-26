@@ -206,7 +206,17 @@
             ;; Background work ending out of sight counts as a turn ending.
             (agent-shell-status-display--note-status 'waiting)
             (should (eq (agent-shell-status-display--note-status 'seen) 'ready))
-            (should (eq (agent-shell-status-display--status) 'ready))))
+            (should (eq (agent-shell-status-display--status) 'ready))
+            ;; A turn that is not for the user stays seen, but a failure shows.
+            (let ((agent-shell-status-display-unread-function #'ignore))
+              (agent-shell-status-display--on-event
+               '((:event . turn-complete) (:data . ((:stop-reason . "end_turn")))))
+              (should (eq (agent-shell-status-display--status) 'seen))
+              (agent-shell-status-display--note-status 'waiting)
+              (should (eq (agent-shell-status-display--note-status 'seen) 'seen))
+              (agent-shell-status-display--on-event
+               '((:event . turn-complete) (:data . ((:stop-reason . "refusal")))))
+              (should (eq (agent-shell-status-display--status) 'failed)))))
       (kill-buffer shell))))
 
 (ert-deftest agent-shell-status-display-overview-and-waiting-label ()
