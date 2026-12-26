@@ -136,21 +136,33 @@ and leaves :pending-prompts empty.  With merging off, submits
                          (max 1 (or (cl-position-if #'agent-shell--runs-alone-p pending)
                                     (length pending)))
                        1)))
-    (map-put! agent-shell--state :pending-prompts (seq-drop pending count))
-    ;; The turn just ended, so the persistent prompt may hold text the user
-    ;; started typing and has not submitted.  Submitting the queued prompt
-    ;; inserts at `point-max', which would put it ahead of that draft and
-    ;; send the two as one message.  Set the draft aside and type it back
-    ;; into the prompt the submission leaves behind.
-    (let ((draft (and agent-shell-persistent-prompt-enabled
-                      (agent-shell--take-prompt-input))))
-      (agent-shell--insert-to-shell-buffer
-       :text (string-join (seq-take pending count) "\n\n")
-       :submit t
-       :no-focus t)
+    (let ((state agent-shell--state)
+          (request (map-elt agent-shell--state :request-count))
+          submitted)
+      ;; Dequeue before submission, which can finish synchronously.
+      (map-put! state :pending-prompts (seq-drop pending count))
+      (unwind-protect
+          (progn
+            (agent-shell--submit-preserving-draft (string-join (seq-take pending count) "\n\n"))
+            (setq submitted t))
+        ;; Never resend a prompt that started before the error.
+        (when (and (not submitted) (equal request (map-elt state :request-count)))
+          (map-put! state :pending-prompts
+                    (append (seq-take pending count) (map-elt state :pending-prompts))))))))
+
+(defun agent-shell--submit-preserving-draft (prompt)
+  "Submit PROMPT without including or trimming a persistent input draft."
+  (let* ((start (and agent-shell-persistent-prompt-enabled (agent-shell--prompt-input-start)))
+         (draft (and start (< start (point-max)) (buffer-substring start (point-max))))
+         (offset (and draft (>= (point) start) (- (point) start))))
+    (when draft (delete-region start (point-max)))
+    (unwind-protect
+        (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t)
       (when draft
         (goto-char (point-max))
-        (insert draft)))))
+        (let ((new-start (point)))
+          (insert draft)
+          (when offset (goto-char (+ new-start offset))))))))
 
 (defun agent-shell--prompt-queue-summary ()
   "Return the pending prompts as a numbered list, headed by their count.

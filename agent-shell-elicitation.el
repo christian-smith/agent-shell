@@ -1415,6 +1415,9 @@ settled form stays as the only record of what was asked."
     (with-current-buffer viewport-buffer
       (agent-shell-elicitation-jump-to-latest-form))))
 
+(defvar agent-shell-elicitation--answering nil
+  "Forms being answered during a reentrant transport write.")
+
 (cl-defun agent-shell-elicitation--respond (&key state id action)
   "Answer elicitation ID in STATE with ACTION and settle its form.
 
@@ -1422,14 +1425,16 @@ ACTION is one of `accept', `decline' or `cancel'.  Answering an
 elicitation that already settled is a no-op, so a racing interrupt
 cannot respond to one request twice."
   (when-let* ((elicitation (agent-shell-elicitation--get state id))
-              ((eq (map-elt elicitation :status) 'pending)))
-    (acp-send-response
-     :client (map-elt state :client)
-     :response (agent-shell-elicitation--make-response
-                :request-id id
-                :action action
-                :fields (map-elt elicitation :fields)
-                :values (map-elt elicitation :values)))
+              ((eq (map-elt elicitation :status) 'pending))
+              ((not (memq elicitation agent-shell-elicitation--answering))))
+    (let ((agent-shell-elicitation--answering (cons elicitation agent-shell-elicitation--answering)))
+      (acp-send-response
+       :client (map-elt state :client)
+       :response (agent-shell-elicitation--make-response
+                  :request-id id
+                  :action action
+                  :fields (map-elt elicitation :fields)
+                  :values (map-elt elicitation :values))))
     (agent-shell-elicitation--put
      state id
      (agent-shell-elicitation--assoc-put

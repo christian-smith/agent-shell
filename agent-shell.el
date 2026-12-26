@@ -3284,19 +3284,17 @@ When SHELL-BUFFER is non-nil, check that buffer instead of the current one.
 Returns one of:
   `failed'  - Shell can't be used, for example its session couldn't
               be resumed (see `:failure' in `agent-shell--state').
-  `busy'    - Agent is actively processing.
+  `busy'    - Agent is processing a prompt or pursuing an active goal.
   `blocked' - Agent is waiting for a permission response.
   `ready'   - Agent is idle and ready for input."
   (with-current-buffer (or shell-buffer (current-buffer))
     (cond
      ((map-elt agent-shell--state :failure) 'failed)
-     ((and (shell-maker-busy)
-           (or (agent-shell--permission-pending-p)
-               (agent-shell-elicitation--pending-p))) 'blocked)
-     (t
-      (if (shell-maker-busy)
-          'busy
-        'ready)))))
+     ((or (shell-maker-busy) (agent-shell-status-display--goal-active-p))
+      (if (or (agent-shell--permission-pending-p) (agent-shell-elicitation--pending-p))
+          'blocked
+        'busy))
+     (t 'ready))))
 
 (defun agent-shell--sync-status ()
   "Emit `status-changed' if `agent-shell-status' moved since last emitted.
@@ -3310,7 +3308,7 @@ For example, submitting a prompt emits `status-changed' with :status
 `busy', and the turn ending emits it again with `ready'."
   (when-let* ((status (ignore-errors (agent-shell-status)))
               ((not (eq status (map-elt (agent-shell--state) :status)))))
-    (map-put! (agent-shell--state) :status status)
+    (agent-shell--put-state (agent-shell--state) :status status)
     (agent-shell--emit-event :event 'status-changed
                              :data (list (cons :status status)))))
 
@@ -4687,22 +4685,9 @@ Clears STATE's `:expanded-activity-group'."
                        :output body-text)
                 :file-path agent-shell--transcript-file))
              ;; Hide permission after sending response.
-             ;; Status is completed or failed so the user
-             ;; likely selected one of: accepted/rejected/always.
-             ;; Remove stale permission dialog.
-             (when (and (member (map-nested-elt acp-notification '(params update status))
-                                '("completed" "failed"))
-                        (map-nested-elt state (list :tool-calls
-                                                   (map-nested-elt acp-notification '(params update toolCallId))
-                                                   :permission-request-id)))
-               ;; block-id must be the same as the one used as
-               ;; agent-shell--update-fragment param by "session/request_permission".
-               (agent-shell--delete-fragment
-                :state state
-                :namespace-id (map-nested-elt state (list :tool-calls
-                                                          (map-nested-elt acp-notification '(params update toolCallId))
-                                                          :permission-namespace-id))
-                :block-id (format "permission-%s" (map-nested-elt acp-notification '(params update toolCallId)))))
+             ;; A successful tool may have moved to a background job with
+             ;; its permission still pending.  Only an answer or withdrawal
+             ;; settles the request and removes the row.
              (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                     (tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
                     (group-id (agent-shell--activity-group-id state tool-call-id))
@@ -4872,7 +4857,19 @@ Clears STATE's `:expanded-activity-group'."
 
 (cl-defun agent-shell--on-request (&key state acp-request)
   "Handle incoming ACP-REQUEST using STATE."
-  (cond ((equal (map-elt acp-request 'method) "session/request_permission")
+  (cond ((and (equal (map-elt acp-request 'method) "session/request_permission")
+              (map-nested-elt state (list :tool-calls (map-nested-elt acp-request '(params toolCall toolCallId))
+                                          :permission-request-id)))
+         ;; Never overwrite an unanswered request or reuse its buttons.
+         (let ((pending (map-nested-elt state (list :tool-calls (map-nested-elt acp-request '(params toolCall toolCallId))
+                                                    :permission-request-id)))
+               (id (map-elt acp-request 'id)))
+           (unless (equal id pending)
+             (acp-send-response :client (map-elt state :client)
+                                :response (acp-make-session-request-permission-response
+                                           :request-id id :cancelled t))
+             (message "Cancelled overlapping permission for the same tool call"))))
+        ((equal (map-elt acp-request 'method) "session/request_permission")
          (agent-shell--save-tool-call
           state (map-nested-elt acp-request '(params toolCall toolCallId))
           (append (list (cons :title (map-nested-elt acp-request '(params toolCall title)))
@@ -4906,7 +4903,9 @@ Clears STATE's `:expanded-activity-group'."
                                                        :state state
                                                        :tool-call-id tool-call-id)
                                                       t)))))))
-           (unless permission-handled
+           (unless (or permission-handled
+                       (not (equal (map-elt acp-request 'id)
+                                   (map-nested-elt state (list :tool-calls tool-call-id :permission-request-id)))))
              (when (map-nested-elt acp-request '(params toolCall rawInput plan))
                (agent-shell--update-fragment
                 :state state
@@ -4947,7 +4946,7 @@ Clears STATE's `:expanded-activity-group'."
                (agent-shell--start-idle-timer :event 'permission-request :data data))
              ;; Start a run if none is open.  Otherwise a tool call first
              ;; seen after this request would join the previous run's group.
-             (agent-shell--activity-group-current-id state)
+             (agent-shell--activity-group-id state tool-call-id)
              (map-put! state :last-entry-type "session/request_permission"))))
         ((equal (map-elt acp-request 'method) "fs/read_text_file")
          (agent-shell--on-fs-read-text-file-request
@@ -5721,7 +5720,9 @@ could not be answered.  Everything else is no longer needed.
   (let ((unfinished (seq-filter (lambda (pair)
                                   (or (map-elt (cdr pair) :permission-request-id)
                                       (member (map-elt (cdr pair) :status)
-                                              '("pending" "in_progress"))))
+                                              '("pending" "in_progress"))
+                                      (and (map-elt (cdr pair) :group-id)
+                                           (not (map-elt (cdr pair) :status)))))
                                 tool-calls)))
     (seq-filter (lambda (pair)
                   (or (memq pair unfinished)
@@ -8757,27 +8758,27 @@ through to `acp-send-request'."
   ;; Without this, map-put! fails on mid-session package updates.
   (unless (assq :active-requests state)
     (nconc state (list (cons :active-requests nil))))
-  (map-put! state :active-requests
-            (cons request (map-elt state :active-requests)))
-  (acp-send-request
-   :client client
-   :request request
-   :buffer buffer
-   :on-success (lambda (acp-response)
-                 (map-put! state :active-requests
-                           (seq-remove (lambda (r)
-                                         (equal r request))
-                                       (map-elt state :active-requests)))
-                 (when on-success
-                   (funcall on-success acp-response)))
-   :on-failure (lambda (acp-error raw-message)
-                 (map-put! state :active-requests
-                           (seq-remove (lambda (r)
-                                         (equal r request))
-                                       (map-elt state :active-requests)))
-                 (when on-failure
-                   (funcall on-failure acp-error raw-message)))
-   :sync sync))
+  (let* ((pending t)
+         (release (lambda ()
+                    (when pending
+                      (setq pending nil)
+                      ;; Equal prompts can have distinct owners.
+                      (map-put! state :active-requests (delq request (map-elt state :active-requests)))
+                      t)))
+         sent)
+    (map-put! state :active-requests (cons request (map-elt state :active-requests)))
+    (unwind-protect
+        (prog1
+            (acp-send-request
+             :client client :request request :buffer buffer :sync sync
+             :on-success (lambda (response)
+                           (when (and (funcall release) on-success)
+                             (funcall on-success response)))
+             :on-failure (lambda (err &optional raw-message)
+                           (when (and (funcall release) on-failure)
+                             (funcall on-failure err raw-message))))
+          (setq sent t))
+      (unless sent (funcall release)))))
 
 (cl-defun agent-shell--initiate-handshake (&key shell-buffer on-initiated)
   "Initiate ACP handshake with SHELL-BUFFER.
@@ -11073,14 +11074,18 @@ For example, a broken image renderer must not prevent the next prompt."
 (cl-defun agent-shell--send-command (&key prompt shell-buffer)
   "Send PROMPT to agent using SHELL-BUFFER."
   (let* ((expanded-prompt (agent-shell--expand-truncated-regions prompt))
-         (content-blocks (agent-shell--prompt-content-blocks expanded-prompt)))
+         (content-blocks (agent-shell--prompt-content-blocks expanded-prompt))
+         (request (acp-make-session-prompt-request
+                   :session-id (map-nested-elt agent-shell--state '(:session :id))
+                   :prompt content-blocks)))
     (when agent-shell-show-busy-indicator
       (agent-shell-heartbeat-start
        :heartbeat (map-elt agent-shell--state :heartbeat)))
 
     (agent-shell--cancel-idle-timer)
     (agent-shell--emit-event :event 'input-submitted
-                             :data (list (cons :prompt (substring-no-properties expanded-prompt))))
+                             :data (list (cons :prompt (substring-no-properties expanded-prompt))
+                                         (cons :request request)))
 
     (map-put! agent-shell--state :last-entry-type nil)
 
@@ -11111,9 +11116,7 @@ For example, a broken image renderer must not prevent the next prompt."
     (agent-shell--send-request
      :state agent-shell--state
      :client (map-elt agent-shell--state :client)
-     :request (acp-make-session-prompt-request
-               :session-id (map-nested-elt agent-shell--state '(:session :id))
-               :prompt content-blocks)
+     :request request
      :buffer (current-buffer)
      :on-success (lambda (acp-response)
                    (agent-shell-status-display--prepare-completion)
@@ -11166,7 +11169,8 @@ For example, a broken image renderer must not prevent the next prompt."
                      (agent-shell--render-turn-end #'agent-shell--render-deferred-markup)
                      (agent-shell--finish-output :config shell-maker--config
                                                 :success t)
-                     (let ((data (list (cons :stop-reason (map-elt acp-response 'stopReason))
+                     (let ((data (list (cons :request request)
+                                       (cons :stop-reason (map-elt acp-response 'stopReason))
                                        (cons :usage (map-elt (agent-shell--state) :usage))
                                        (cons :meta (map-elt acp-response '_meta)))))
                        (agent-shell--emit-event
@@ -12017,6 +12021,9 @@ For example:
                        actions
                        " "))))
 
+(defvar agent-shell--answering-permissions nil
+  "Permission rows being answered during a reentrant transport write.")
+
 (cl-defun agent-shell--send-permission-response (&key client request-id option-id cancelled state tool-call-id message-text)
   "Send a response to a permission request and clean up related dialog UI.
 
@@ -12029,47 +12036,49 @@ CANCELLED: Non-nil if the request was cancelled instead of selecting an option.
 STATE: The buffer-local agent-shell session state.
 TOOL-CALL-ID: The tool call identifier.
 MESSAGE-TEXT: Optional message to display after sending the response."
-  ;; A withdrawal or a second click must not answer the same request again.
-  ;; Request id 0 is a valid id, so compare the stored id rather than its truth.
-  (when (and request-id
-             (equal request-id
-                    (map-nested-elt state (list :tool-calls tool-call-id :permission-request-id))))
-    ;; Clear :permission-request-id first so re-entrant callbacks cannot
-    ;; answer the same request twice.
+  ;; Sending can run another filter, including a withdrawal of this request.
+  ;; Only retire the row after a successful write, so a failed send is retryable.
+  (when-let* ((tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
+              ((and request-id (equal request-id (map-elt tool-call :permission-request-id))))
+              ((not (seq-some (lambda (entry)
+                                (and (eq state (car entry)) (equal request-id (cdr entry))))
+                              agent-shell--answering-permissions))))
+    (let ((agent-shell--answering-permissions
+           (cons (cons state request-id) agent-shell--answering-permissions)))
+      (acp-send-response
+       :client client
+       :response (acp-make-session-request-permission-response
+                  :request-id request-id
+                  :cancelled cancelled
+                  :option-id option-id)))
     (when-let* ((tool-calls (map-elt state :tool-calls))
-                (tool-call (map-elt tool-calls tool-call-id)))
-      (map-put! tool-calls tool-call-id
-                (map-delete tool-call :permission-request-id)))
-    (acp-send-response
-     :client client
-     :response (acp-make-session-request-permission-response
-                :request-id request-id
-                :cancelled cancelled
-                :option-id option-id))
-    ;; Kill any diff buffer opened for this tool call, suppressing the
-    ;; on-exit callback since the permission is already being resolved.
-    (when-let* ((diff-buf (map-nested-elt state (list :tool-calls tool-call-id :diff-buffer))))
-      (agent-shell-diff-kill-buffer diff-buf))
-    ;; Ensure in the shell buffer for state operations, as this
-    ;; function may be invoked from a viewport buffer.
-    (with-current-buffer (map-elt state :buffer)
-      ;; Hide permission after sending response.
-      ;; block-id must be the same as the one used as
-      ;; agent-shell--update-fragment param by "session/request_permission".
-      (agent-shell--delete-fragment
-       :state state
-       :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
-       :block-id (format "permission-%s" tool-call-id))
-      (agent-shell--cancel-idle-timer)
-      (agent-shell--emit-event
-       :event 'permission-response
-       :data (list (cons :request-id request-id)
-                   (cons :tool-call-id tool-call-id)
-                   (cons :option-id option-id)
-                   (cons :cancelled cancelled)))
-      (when message-text
-        (message "%s" message-text))
-      (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state))
+                (current (map-elt tool-calls tool-call-id))
+                ((equal request-id (map-elt current :permission-request-id))))
+      (map-put! tool-calls tool-call-id (map-delete current :permission-request-id))
+      ;; Kill any diff buffer opened for this tool call, suppressing the
+      ;; on-exit callback since the permission is already being resolved.
+      (when-let* ((diff-buf (map-nested-elt state (list :tool-calls tool-call-id :diff-buffer))))
+        (agent-shell-diff-kill-buffer diff-buf))
+      ;; Ensure in the shell buffer for state operations, as this
+      ;; function may be invoked from a viewport buffer.
+      (with-current-buffer (map-elt state :buffer)
+        ;; Hide permission after sending response.
+        ;; block-id must be the same as the one used as
+        ;; agent-shell--update-fragment param by "session/request_permission".
+        (agent-shell--delete-fragment
+         :state state
+         :namespace-id (map-nested-elt state (list :tool-calls tool-call-id :permission-namespace-id))
+         :block-id (format "permission-%s" tool-call-id))
+        (agent-shell--cancel-idle-timer)
+        (agent-shell--emit-event
+         :event 'permission-response
+         :data (list (cons :request-id request-id)
+                     (cons :tool-call-id tool-call-id)
+                     (cons :option-id option-id)
+                     (cons :cancelled cancelled)))
+        (when message-text
+          (message "%s" message-text))
+        (agent-shell--jump-to-latest-pending-prompt-in-all-buffers :state state)))
     t))
 
 (defun agent-shell--withdraw-request (state request-id)

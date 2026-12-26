@@ -48,6 +48,7 @@
 (declare-function agent-shell-unsubscribe "agent-shell")
 (declare-function agent-shell--prompt-input "agent-shell")
 (declare-function agent-shell--state "agent-shell")
+(declare-function agent-shell--sync-status "agent-shell")
 (declare-function agent-shell--save-tool-call "agent-shell")
 (declare-function agent-shell--active-input-accepted "agent-shell")
 (declare-function agent-shell--active-requests-p "agent-shell")
@@ -64,7 +65,7 @@
 (declare-function agent-shell--resolve-path "agent-shell")
 (declare-function agent-shell--save-config-options "agent-shell")
 (declare-function agent-shell--system-prompt "agent-shell")
-(declare-function agent-shell--take-prompt-input "agent-shell-prompt")
+(declare-function agent-shell--submit-preserving-draft "agent-shell-prompt-queue")
 (declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell-cwd "agent-shell-project")
 (declare-function agent-shell-status-display--goal "agent-shell-status-display")
@@ -354,14 +355,14 @@ For example:
          (size (lambda (text) (/ (length (encode-coding-string text 'utf-16le)) 2)))
          (blocks (append (map-nested-elt request '(:params prompt)) nil))
          (text-p (lambda (block) (equal (map-elt block 'type) "text")))
-         (text (mapconcat (lambda (block) (map-elt block 'text))
+         (text (mapconcat (lambda (block) (or (map-elt block 'text) ""))
                           (seq-filter text-p blocks) "\n"))
-         (objective (when (string-match (rx string-start (* (any " \t\n\r"))
-                                            "/goal" (+ (any " \t\n\r")))
-                                        text)
+         (space (rx (any " \t\n\r\f\v" #xa0 #x1680 (#x2000 . #x200a)
+                         #x2028 #x2029 #x202f #x205f #x3000 #xfeff)))
+         (objective (when (string-match (concat "\\`" space "*/goal" space "+") text)
                       (string-trim (substring text (match-end 0)))))
          ;; OpenCode joins the words of a command with single spaces.
-         (joined (when objective (string-join (split-string objective) " "))))
+         (joined (when objective (string-join (split-string objective space t) " "))))
     (if (or (not joined) (<= (funcall size joined) agent-shell-opencode--goal-limit))
         request
       (let* ((directory-function agent-shell-dot-subdir-function)
@@ -371,12 +372,16 @@ For example:
                          (file-remote-p (agent-shell-cwd)))
                   directory-function
                 #'agent-shell--dot-subdir-in-repo))
-             (file (expand-file-name (format-time-string "%Y%m%d-%H%M%S-%3N.md")
-                                     (agent-shell--dot-subdir "goals")))
+             (file (concat (make-temp-name
+                            (expand-file-name (format-time-string "%Y%m%d-%H%M%S-")
+                                              (agent-shell--dot-subdir "goals")))
+                           ".md"))
              (note (format "... [Cut short.  The complete objective is in the file %s.  Read all of that file before you start, and again whenever its contents are no longer in the conversation.  The objective is met only when everything in that file is done.]"
                            (file-local-name (agent-shell--resolve-path file))))
              (room (- agent-shell-opencode--goal-limit (funcall size note)))
-             (start (substring joined 0 (min room (length joined))))
+             (start (if (> room 0)
+                        (substring joined 0 (min room (length joined)))
+                      (user-error "The goal file path exceeds OpenCode's limit")))
              (coding-system-for-write 'utf-8-unix))
         ;; Characters outside the basic plane take two units each.
         (while (> (funcall size start) room)
@@ -436,17 +441,27 @@ OpenCode's dedicated child stream includes text and lifecycle updates."
   "Observe OpenCode goal, retry, compaction, activity and child session EVENT.
 Consume dedicated child notifications so they cannot change the parent
 conversation.  Leave ordinary session updates to the shell."
-  (agent-shell-opencode--observe-activity event)
-  (if (equal (map-nested-elt event '(:acp-notification method))
-             "opencode/session/child_update")
-      (progn
-        (agent-shell-opencode--observe-child event)
-        t)
-    (agent-shell-opencode--observe-process event)
-    (agent-shell-opencode--observe-goal event)
-    (agent-shell-opencode--observe-status event)
-    (agent-shell-opencode--update-prompt-note (map-elt event :state))
-    nil))
+  (let* ((state (map-elt event :state))
+         (notification (map-elt event :acp-notification))
+         (method (map-elt notification 'method))
+         (session (map-nested-elt state '(:session :id)))
+         (source (map-nested-elt notification '(params sessionId))))
+    (cond
+     ((equal method "opencode/session/child_update")
+      (agent-shell-opencode--observe-child event)
+      t)
+     ((not (equal method "session/update")) nil)
+     ;; A session being loaded replays under its own id before the shell has it.
+     ((map-elt state :pending-restore) nil)
+     ((and session source (not (equal session source))) t)
+     (t
+      (agent-shell-opencode--observe-process event)
+      (agent-shell-opencode--observe-goal event)
+      (agent-shell-opencode--observe-status event)
+      ;; Schedule the recheck after recording the first goal or retry.
+      (agent-shell-opencode--observe-activity event)
+      (agent-shell-opencode--update-prompt-note state)
+      nil))))
 
 (defvar-local agent-shell-opencode--prompt-note nil
   "Overlay above the input prompt while OpenCode works without a prompt.")
@@ -458,7 +473,8 @@ For example:
 
   Working on the goal, round 2 of 50.  Type to add a message, C-c C-c to stop.
   OpenCode>"
-  (when (buffer-live-p (map-elt state :buffer))
+  (when (and (buffer-live-p (map-elt state :buffer))
+             (eq state (buffer-local-value 'agent-shell--state (map-elt state :buffer))))
     (with-current-buffer (map-elt state :buffer)
       (if-let* (((agent-shell--live-input-prompt-p comint-last-prompt))
                 ((not (shell-maker-busy)))
@@ -469,7 +485,9 @@ For example:
                                       (format ", round %s of %s" (map-elt goal :round)
                                               (map-elt goal :max-rounds)))))
                         (when-let* ((work (agent-shell-opencode--background-work state nil)))
-                          (string-join work ", "))))
+                          (truncate-string-to-width
+                           (replace-regexp-in-string "[\n\r]+" " " (string-join work ", "))
+                           120 nil nil "..."))))
                 (start (marker-position (car comint-last-prompt)))
                 (end (marker-position (cdr comint-last-prompt)))
                 (note (propertize
@@ -496,6 +514,7 @@ For example:
   (when (consp goal)
     (list (cons :status (map-elt goal 'status))
           (cons :objective (map-elt goal 'objective))
+          (cons :updated-at (map-elt goal 'updatedAt))
           (cons :reason (map-elt goal 'reason))
           (cons :round (map-elt goal 'rounds))
           (cons :max-rounds (map-elt goal 'maxRounds)))))
@@ -515,9 +534,15 @@ It is not sent when a session is loaded.  Do not read it through
                 (goal (assq 'opencode/goal (map-nested-elt params '(update _meta))))
                 ((buffer-live-p buffer)))
       (with-current-buffer buffer
-        (agent-shell-status-display--set-goal
-         (map-elt params 'sessionId)
-         (agent-shell-opencode--make-goal (cdr goal)))))))
+        (let* ((next (agent-shell-opencode--make-goal (cdr goal)))
+               (new (map-elt next :updated-at))
+               (old (map-elt (agent-shell-status-display--goal) :updated-at)))
+          (unless (and (numberp new) (numberp old) (< new old))
+            (when (and (agent-shell-status-display--goal-active-p)
+                       (not (equal (map-elt next :status) "active")))
+              (agent-shell--put-state agent-shell--state :opencode-worked-at nil)
+              (agent-shell--put-state agent-shell--state :opencode-retry nil))
+            (agent-shell-status-display--set-goal (map-elt params 'sessionId) next)))))))
 
 (defun agent-shell-opencode--pause-goal (reason)
   "Show the current shell's active goal as paused because of REASON.
@@ -586,7 +611,10 @@ wakes a session, so OpenCode also works while no prompt is running."
                                    "in_progress"))))
           (let ((working (map-elt state :opencode-worked-at)))
             (agent-shell--put-state state :opencode-worked-at
-                                    (unless (agent-shell--active-requests-p state) (float-time)))
+                                    (unless (seq-some (lambda (request)
+                                                        (equal (map-elt request :method) "session/prompt"))
+                                                      (map-elt state :active-requests))
+                                      (float-time)))
             (when (and (map-elt state :opencode-worked-at) (not working))
               (agent-shell-status-display--refresh))))
         (agent-shell-opencode--watch state)))))
@@ -648,19 +676,22 @@ only a scheduled provider retry counts, since it holds the prompt up."
 (defun agent-shell-opencode--recheck (state)
   "Update the status of STATE's shell from how long OpenCode was silent."
   (agent-shell--put-state state :opencode-watch-timer nil)
-  (when (buffer-live-p (map-elt state :buffer))
+  (when (and (buffer-live-p (map-elt state :buffer))
+             (eq state (buffer-local-value 'agent-shell--state (map-elt state :buffer))))
     (with-current-buffer (map-elt state :buffer)
       ;; Time the computer slept does not count as silence.
       (unless (agent-shell-opencode--recent-p (map-elt state :opencode-watched-at) 120)
         (agent-shell--put-state state :opencode-heard-at (float-time)))
       (unless (or (shell-maker-busy)
                   (agent-shell-opencode--running-tool-p state)
+                  (agent-shell-opencode--background-work state t)
                   (agent-shell-opencode--running-children state)
                   (agent-shell-opencode--recent-p (map-elt state :opencode-heard-at)
                                                   agent-shell-opencode--silence-limit))
         (agent-shell-opencode--pause-goal
          "No update for 31 minutes, so another OpenCode process likely paused it"))
       (agent-shell-status-display--refresh)
+      (agent-shell--sync-status)
       (agent-shell-opencode--update-prompt-note state)
       (agent-shell-opencode--watch state))))
 
@@ -676,14 +707,16 @@ works.  It lists them after the built-in compact command."
       (seq-find (lambda (name) (string-equal-ignore-case name typed))
                 (if end (seq-take names (1+ end)) names)))))
 
-(defun agent-shell-opencode--submit-preserving-draft (prompt)
-  "Submit PROMPT in the current shell while keeping any unsubmitted draft."
-  (let ((draft (and agent-shell-persistent-prompt-enabled
-                    (agent-shell--take-prompt-input))))
-    (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t)
-    (when draft
-      (goto-char (point-max))
-      (insert draft))))
+(defun agent-shell-opencode--current-p (state client session)
+  "Return non-nil if STATE still owns CLIENT and SESSION in its live buffer."
+  (let ((buffer (map-elt state :buffer)))
+    (and (buffer-live-p buffer)
+         (eq state (buffer-local-value 'agent-shell--state buffer))
+         (eq client (map-elt state :client))
+         (equal session (map-nested-elt state '(:session :id))))))
+
+(defvar-local agent-shell-opencode--stop-writing-goal nil
+  "Cancel collection before a steer can change the reply.")
 
 (defun agent-shell-opencode--handle-busy-prompt (event)
   "Send busy-prompt EVENT into the running turn, or queue it if a command.
@@ -693,7 +726,9 @@ OpenCode takes a command steered into a turn for ordinary text."
          (fallback (map-elt event :fallback))
          (on-success (map-elt event :on-success))
          (buffer (map-elt state :buffer))
-         (command (agent-shell-opencode--command-name state prompt)))
+         (command (agent-shell-opencode--command-name state prompt))
+         (client (map-elt state :client))
+         (session (map-nested-elt state '(:session :id))))
     (cond
      ;; A caller awaiting delivery must not be told that this was sent.
      ((or (not (map-elt state :supports-steering)) (and command on-success))
@@ -707,6 +742,8 @@ OpenCode takes a command steered into a turn for ordinary text."
       (message "OpenCode runs /%s once the current turn ends" command)
       'queued)
      (t
+      (when agent-shell-opencode--stop-writing-goal
+        (funcall agent-shell-opencode--stop-writing-goal))
       (when (and (not on-success) (bound-and-true-p comint-input-ring))
         (comint-add-to-input-history (substring-no-properties prompt)))
       (acp-send-request
@@ -717,7 +754,9 @@ OpenCode takes a command steered into a turn for ordinary text."
                               (prompt . ,(vconcat (agent-shell--build-content-blocks prompt))))))
        :on-success
        (lambda (response)
-         (when (buffer-live-p buffer)
+         (if (not (agent-shell-opencode--current-p state client session))
+             (if on-success (funcall fallback)
+               (message "OpenCode session changed before steering was confirmed"))
            (with-current-buffer buffer
              (cond
               ((equal (map-elt response 'outcome) "injected")
@@ -726,22 +765,32 @@ OpenCode takes a command steered into a turn for ordinary text."
               ;; The turn ended first, so nothing would process a queue.
               ((and (equal (map-elt response 'outcome) "promptRequired")
                     (not on-success) (not (shell-maker-busy)))
-               (agent-shell-opencode--submit-preserving-draft prompt))
+               (agent-shell--submit-preserving-draft prompt))
               (t (funcall fallback))))))
        :on-failure
        (lambda (&rest _)
-         (if (and (buffer-live-p buffer) (not on-success)
-                  (with-current-buffer buffer (not (shell-maker-busy))))
-             (with-current-buffer buffer
-               (agent-shell-opencode--submit-preserving-draft prompt))
-           (funcall fallback))))
+         (cond
+          (on-success (funcall fallback))
+          ((not (agent-shell-opencode--current-p state client session))
+           (message "OpenCode session changed before steering was confirmed"))
+          ((with-current-buffer buffer (shell-maker-busy)) (funcall fallback))
+          (t (with-current-buffer buffer (agent-shell--submit-preserving-draft prompt))))))
       t))))
+
+(defun agent-shell-opencode--send-interrupt-request (release &rest args)
+  "Send ARGS to ACP and RELEASE the interrupt guard on synchronous failure."
+  (let (sent)
+    (unwind-protect
+        (progn (apply #'acp-send-request args) (setq sent t))
+      (unless sent (funcall release)))))
 
 (defun agent-shell-opencode--interrupt (state)
   "Stop work in STATE's session that outlived its prompt.
 Return nil when there is none, leaving a running prompt to the usual
 `session/cancel', which OpenCode ignores otherwise.  Closing a session
 interrupts it and detaches it from the client, so attach it again."
+  (when agent-shell-opencode--stop-writing-goal
+    (funcall agent-shell-opencode--stop-writing-goal))
   ;; OpenCode does not report that an interrupt dropped a scheduled retry.
   (when (map-elt state :opencode-retry)
     (agent-shell--put-state state :opencode-retry nil)
@@ -758,20 +807,26 @@ interrupts it and detaches it from the client, so attach it again."
     (let* ((client (map-elt state :client))
            (buffer (map-elt state :buffer))
            (session-id (map-nested-elt state '(:session :id)))
+           (token (list client session-id))
+           (release (lambda ()
+                      (when (eq token (map-elt state :opencode-interrupting))
+                        (agent-shell--put-state state :opencode-interrupting nil)
+                        (agent-shell-opencode--current-p state client session-id))))
            (fail (lambda (acp-error &rest _)
-                   (agent-shell--put-state state :opencode-interrupting nil)
-                   (when (buffer-live-p buffer)
+                   (when (funcall release)
                      (message "%s could not stop OpenCode: %s" (buffer-name buffer)
                               (or (map-elt acp-error 'message) "unknown error"))))))
-      (agent-shell--put-state state :opencode-interrupting t)
-      (acp-send-request
+      (agent-shell--put-state state :opencode-interrupting token)
+      (agent-shell-opencode--send-interrupt-request
+       release
        :client client :buffer buffer
        :request `((:method . "session/close") (:params . ((sessionId . ,session-id))))
        :on-failure fail
        :on-success
        (lambda (_)
-         (if (not (buffer-live-p buffer))
-             (agent-shell--put-state state :opencode-interrupting nil)
+         (if (not (and (eq token (map-elt state :opencode-interrupting))
+                       (agent-shell-opencode--current-p state client session-id)))
+             (funcall release)
            (with-current-buffer buffer
              (agent-shell--put-state state :opencode-worked-at nil)
              (agent-shell--put-state state :opencode-retry nil)
@@ -787,8 +842,8 @@ interrupts it and detaches it from the client, so attach it again."
              (agent-shell-opencode--pause-goal "Stopped by the user")
              (agent-shell-status-display--refresh)
              (agent-shell-opencode--update-prompt-note state)
-             (acp-send-request
-              :client client :buffer buffer
+             (agent-shell-opencode--send-interrupt-request
+              release :client client :buffer buffer
               :request (acp-make-session-resume-request
                         :session-id session-id
                         :cwd (agent-shell--resolve-path (agent-shell-cwd))
@@ -796,13 +851,11 @@ interrupts it and detaches it from the client, so attach it again."
                         :meta (map-nested-elt state '(:agent-config :session-meta))
                         :system-prompt (agent-shell--system-prompt))
               :on-failure (lambda (acp-error &rest _)
-                            (agent-shell--put-state state :opencode-interrupting nil)
-                            (when (buffer-live-p buffer)
+                            (when (funcall release)
                               (message "%s stopped, but could not reattach (%s).  Reload the shell to continue"
                                        (buffer-name buffer) (map-elt acp-error 'message))))
               :on-success (lambda (response)
-                            (agent-shell--put-state state :opencode-interrupting nil)
-                            (when (buffer-live-p buffer)
+                            (when (funcall release)
                               (agent-shell--save-config-options
                                :state state :acp-config-options (map-elt response 'configOptions))
                               (message "%s stopped" (buffer-name buffer))))))))))
@@ -838,7 +891,9 @@ interrupts it and detaches it from the client, so attach it again."
     (with-current-buffer (map-elt state :buffer)
       (agent-shell--put-state
        state :opencode-retry
-       (when-let* ((at (ignore-errors (float-time (date-to-time (map-elt retry 'nextRetryAt))))))
+       (when-let* ((timestamp (map-elt retry 'nextRetryAt))
+                   ((stringp timestamp))
+                   (at (ignore-errors (float-time (date-to-time timestamp)))))
          (list (cons :at at)
                (cons :description
                      (format "Provider retry %s at %s (%s)" (map-elt retry 'attempt)
@@ -927,6 +982,12 @@ Tool input, output, attachments and provider error objects are not retained."
     (when (and (stringp root-id) (stringp id)
                (equal root-id (map-nested-elt state '(:session :id)))
                (not (equal root-id id))
+               (pcase (map-elt params 'type)
+                 ("status" (agent-shell-opencode--child-status (map-elt params 'status)))
+                 ("update" (member (map-nested-elt params '(update sessionUpdate))
+                                   '("agent_message_chunk" "agent_thought_chunk" "user_message_chunk"
+                                     "tool_call" "tool_call_update" "compaction_update"
+                                     "compaction_summary_chunk" "session_info_update"))))
                (not (map-elt state :pending-restore)))
       (let* ((cache (agent-shell-opencode--children state))
              (children (map-elt cache :children))
@@ -962,9 +1023,10 @@ Tool input, output, attachments and provider error objects are not retained."
                   (seq-take (cons (cons id child)
                                   (seq-remove (lambda (entry) (equal (car entry) id)) children))
                             agent-shell-opencode--child-limit))
-        (when (equal (map-elt params 'type) "status")
-          (when (buffer-live-p (map-elt state :buffer))
-            (with-current-buffer (map-elt state :buffer)
+        (when (and (buffer-live-p (map-elt state :buffer))
+                   (or (equal (map-elt params 'type) "status") (not (map-elt children id))))
+          (with-current-buffer (map-elt state :buffer)
+            (when (and (derived-mode-p 'agent-shell-mode) (eq state agent-shell--state))
               (agent-shell-status-display--refresh)
               (agent-shell-opencode--update-prompt-note state)
               (agent-shell-opencode--watch state))))
@@ -1108,8 +1170,9 @@ Signal the reason otherwise."
     (with-current-buffer buffer
       (unless (agent-shell-initialized-p)
         (user-error "Starting agent, please wait"))
-      (when (shell-maker-busy)
-        (user-error "Wait for the current turn to end"))
+      (when (or (shell-maker-busy) (map-elt state :pending-restore)
+                (map-elt state :opencode-interrupting))
+        (user-error "Wait for the current turn or session change to end"))
       (unless (seq-some (lambda (command) (equal (map-elt command 'name) name))
                         (map-elt state :available-commands))
         (user-error "This server has not advertised /%s" name))
@@ -1161,7 +1224,13 @@ For example:
     (when-let* ((end (search-backward "</goal>" nil t))
                 ((search-backward "<goal>" nil t))
                 (goal (string-trim (buffer-substring (match-end 0) end)))
-                ((not (string-empty-p goal))))
+                ((not (string-empty-p goal)))
+                ;; Quoted controls also change the current goal.
+                ((not (string-match-p
+                       (rx string-start (* (any 34 39 #x201c #x2018 space))
+                           (or "pause" "resume" "clear")
+                           (* (any 34 39 #x201d #x2019 space)) string-end)
+                       (downcase goal)))))
       goal)))
 
 ;;;###autoload
@@ -1171,35 +1240,64 @@ FOCUS says what the goal should cover, if not the conversation so far.
 Interrupting the turn in which the agent writes the goal sets none."
   (interactive (list (read-string "What should the goal cover? (default: the work so far) ")))
   (let ((buffer (agent-shell-opencode--command-buffer "goal"))
-        (reply "")
-        token)
-    (setq token
-          (agent-shell-subscribe-to
-           :shell-buffer buffer
-           :on-event
-           (lambda (event)
-             (pcase (map-elt event :event)
-               ('agent-message-chunk
-                (setq reply (concat reply (map-nested-elt event '(:data :text-chunk)))))
-               ((or 'turn-complete 'turn-failed 'clean-up)
-                (agent-shell-unsubscribe :subscription token)
-                (when (equal (map-nested-elt event '(:data :stop-reason)) "end_turn")
-                  (if-let* ((goal (agent-shell-opencode--written-goal reply)))
-                      ;; The shell submits its queue right after this event.
-                      (agent-shell--prompt-queue-enqueue :prompt (concat "/goal " goal))
-                    (message "%s: no goal was set, as the reply has none between <goal> tags"
-                             (buffer-name buffer)))))))))
-    (condition-case err
-        (agent-shell-insert
-         :shell-buffer buffer
-         :text (concat agent-shell-opencode--write-goal-prompt
-                       (unless (string-blank-p (or focus ""))
-                         (concat "\n\nThe goal should cover: " (string-trim focus))))
-         :submit t :no-focus t)
-      (error
-       (with-current-buffer buffer
-         (agent-shell-unsubscribe :subscription token))
-       (signal (car err) (cdr err))))))
+        (prompt (concat agent-shell-opencode--write-goal-prompt
+                        (unless (string-blank-p (or focus ""))
+                          (concat "\n\nThe goal should cover: " (string-trim focus))))))
+    (with-current-buffer buffer
+      (let* ((state agent-shell--state)
+             (client (map-elt state :client))
+             (session (map-nested-elt state '(:session :id)))
+             request chunks token
+             (stop (lambda ()
+                     (when token
+                       (agent-shell-unsubscribe :subscription token)
+                       (setq token nil agent-shell-opencode--stop-writing-goal nil)))))
+        (when (or (not session) (agent-shell--active-requests-p state)
+                  (agent-shell-status-display--goal-active-p)
+                  (agent-shell-opencode--background-work state nil))
+          (user-error "Wait for an idle session before asking for a goal"))
+        (when agent-shell-opencode--stop-writing-goal
+          (funcall agent-shell-opencode--stop-writing-goal))
+        (setq agent-shell-opencode--stop-writing-goal stop
+              token (agent-shell-subscribe-to
+               :shell-buffer buffer
+               :on-event
+               (lambda (event)
+                 (let ((data (map-elt event :data)))
+                   (cond
+                    ((not (and token (eq state agent-shell--state)
+                               (eq client (map-elt state :client))
+                               (equal session (map-nested-elt state '(:session :id)))
+                               (not (map-elt state :pending-restore))))
+                     (funcall stop))
+                    (t
+                     (pcase (map-elt event :event)
+                       ('input-submitted
+                        ;; A second submission, including a steer, changes the task.
+                        (if (or request (not (equal prompt (map-elt data :prompt))))
+                            (funcall stop)
+                          (setq request (map-elt data :request))))
+                       ('agent-message-chunk
+                        (when (and request (memq request (map-elt state :active-requests))
+                                   (stringp (map-elt data :text-chunk)))
+                          (push (map-elt data :text-chunk) chunks)))
+                       ('turn-complete
+                        (funcall stop)
+                        (when (and request (eq request (map-elt data :request))
+                                   (equal (map-elt data :stop-reason) "end_turn"))
+                          (if-let* ((goal (agent-shell-opencode--written-goal
+                                           (mapconcat #'identity (nreverse chunks) ""))))
+                              (agent-shell--prompt-queue-enqueue :prompt (concat "/goal " goal))
+                            (message "%s: no usable objective between <goal> tags"
+                                     (buffer-name buffer)))))
+                       ((or 'turn-failed 'clean-up 'error 'init-started 'session-selected 'session-restored)
+                        (funcall stop)))))))))
+        (let (submitted)
+          (unwind-protect
+              (setq submitted (agent-shell-insert :shell-buffer buffer :text prompt
+                                                  :submit t :no-focus t))
+            (unless (and submitted request)
+              (funcall stop))))))))
 
 ;;;###autoload
 (defun agent-shell-opencode-delete-session ()
@@ -1208,6 +1306,7 @@ Sessions open in a shell are not offered."
   (interactive)
   (let* ((state (agent-shell-opencode--shell-state))
          (buffer (map-elt state :buffer))
+         (client (map-elt state :client))
          (fail (lambda (acp-error &rest _)
                  (message "OpenCode did not delete a session: %s"
                           (or (map-elt acp-error 'message) "unknown error")))))
@@ -1228,6 +1327,7 @@ Sessions open in a shell are not offered."
                               (agent-shell-buffers)))
                 (choices (seq-keep (lambda (session)
                                      (when-let* ((id (map-elt session 'sessionId))
+                                                 ((stringp id)) ((not (string-blank-p id)))
                                                  ((not (member id open))))
                                        (cons (format "%s  %s  %s"
                                                      (or (map-elt session 'title) "(untitled)")
@@ -1242,8 +1342,10 @@ Sessions open in a shell are not offered."
                  (let ((id (cdr (assoc choice choices))))
                    ;; The list was taken before the confirmation.
                    (cond
-                    ((not (buffer-live-p buffer))
-                     (message "Shell was closed; session not deleted"))
+                    ((not (and id (buffer-live-p buffer)
+                               (eq state (buffer-local-value 'agent-shell--state buffer))
+                               (eq client (map-elt state :client))))
+                     (message "Session selection or shell changed. Nothing was deleted"))
                     ((seq-some (lambda (shell)
                                  (equal id (map-nested-elt
                                             (buffer-local-value 'agent-shell--state shell)
@@ -1252,7 +1354,7 @@ Sessions open in a shell are not offered."
                      (message "That session is open in a shell"))
                     (t
                      (acp-send-request
-                      :client (map-elt state :client) :buffer buffer
+                      :client client :buffer buffer
                       :request (acp-make-session-delete-request :session-id id)
                       :on-success (lambda (_) (message "Deleted %s" choice))
                       :on-failure fail)))))))))))))

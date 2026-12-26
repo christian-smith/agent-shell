@@ -9506,7 +9506,8 @@ status, and END-TURN, which answers the pending prompt."
    (lambda (notify end-turn)
      (funcall notify "tool_call" "before" "completed")
      (funcall end-turn)
-     (cl-letf (((symbol-function 'agent-shell-jump-to-latest-permission-button-row) #'ignore)
+     (cl-letf (((symbol-function 'acp-send-response) #'ignore)
+               ((symbol-function 'agent-shell-jump-to-latest-permission-button-row) #'ignore)
                ((symbol-function 'agent-shell--make-tool-call-permission-text)
                 (lambda (&rest _) "Allow this?")))
        (agent-shell--on-request
@@ -9517,7 +9518,11 @@ status, and END-TURN, which answers the pending prompt."
                                (options . []))))
        (should (string-match-p "Allow this\\?" (buffer-string)))
        (map-put! agent-shell--state :request-count 4)
-       (funcall notify "tool_call_update" "ask" "completed"))
+       (funcall notify "tool_call_update" "ask" "completed")
+       (should (agent-shell--permission-pending-p :tool-call-id "ask"))
+       (should (string-match-p "Allow this" (buffer-string)))
+       (agent-shell--withdraw-request agent-shell--state 7))
+     (should-not (agent-shell--permission-pending-p :tool-call-id "ask"))
      (should-not (string-match-p "Allow this\\?" (buffer-string)))
      (should (equal (map-nested-elt agent-shell--state '(:tool-calls "ask" :group-id))
                     "activity-2")))))
@@ -9528,7 +9533,9 @@ status, and END-TURN, which answers the pending prompt."
         updates
         deletions)
     (map-put! state :active-requests t)
-    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+    (cl-letf (((symbol-function 'acp-send-response) #'ignore)
+              ((symbol-function 'agent-shell--jump-to-latest-pending-prompt-in-all-buffers) #'ignore)
+              ((symbol-function 'agent-shell--update-fragment)
                (lambda (&rest args) (push args updates)))
               ((symbol-function 'agent-shell--delete-fragment)
                (lambda (&rest args) (push (plist-get args :block-id) deletions)))
@@ -9564,6 +9571,8 @@ status, and END-TURN, which answers the pending prompt."
         (should-not deletions)
         (agent-shell--save-tool-call state "A" '((:permission-request-id . 9)))
         (notify "tool_call_update" "A" "completed")
+        (should-not deletions)
+        (agent-shell--withdraw-request state 9)
         (should (equal deletions '("permission-A")))))))
 
 (ert-deftest agent-shell--activity-grouping-consecutive-share-group-test ()
@@ -11430,6 +11439,25 @@ Returns the eight characters at each, like:
                              :append t)))
                  '((:point . "line 025")
                    (:mark . "line 030")))))
+
+(ert-deftest agent-shell--prompt-queue-submit-error-keeps-input-test ()
+  "A refused submission preserves queue order, cursor and untrimmed draft."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (let ((draft "  partial draft  ") (pending '("first" "/goal second" "third")))
+       (map-put! agent-shell--state :pending-prompts pending)
+       (map-put! agent-shell--state :available-commands '(((name . "goal"))))
+       (goto-char (point-max))
+       (insert draft)
+       (backward-char 4)
+       (let ((before (buffer-string)) (cursor (point)))
+         (cl-letf (((symbol-function 'agent-shell--insert-to-shell-buffer)
+                    (lambda (&rest _) (error "Busy"))))
+           (should-error (agent-shell--prompt-queue-process-next)))
+         (should (equal before (buffer-string)))
+         (should (= cursor (point)))
+         (should (equal pending (map-elt agent-shell--state :pending-prompts))))))
+   :busy t))
 
 (ert-deftest agent-shell--prompt-queue-process-next-merges-test ()
   "All queued prompts are submitted together as one prompt."
