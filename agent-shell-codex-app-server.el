@@ -29,6 +29,7 @@
   (require 'cl-lib))
 (require 'acp)
 (require 'agent-shell-ui)
+(require 'agent-shell-goal)
 (require 'agent-shell-session-name)
 (require 'agent-shell-status-display)
 (require 'button)
@@ -4060,33 +4061,35 @@ Only an explicit action in the view supplies user provenance."
                  (equal (map-elt goal 'status) (map-elt agent-shell-codex-app-server--goal-value 'status))
                  (equal (map-elt goal 'tokenBudget) (map-elt agent-shell-codex-app-server--goal-value 'tokenBudget)))
       (user-error "Goal changed while reading input.  Review it and try again"))
+    (unless (eq action 'refresh)
+      (with-current-buffer (map-elt client :context-buffer)
+        (agent-shell-goal--stop-writing "you changed the goal")))
     (agent-shell-codex-app-server--goal-request method fields)))
 
-(defun agent-shell-codex-app-server--change-goal (action &optional control)
+(defun agent-shell-codex-app-server--change-goal (action &optional objective)
   "Perform ACTION on the current shell's goal without opening its view.
-ACTION is an objective to start pursuing or, if CONTROL is non-nil,
-\"pause\", \"resume\" or \"clear\".  Call this for an explicit user
-command only, since it supplies user provenance."
+ACTION is \"set\", to start pursuing OBJECTIVE, or \"pause\", \"resume\" or
+\"clear\".  Call this for an explicit user command only, since it
+supplies user provenance."
   (let* ((client (agent-shell-codex-app-server--running-client))
          (thread (map-elt client :thread-id))
          (name (buffer-name)))
-    (unless (and (agent-shell-codex-app-server--thread-current-p client thread)
-                 (agent-shell-codex-app-server--client-started-p client))
+    (unless (agent-shell-codex-app-server--thread-current-p client thread)
       (user-error "Wait for Codex to connect"))
     (agent-shell-codex-app-server--send-rpc-request
      :client client :buffer (current-buffer)
-     :method (if (and control (equal action "clear")) "thread/goal/clear" "thread/goal/set")
+     :method (if (equal action "clear") "thread/goal/clear" "thread/goal/set")
      :params `((threadId . ,thread) (origin . "user")
-               ,@(pcase (and control action)
+               ,@(pcase-exhaustive action
+                   ("set" `((objective . ,objective) (status . "active")))
                    ("pause" '((status . "paused")))
                    ("resume" '((status . "active")))
-                   ("clear" nil)
-                   (_ `((objective . ,action) (status . "active")))))
+                   ("clear" nil)))
      :on-success (lambda (_result)
                    (message "%s: goal %s" name
-                            (pcase (and control action)
-                              ("pause" "paused") ("resume" "resumed")
-                              ("clear" "cleared") (_ "set"))))
+                            (pcase action
+                              ("set" "set") ("pause" "paused")
+                              ("resume" "resumed") (_ "cleared"))))
      :on-failure (lambda (error _raw)
                    (message "%s: Codex did not change the goal: %s" name
                             (or (map-elt error 'message) "unknown error"))))))

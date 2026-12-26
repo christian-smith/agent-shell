@@ -73,7 +73,7 @@ that has the agent reply with a text to a request for a goal."
        (should (equal (funcall run (lambda () (funcall write "Sure. <goal>Ship it\n\nTest it</goal>")))
                       `(("thread/goal/set" ,@base (objective . "Ship it\n\nTest it") (status . "active")))))
        (should (equal (funcall run (lambda ()
-                                     (agent-shell-goal "Ship it")
+                                     (agent-shell-goal "set" "Ship it")
                                      (agent-shell-goal "pause")
                                      (agent-shell-goal "resume")
                                      (agent-shell-goal "clear")))
@@ -81,11 +81,15 @@ that has the agent reply with a text to a request for a goal."
                         ("thread/goal/set" ,@base (status . "paused"))
                         ("thread/goal/set" ,@base (status . "active"))
                         ("thread/goal/clear" ,@base))))
-       (let ((objective (map-elt (cdar (funcall run (lambda () (agent-shell-goal (make-string 5000 ?x)))))
+       (let ((objective (map-elt (cdar (funcall run (lambda () (agent-shell-goal "set" (make-string 5000 ?x)))))
                                  'objective)))
          (should (<= (length objective) 4000))
          (should (string-match "in the file \\(.+?\\.md\\)" objective))
-         (should (= (file-attribute-size (file-attributes (match-string 1 objective))) 5001)))))))
+         (should (= (file-attribute-size (file-attributes (match-string 1 objective))) 5001)))
+       ;; Codex counts characters, and takes any text as an objective.
+       (dolist (objective (list (make-string 4000 #x1f600) "clear"))
+         (should (equal (funcall run (lambda () (agent-shell-goal "set" objective)))
+                        `(("thread/goal/set" ,@base (objective . ,objective) (status . "active"))))))))))
 
 (ert-deftest agent-shell-goal-claude-test ()
   "Claude takes goals through /goal, and has no way to pause one."
@@ -97,9 +101,11 @@ that has the agent reply with a text to a request for a goal."
      ;; Claude would pursue "pause" as a goal, and take "stop" as a control.
      (should-not (funcall run (lambda () (should-error (agent-shell-goal "pause") :type 'user-error))))
      (should-not (funcall run (lambda () (funcall write "<goal>stop</goal>"))))
-     (should (equal (funcall run (lambda () (agent-shell-goal (make-string 8000 ?x))))
+     ;; An objective that reads as a control would clear the goal.
+     (should-not (funcall run (lambda () (should-error (agent-shell-goal "set" "\"clear\"") :type 'user-error))))
+     (should (equal (funcall run (lambda () (agent-shell-goal "set" (make-string 8000 ?x))))
                     (list (concat "/goal " (make-string 8000 ?x)))))
-     (should (<= (length (car (funcall run (lambda () (agent-shell-goal (make-string 8001 ?x))))))
+     (should (<= (length (car (funcall run (lambda () (agent-shell-goal "set" (make-string 8001 ?x))))))
                  (+ 8000 (length "/goal ")))))))
 
 (ert-deftest agent-shell-goal-other-agent-test ()
@@ -110,8 +116,84 @@ that has the agent reply with a text to a request for a goal."
      (should (equal (funcall run (lambda () (funcall write "<goal>Ship it</goal>"))) '("/goal Ship it")))
      (should-error (agent-shell-goal "clear") :type 'user-error)
      (map-put! agent-shell--state :available-commands nil)
-     (should-error (agent-shell-goal "Ship it") :type 'user-error)
+     (should-error (agent-shell-goal "set" "Ship it") :type 'user-error)
      (should-error (agent-shell-write-goal) :type 'user-error))))
+
+;; A configuration derived from an adapter keeps its handlers, not its name.
+(ert-deftest agent-shell-goal-derived-agent-test ()
+  (dolist (handler '(agent-shell-anthropic--handle-busy-prompt agent-shell-anthropic-cli-handle-busy-prompt))
+    (let ((agent-shell--state `((:agent-config . ((:identifier . my-claude)
+                                                  (:busy-prompt-handler . ,handler))))))
+      (should (eq (map-elt (agent-shell-goal--agent) :name) 'claude)))))
+
+(ert-deftest agent-shell-goal-written-test ()
+  "Only a goal that ends the reply counts."
+  (dolist (case '(("Here: <goal>Ship it</goal>\n" . "Ship it")
+                  ("I use <goal> tags.\n<goal>\nShip it\n</goal>" . "Ship it")
+                  ("<goal>One</goal> No.\n<goal>Two</goal>" . "Two")
+                  ("<goal>Render <goal> tags</goal>" . "Render <goal> tags")
+                  ("<goal>Ship it</goal> I retract that. Please wait.")
+                  ("<goal>\nOne\n<goal>\nTwo\n</goal>")
+                  ("Say <goal> or <goal> here</goal>")
+                  ("<goal> </goal>") ("Ship it</goal>") ("No goal")))
+    (should (equal (agent-shell-goal--written (car case)) (cdr case)))))
+
+(ert-deftest agent-shell-goal-manual-change-wins-test ()
+  "A goal still being written never replaces a later decision of the user."
+  (agent-shell-goal-tests--call
+   '((:backend . codex-app-server) (:thread-id . "thread")) nil
+   (lambda (run _write)
+     (dolist (change (list (lambda () (agent-shell-goal "clear"))
+                           (lambda () (agent-shell-goal "set" "Mine"))
+                           (lambda () (map-put! agent-shell--state :pending-prompts '("/goal clear")))))
+       (let ((sent (funcall run
+                            (lambda ()
+                              (agent-shell-write-goal)
+                              (agent-shell--emit-event :event 'agent-message-chunk
+                                                       :data '((:text-chunk . "<goal>Theirs</goal>")))
+                              (funcall change)
+                              (agent-shell--emit-event
+                               :event 'turn-complete
+                               :data `((:request . ,(car (map-elt agent-shell--state :active-requests)))
+                                       (:stop-reason . "end_turn")))))))
+         (should-not (string-search "Theirs" (format "%S" sent))))))))
+
+(ert-deftest agent-shell-goal-session-change-test ()
+  "A session that changes while the user or the disk is busy gets no goal."
+  (dolist (client '(((:backend . codex-app-server) (:thread-id . "thread")) ((:backend . anthropic-cli))))
+    (agent-shell-goal-tests--call
+     client '("goal")
+     (lambda (run _write)
+       (let ((switch (lambda (&rest _)
+                       (map-put! (map-elt agent-shell--state :session) :id "other")
+                       "Ship it"))
+             (back (lambda () (map-put! (map-elt agent-shell--state :session) :id "thread"))))
+         (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "set"))
+                   ((symbol-function 'read-string) switch))
+           (dolist (command '(agent-shell-goal agent-shell-write-goal))
+             (should-not (funcall run (lambda () (should-error (call-interactively command) :type 'user-error))))
+             (funcall back)))
+         (cl-letf (((symbol-function 'agent-shell-goal--fit) switch))
+           (should-not (funcall run (lambda () (should-error (agent-shell-goal "set" "Long") :type 'user-error))))))))))
+
+(ert-deftest agent-shell-goal-view-test ()
+  "A view changes the goal of its own shell, never of another one."
+  (let ((shell (generate-new-buffer "shell")) (other (generate-new-buffer "other")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-shell-buffer) (lambda (&rest _) other)))
+          (dolist (buffer (list shell other))
+            (with-current-buffer buffer
+              (setq-local agent-shell--state '((:session . ((:id . "thread")))))))
+          (dolist (view `((agent-shell-opencode--view-state . ((:buffer . ,shell)))
+                          (agent-shell-codex-app-server--goal-client . ((:context-buffer . ,shell)))))
+            (with-temp-buffer
+              (set (make-local-variable (car view)) (cdr view))
+              (should (eq (map-elt (agent-shell-goal--target) :buffer) shell))))
+          (with-temp-buffer
+            (setq-local agent-shell-opencode--view-state `((:buffer . ,shell)))
+            (kill-buffer shell)
+            (should-error (agent-shell-goal--target) :type 'user-error)))
+      (mapc #'kill-buffer (seq-filter #'buffer-live-p (list shell other))))))
 
 (provide 'agent-shell-goal-tests)
 

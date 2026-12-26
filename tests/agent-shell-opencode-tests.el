@@ -399,10 +399,10 @@ VALUE is the status or update; ROOT defaults to root."
                  ((symbol-function 'agent-shell--prompt-input) #'ignore)
                  ((symbol-function 'agent-shell-insert)
                   (lambda (&rest args) (push (plist-get args :text) submitted))))
-         (agent-shell-goal "Ship it")
+         (agent-shell-goal "set" "Ship it")
          (agent-shell-goal "pause")
          (should (equal submitted '("/goal pause" "/goal Ship it")))
-         (agent-shell-goal " ")
+         (agent-shell-goal "set" " ")
          (should (equal (car submitted) agent-shell-goal--write-prompt)))))))
 
 (ert-deftest agent-shell-opencode-compaction-and-session-list-test ()
@@ -1047,7 +1047,7 @@ VALUE is the status or update; ROOT defaults to root."
                     (agent-shell--send-command :prompt (plist-get args :text)
                                                :shell-buffer (current-buffer))
                     t)))
-         (agent-shell-goal "")
+         (agent-shell-goal "set" "")
          (should (agent-shell--active-requests-p agent-shell--state))
          (agent-shell--on-notification
           :state agent-shell--state

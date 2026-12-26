@@ -713,8 +713,6 @@ OpenCode takes a command steered into a turn for ordinary text."
       (message "OpenCode runs /%s once the current turn ends" command)
       'queued)
      (t
-      ;; Before the steer can change the reply.
-      (agent-shell-goal--stop-writing "the turn got other input")
       (when (and (not on-success) (bound-and-true-p comint-input-ring))
         (comint-add-to-input-history (substring-no-properties prompt)))
       (acp-send-request

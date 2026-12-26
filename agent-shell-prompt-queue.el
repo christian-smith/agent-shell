@@ -35,6 +35,7 @@
 (require 'agent-shell-prompt)
 (require 'cl-lib)
 
+(declare-function agent-shell-goal--stop-writing "agent-shell-goal")
 (declare-function agent-shell-codex-app-server-local-command "agent-shell-codex-app-server")
 (declare-function agent-shell-codex-app-server-client-p "agent-shell-codex-app-server")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
@@ -302,6 +303,8 @@ input itself returns `queued'."
               ((functionp handler)))
     (let ((buffer (current-buffer))
           fallback-called)
+      ;; Even input that arrives too late to steer the turn changes the task.
+      (agent-shell-goal--stop-writing "the turn got other input")
       (let ((fallback (lambda ()
                         (unless fallback-called
                           (setq fallback-called t)

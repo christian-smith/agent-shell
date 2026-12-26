@@ -968,7 +968,7 @@ Steering is not additive.  An agent that interrupts may drop the instruction it 
 :CUSTOM_ID: goals
 :END:
 
-An agent with a goal keeps working on it, turn after turn, until it is met. Run =M-x agent-shell-goal= in a shell to set, pause, resume or clear the goal of its session, or =M-x agent-shell-write-goal= to have the agent write a goal for the work so far. That goal is set, and the agent starts on it, as soon as the turn ends. Leaving the objective empty in the first command does the same. Start in an idle shell with an empty prompt. Steering or interrupting the turn in which the agent writes the goal sets none.
+An agent with a goal keeps working on it, turn after turn, until it is met. Run =M-x agent-shell-goal= in a shell to set, pause, resume or clear the goal of its session, or =M-x agent-shell-write-goal= to have the agent write a goal for the work so far. That goal is set, and the agent starts on it, as soon as the turn ends. Leaving the objective empty in the first command does the same. Start in an idle shell with an empty prompt. Steering or interrupting the turn in which the agent writes the goal, or changing the goal meanwhile, sets none.
 
 | Agent                              | Actions                           | Longest goal                |
 |------------------------------------+-----------------------------------+-----------------------------|
