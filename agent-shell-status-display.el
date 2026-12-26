@@ -119,10 +119,25 @@ during a turn that waits for its agents."
                questions)
       nil)))
 
+(defun agent-shell-status-display--one-line (text)
+  "Return the first line of TEXT with content, shortened when long."
+  (let* ((lines (split-string (or text "") "[\n\r]+" t "[ \t]+"))
+         (line (or (car lines) "")))
+    (cond
+     ((> (length line) 60) (concat (string-trim-right (substring line 0 57)) "..."))
+     ((cdr lines) (concat line " ..."))
+     (t line))))
+
 (defun agent-shell-status-display--waiting (&optional busy)
-  "Return descriptions of work the agent waits on, or nil.
+  "Return one-line descriptions of work the agent waits on, or nil.
 When BUSY, only work that blocks the running turn counts: Claude's
 background tasks do not, while Codex waiting for its agents does."
+  (mapcar #'agent-shell-status-display--one-line
+          (agent-shell-status-display--background-work busy)))
+
+(defun agent-shell-status-display--background-work (busy)
+  "Return full descriptions of work the agent waits on, or nil.
+BUSY is as in `agent-shell-status-display--waiting'."
   (let ((function (map-nested-elt agent-shell--state '(:agent-config :background-work-function)))
         (client (map-elt agent-shell--state :client)))
     (cond

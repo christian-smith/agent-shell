@@ -137,6 +137,17 @@
       (let ((shell-maker--busy t))
         (should (eq (agent-shell-status-display--status) 'active))))))
 
+(ert-deftest agent-shell-status-display-waiting-uses-one-line ()
+  "Background commands without a description stay on one short line."
+  (let ((agent-shell--state
+         `((:agent-config . ((:background-work-function
+                              . ,(lambda (_state _busy)
+                                   (list "Run the tests" "\n  cd build\nmake\n"
+                                         (make-string 200 ?x)))))))))
+    (should (equal (agent-shell-status-display--waiting)
+                   (list "Run the tests" "cd build ..."
+                         (concat (make-string 57 ?x) "..."))))))
+
 (ert-deftest agent-shell-status-display-codex-waiting-for-agents ()
   "A busy Codex turn blocked waiting for its agents shows as waiting."
   (require 'agent-shell-codex-app-server)
