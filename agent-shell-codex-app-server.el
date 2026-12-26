@@ -4062,6 +4062,35 @@ Only an explicit action in the view supplies user provenance."
       (user-error "Goal changed while reading input.  Review it and try again"))
     (agent-shell-codex-app-server--goal-request method fields)))
 
+(defun agent-shell-codex-app-server--change-goal (action &optional control)
+  "Perform ACTION on the current shell's goal without opening its view.
+ACTION is an objective to start pursuing or, if CONTROL is non-nil,
+\"pause\", \"resume\" or \"clear\".  Call this for an explicit user
+command only, since it supplies user provenance."
+  (let* ((client (agent-shell-codex-app-server--running-client))
+         (thread (map-elt client :thread-id))
+         (name (buffer-name)))
+    (unless (and (agent-shell-codex-app-server--thread-current-p client thread)
+                 (agent-shell-codex-app-server--client-started-p client))
+      (user-error "Wait for Codex to connect"))
+    (agent-shell-codex-app-server--send-rpc-request
+     :client client :buffer (current-buffer)
+     :method (if (and control (equal action "clear")) "thread/goal/clear" "thread/goal/set")
+     :params `((threadId . ,thread) (origin . "user")
+               ,@(pcase (and control action)
+                   ("pause" '((status . "paused")))
+                   ("resume" '((status . "active")))
+                   ("clear" nil)
+                   (_ `((objective . ,action) (status . "active")))))
+     :on-success (lambda (_result)
+                   (message "%s: goal %s" name
+                            (pcase (and control action)
+                              ("pause" "paused") ("resume" "resumed")
+                              ("clear" "cleared") (_ "set"))))
+     :on-failure (lambda (error _raw)
+                   (message "%s: Codex did not change the goal: %s" name
+                            (or (map-elt error 'message) "unknown error"))))))
+
 (defun agent-shell-codex-app-server--close-goal ()
   "Release the current shell's goal view when the shell exits."
   (when (buffer-live-p agent-shell-codex-app-server--goal-buffer)

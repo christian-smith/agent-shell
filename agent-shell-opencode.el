@@ -34,6 +34,7 @@
 (require 'map)
 (require 'seq)
 (require 'subr-x)
+(require 'agent-shell-goal)
 
 (declare-function agent-shell--indent-string "agent-shell")
 (declare-function agent-shell-welcome-message "agent-shell")
@@ -343,16 +344,10 @@ Unlike the identifier, this also holds for configurations derived from
 
 (defun agent-shell-opencode--shorten-goal (request)
   "Return the prompt REQUEST, moving a goal too long for OpenCode to a file.
-The goal sent instead starts the same way and names the file.  OpenCode
-repeats it each round, so the file stays known after a compaction.
-For example:
-
-  /goal Port the parser...
-
-  => /goal Port the ... [Cut short.  The complete objective is in the
-     file /project/.agent-shell/goals/20261225-072337-120.md. ...]"
+The goal sent instead starts the same way and names the file (see
+`agent-shell-goal--fit').  This also covers a /goal typed by the user."
   (let* ((case-fold-search nil)
-         (size (lambda (text) (/ (length (encode-coding-string text 'utf-16le)) 2)))
+         shortened
          (blocks (append (map-nested-elt request '(:params prompt)) nil))
          (text-p (lambda (block) (equal (map-elt block 'type) "text")))
          (text (mapconcat (lambda (block) (or (map-elt block 'text) ""))
@@ -363,37 +358,16 @@ For example:
                       (string-trim (substring text (match-end 0)))))
          ;; OpenCode joins the words of a command with single spaces.
          (joined (when objective (string-join (split-string objective space t) " "))))
-    (if (or (not joined) (<= (funcall size joined) agent-shell-opencode--goal-limit))
+    (if (or (not joined)
+            (equal joined (setq shortened (agent-shell-goal--fit
+                                           :objective objective :text joined
+                                           :limit agent-shell-opencode--goal-limit))))
         request
-      (let* ((directory-function agent-shell-dot-subdir-function)
-             ;; The agent reads the file, so it must be on the agent's host.
-             (agent-shell-dot-subdir-function
-              (if (equal (file-remote-p (funcall directory-function "goals"))
-                         (file-remote-p (agent-shell-cwd)))
-                  directory-function
-                #'agent-shell--dot-subdir-in-repo))
-             (file (concat (make-temp-name
-                            (expand-file-name (format-time-string "%Y%m%d-%H%M%S-")
-                                              (agent-shell--dot-subdir "goals")))
-                           ".md"))
-             (note (format "... [Cut short.  The complete objective is in the file %s.  Read all of that file before you start, and again whenever its contents are no longer in the conversation.  The objective is met only when everything in that file is done.]"
-                           (file-local-name (agent-shell--resolve-path file))))
-             (room (- agent-shell-opencode--goal-limit (funcall size note)))
-             (start (if (> room 0)
-                        (substring joined 0 (min room (length joined)))
-                      (user-error "The goal file path exceeds OpenCode's limit")))
-             (coding-system-for-write 'utf-8-unix))
-        ;; Characters outside the basic plane take two units each.
-        (while (> (funcall size start) room)
-          (setq start (substring start 0 (- (/ (1+ (- (funcall size start) room)) 2)))))
-        (write-region (concat objective "\n") nil file nil 'silent nil 'excl)
-        (message "OpenCode limits a goal to %d characters, so the whole goal is in %s"
-                 agent-shell-opencode--goal-limit file)
-        (setq request (copy-tree request))
-        (setf (map-elt (map-elt request :params) 'prompt)
-              (vconcat (list `((type . "text") (text . ,(concat "/goal " start note))))
-                       (seq-remove text-p blocks)))
-        request))))
+      (setq request (copy-tree request))
+      (setf (map-elt (map-elt request :params) 'prompt)
+            (vconcat (list `((type . "text") (text . ,(concat "/goal " shortened))))
+                     (seq-remove text-p blocks)))
+      request)))
 
 (defun agent-shell-opencode--negotiate (request)
   "Return the initialize REQUEST asking for child sessions and compaction.
@@ -715,9 +689,6 @@ works.  It lists them after the built-in compact command."
          (eq client (map-elt state :client))
          (equal session (map-nested-elt state '(:session :id))))))
 
-(defvar-local agent-shell-opencode--stop-writing-goal nil
-  "Cancel collection before a steer can change the reply.")
-
 (defun agent-shell-opencode--handle-busy-prompt (event)
   "Send busy-prompt EVENT into the running turn, or queue it if a command.
 OpenCode takes a command steered into a turn for ordinary text."
@@ -742,8 +713,8 @@ OpenCode takes a command steered into a turn for ordinary text."
       (message "OpenCode runs /%s once the current turn ends" command)
       'queued)
      (t
-      (when agent-shell-opencode--stop-writing-goal
-        (funcall agent-shell-opencode--stop-writing-goal))
+      ;; Before the steer can change the reply.
+      (agent-shell-goal--stop-writing "the turn got other input")
       (when (and (not on-success) (bound-and-true-p comint-input-ring))
         (comint-add-to-input-history (substring-no-properties prompt)))
       (acp-send-request
@@ -789,8 +760,7 @@ OpenCode takes a command steered into a turn for ordinary text."
 Return nil when there is none, leaving a running prompt to the usual
 `session/cancel', which OpenCode ignores otherwise.  Closing a session
 interrupts it and detaches it from the client, so attach it again."
-  (when agent-shell-opencode--stop-writing-goal
-    (funcall agent-shell-opencode--stop-writing-goal))
+  (agent-shell-goal--stop-writing "the turn was interrupted")
   ;; OpenCode does not report that an interrupt dropped a scheduled retry.
   (when (map-elt state :opencode-retry)
     (agent-shell--put-state state :opencode-retry nil)
@@ -1180,124 +1150,15 @@ Signal the reason otherwise."
         (user-error "Submit or clear the current draft first")))
     buffer))
 
-(defun agent-shell-opencode--submit-command (name &optional arguments)
-  "Submit the advertised command NAME with ARGUMENTS in the current shell."
-  (agent-shell-insert :text (string-join (delq nil (list (concat "/" name) arguments)) " ")
-                      :submit t :no-focus t
+(defun agent-shell-opencode--submit-command (name)
+  "Submit the advertised command NAME in the current shell."
+  (agent-shell-insert :text (concat "/" name) :submit t :no-focus t
                       :shell-buffer (agent-shell-opencode--command-buffer name)))
 
 ;;;###autoload
-(defun agent-shell-opencode-goal (action)
-  "Set, pause, resume or clear the current session's goal.
-ACTION is \"pause\", \"resume\", \"clear\" or the objective to pursue.
-An objective can have any length (see `agent-shell-opencode--shorten-goal').
-If it is blank, have the agent write one with `agent-shell-opencode-write-goal'."
-  (interactive
-   (let* ((state (agent-shell-opencode--shell-state))
-          (goal (with-current-buffer (map-elt state :buffer) (agent-shell-status-display--goal)))
-          (choice (completing-read
-                   (format "Goal (%s): " (or (map-elt goal :status) "none reported"))
-                   '("set" "pause" "resume" "clear") nil t nil nil
-                   (pcase (map-elt goal :status) ("active" "pause") ("paused" "resume") (_ "set")))))
-     (list (if (equal choice "set")
-               (read-string "Objective (empty to have the agent write it): ")
-             choice))))
-  (if (string-blank-p action)
-      (agent-shell-opencode-write-goal)
-    (agent-shell-opencode--submit-command "goal" action)))
-
-(defconst agent-shell-opencode--write-goal-prompt
-  "Write an ambitious goal for this effort. You will then pursue it unattended, round after round, and a reviewer will check after each round whether it is met.
-
-State the outcome, the scope and constraints, and how to verify that it is complete. Include the context you need or name the files that hold it, because this conversation may be compacted. Keep to the scope and permissions I have given you. Prefer at most 4000 characters, but use more if something important would be lost.
-
-Do not start on the goal in this turn. End your reply with the complete goal between <goal> and </goal> tags. It is set automatically when this turn ends."
-  "Prompt with which `agent-shell-opencode-write-goal' asks for a goal.")
-
-(defun agent-shell-opencode--written-goal (reply)
-  "Return the goal between the last <goal> tags in REPLY, or nil.
-For example:
-
-  \"Here it is: <goal>Ship it</goal>\" => \"Ship it\""
-  (with-temp-buffer
-    (insert reply)
-    (when-let* ((end (search-backward "</goal>" nil t))
-                ((search-backward "<goal>" nil t))
-                (goal (string-trim (buffer-substring (match-end 0) end)))
-                ((not (string-empty-p goal)))
-                ;; Quoted controls also change the current goal.
-                ((not (string-match-p
-                       (rx string-start (* (any 34 39 #x201c #x2018 space))
-                           (or "pause" "resume" "clear")
-                           (* (any 34 39 #x201d #x2019 space)) string-end)
-                       (downcase goal)))))
-      goal)))
-
+(define-obsolete-function-alias 'agent-shell-opencode-goal #'agent-shell-goal "2026-12-26")
 ;;;###autoload
-(defun agent-shell-opencode-write-goal (&optional focus)
-  "Have the agent write a goal for the current work, then set it.
-FOCUS says what the goal should cover, if not the conversation so far.
-Interrupting the turn in which the agent writes the goal sets none."
-  (interactive (list (read-string "What should the goal cover? (default: the work so far) ")))
-  (let ((buffer (agent-shell-opencode--command-buffer "goal"))
-        (prompt (concat agent-shell-opencode--write-goal-prompt
-                        (unless (string-blank-p (or focus ""))
-                          (concat "\n\nThe goal should cover: " (string-trim focus))))))
-    (with-current-buffer buffer
-      (let* ((state agent-shell--state)
-             (client (map-elt state :client))
-             (session (map-nested-elt state '(:session :id)))
-             request chunks token
-             (stop (lambda ()
-                     (when token
-                       (agent-shell-unsubscribe :subscription token)
-                       (setq token nil agent-shell-opencode--stop-writing-goal nil)))))
-        (when (or (not session) (agent-shell--active-requests-p state)
-                  (agent-shell-status-display--goal-active-p)
-                  (agent-shell-opencode--background-work state nil))
-          (user-error "Wait for an idle session before asking for a goal"))
-        (when agent-shell-opencode--stop-writing-goal
-          (funcall agent-shell-opencode--stop-writing-goal))
-        (setq agent-shell-opencode--stop-writing-goal stop
-              token (agent-shell-subscribe-to
-               :shell-buffer buffer
-               :on-event
-               (lambda (event)
-                 (let ((data (map-elt event :data)))
-                   (cond
-                    ((not (and token (eq state agent-shell--state)
-                               (eq client (map-elt state :client))
-                               (equal session (map-nested-elt state '(:session :id)))
-                               (not (map-elt state :pending-restore))))
-                     (funcall stop))
-                    (t
-                     (pcase (map-elt event :event)
-                       ('input-submitted
-                        ;; A second submission, including a steer, changes the task.
-                        (if (or request (not (equal prompt (map-elt data :prompt))))
-                            (funcall stop)
-                          (setq request (map-elt data :request))))
-                       ('agent-message-chunk
-                        (when (and request (memq request (map-elt state :active-requests))
-                                   (stringp (map-elt data :text-chunk)))
-                          (push (map-elt data :text-chunk) chunks)))
-                       ('turn-complete
-                        (funcall stop)
-                        (when (and request (eq request (map-elt data :request))
-                                   (equal (map-elt data :stop-reason) "end_turn"))
-                          (if-let* ((goal (agent-shell-opencode--written-goal
-                                           (mapconcat #'identity (nreverse chunks) ""))))
-                              (agent-shell--prompt-queue-enqueue :prompt (concat "/goal " goal))
-                            (message "%s: no usable objective between <goal> tags"
-                                     (buffer-name buffer)))))
-                       ((or 'turn-failed 'clean-up 'error 'init-started 'session-selected 'session-restored)
-                        (funcall stop)))))))))
-        (let (submitted)
-          (unwind-protect
-              (setq submitted (agent-shell-insert :shell-buffer buffer :text prompt
-                                                  :submit t :no-focus t))
-            (unless (and submitted request)
-              (funcall stop))))))))
+(define-obsolete-function-alias 'agent-shell-opencode-write-goal #'agent-shell-write-goal "2026-12-26")
 
 ;;;###autoload
 (defun agent-shell-opencode-delete-session ()

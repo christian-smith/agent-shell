@@ -399,11 +399,11 @@ VALUE is the status or update; ROOT defaults to root."
                  ((symbol-function 'agent-shell--prompt-input) #'ignore)
                  ((symbol-function 'agent-shell-insert)
                   (lambda (&rest args) (push (plist-get args :text) submitted))))
-         (agent-shell-opencode-goal "Ship it")
-         (agent-shell-opencode-goal "pause")
+         (agent-shell-goal "Ship it")
+         (agent-shell-goal "pause")
          (should (equal submitted '("/goal pause" "/goal Ship it")))
-         (agent-shell-opencode-goal " ")
-         (should (equal (car submitted) agent-shell-opencode--write-goal-prompt)))))))
+         (agent-shell-goal " ")
+         (should (equal (car submitted) agent-shell-goal--write-prompt)))))))
 
 (ert-deftest agent-shell-opencode-compaction-and-session-list-test ()
   "Compactions share one fragment, and subagent sessions are not offered."
@@ -957,7 +957,7 @@ VALUE is the status or update; ROOT defaults to root."
      (let* (submitted fail request
             (run (lambda (chunks event data)
                    (map-put! agent-shell--state :pending-prompts nil)
-                   (agent-shell-opencode-write-goal "the parser")
+                   (agent-shell-write-goal "the parser")
                    (dolist (chunk chunks)
                      (agent-shell--emit-event :event 'agent-message-chunk
                                               :data `((:text-chunk . ,chunk))))
@@ -986,7 +986,7 @@ VALUE is the status or update; ROOT defaults to root."
          (should-not (funcall run '("<goal>Ship it</goal>") 'turn-failed nil))
          (should-not (funcall run '("<goal>Clear</goal>") 'turn-complete done))
          (dolist (scenario '(steer error replay stale wrong-turn))
-           (agent-shell-opencode-write-goal)
+           (agent-shell-write-goal)
            (agent-shell--emit-event :event 'agent-message-chunk
                                     :data '((:text-chunk . "<goal>Other</goal>")))
            (pcase scenario
@@ -1002,7 +1002,7 @@ VALUE is the status or update; ROOT defaults to root."
            (should-not (map-elt agent-shell--state :event-subscriptions))
            (should-not (map-elt agent-shell--state :pending-prompts)))
          (setq fail t)
-         (should-error (agent-shell-opencode-write-goal))
+         (should-error (agent-shell-write-goal))
          (should-not (map-elt agent-shell--state :event-subscriptions)))))))
 
 (ert-deftest agent-shell-opencode-same-prompt-ownership-test ()
@@ -1047,7 +1047,7 @@ VALUE is the status or update; ROOT defaults to root."
                     (agent-shell--send-command :prompt (plist-get args :text)
                                                :shell-buffer (current-buffer))
                     t)))
-         (agent-shell-opencode-goal "")
+         (agent-shell-goal "")
          (should (agent-shell--active-requests-p agent-shell--state))
          (agent-shell--on-notification
           :state agent-shell--state
