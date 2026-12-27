@@ -669,6 +669,19 @@ image-rendering path as `![alt](uri)'."
            "first\n\nsecond"))
   (should (equal (agent-shell--tool-call-update-output-markdown nil) "")))
 
+(ert-deftest agent-shell-make-tool-call-label-bounds-huge-commands-test ()
+  "A command with inline data as its title stays cheap to render again."
+  (let ((command (concat "python - <<'X'\n" (make-string 800000 ?_) "\nX")))
+    (dolist (kind '("execute" "read"))
+      (let ((title (map-elt (agent-shell-make-tool-call-label
+                             `((:tool-calls . (("t" . ((:status . "in_progress") (:kind . ,kind)
+                                                       (:title . ,command) (:description . ,command))))))
+                             "t")
+                            :title)))
+        (should (string-search "python - <<'X'" title))
+        (should (string-search "characters omitted" title))
+        (should (< (length title) (* 3 agent-shell--tool-label-max-length)))))))
+
 (ert-deftest agent-shell--truncate-tool-lines-test ()
   "Keep short lines intact and shorten only long tool call lines."
   (let* ((long-line (concat (make-string agent-shell--tool-max-line-length ?a)

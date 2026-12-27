@@ -6081,7 +6081,8 @@ Returns propertized labels in :status and :title propertized."
                             (map-elt tool-call :kind))))
            (title (when-let* ((text (agent-shell--abbreviate-home
                                      (agent-shell--shorten-paths
-                                      (map-elt tool-call :title))))
+                                      (agent-shell--truncate-tool-label
+                                       (map-elt tool-call :title)))))
                               ;; Execute commands go to body instead; use description as title.
                               ((not (equal (map-elt tool-call :kind) "execute"))))
                     ;; Strip kind prefix from title to avoid
@@ -6095,7 +6096,8 @@ Returns propertized labels in :status and :title propertized."
                       text)))
            (description (or (agent-shell--abbreviate-home
                              (agent-shell--shorten-paths
-                              (map-elt tool-call :description)))
+                              (agent-shell--truncate-tool-label
+                               (map-elt tool-call :description))))
                             ;; Fall back to the first line of the command when
                             ;; description is missing for execute tool calls.
                             ;; Claude Code streams the command ahead of its
@@ -10818,6 +10820,19 @@ https://github.com/xenodium/agent-shell/issues/839).")
 
 (defconst agent-shell--tool-truncation-context-length 200
   "Number of characters kept at each end of a truncated tool call line.")
+
+(defconst agent-shell--tool-label-max-length 2000
+  "Maximum number of characters of a title or description in a tool call label.")
+
+(defun agent-shell--truncate-tool-label (text)
+  "Shorten TEXT for a tool call label, or return nil for nil.
+A label can be a whole command with inline data.  It is rendered again on
+each update of its tool call, and the body shows the command too."
+  (if (<= (length text) agent-shell--tool-label-max-length)
+      text
+    (format "%s ... [%d characters omitted]"
+            (substring text 0 agent-shell--tool-label-max-length)
+            (- (length text) agent-shell--tool-label-max-length))))
 
 (defun agent-shell--truncate-tool-lines (text)
   "Shorten long lines in tool call TEXT while preserving line breaks.
