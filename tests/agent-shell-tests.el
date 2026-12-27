@@ -7094,6 +7094,7 @@ A decorator returning nil or erroring leaves the request unchanged."
 Returns an alist with :dot-subdir, the buffer `agent-shell--dot-subdir'
 ran in, and :inserted, the shell buffer the image was inserted into."
   (let ((shell-buffer (generate-new-buffer " *agent-shell-test-shell*"))
+        (screenshots (make-temp-file "agent-shell-screenshots" t))
         (dot-subdir-buffer nil)
         (inserted-buffer nil))
     (unwind-protect
@@ -7104,11 +7105,12 @@ ran in, and :inserted, the shell buffer the image was inserted into."
                   ((symbol-function 'agent-shell--dot-subdir)
                    (lambda (_subdir)
                      (setq dot-subdir-buffer (current-buffer))
-                     "/tmp/screenshots"))
+                     screenshots))
                   ((symbol-function 'agent-shell--capture-screenshot)
                    (lambda (&rest _) "/tmp/screenshots/shot.png"))
                   ((symbol-function 'agent-shell--save-clipboard-image)
-                   (lambda (&rest _) "/tmp/screenshots/clip.png"))
+                   (lambda (&rest args)
+                     (make-temp-file (expand-file-name "clip" (plist-get args :destination-dir)))))
                   ((symbol-function 'agent-shell--get-files-context)
                    (lambda (&rest _) "context"))
                   ((symbol-function 'agent-shell-insert)
@@ -7121,6 +7123,7 @@ ran in, and :inserted, the shell buffer the image was inserted into."
           (list (cons :shell shell-buffer)
                 (cons :dot-subdir dot-subdir-buffer)
                 (cons :inserted inserted-buffer)))
+      (delete-directory screenshots t)
       (kill-buffer shell-buffer))))
 
 (ert-deftest agent-shell-send-screenshot-resolves-directory-in-shell-test ()
@@ -7185,6 +7188,22 @@ plain text
                   #'agent-shell-yank-dwim)))
     (should (eq (map-elt buffers :dot-subdir) (map-elt buffers :shell)))
     (should (eq (map-elt buffers :inserted) (map-elt buffers :shell)))))
+
+(ert-deftest agent-shell-yank-dwim-text-leaves-project-alone-test ()
+  "Yanking text must not wait for a project that is on another machine."
+  (with-temp-buffer
+    (let ((kill-ring '("text")) (kill-ring-yank-pointer nil) (interprogram-paste-function nil)
+          (default-directory "/ssh:unreachable.invalid:/project/") used)
+      (setq kill-ring-yank-pointer kill-ring)
+      (cl-letf (((symbol-function 'window-system) (lambda (&rest _) t))
+                ((symbol-function 'agent-shell--shell-buffer) (lambda (&rest _) (current-buffer)))
+                ((symbol-function 'agent-shell--dot-subdir) (lambda (_) (error "Looked at the project")))
+                ((symbol-function 'agent-shell--save-clipboard-image)
+                 (lambda (&rest args)
+                   (setq used (list default-directory (plist-get args :destination-dir))) nil)))
+        (agent-shell-yank-dwim)
+        (should (equal (buffer-string) "text"))
+        (should (seq-every-p (lambda (directory) (and directory (not (file-remote-p directory)))) used))))))
 
 (ert-deftest agent-shell--on-request-calls-permission-request-handler-test ()
   "Test `agent-shell--on-request' calls handler and :respond auto-approves."
@@ -14348,14 +14367,15 @@ at or after point, which puts diagnostics from other lines at point."
 
 (ert-deftest agent-shell-quick-prompt-yank-inserts-clipboard-image-test ()
   "A clipboard image is appended after a blank line, leaving point put."
-  (let ((saved-to nil))
+  (let* ((project (make-temp-file "agent-shell-project" t))
+         (temporary-file-directory (make-temp-file "agent-shell-clipboard" t)))
     (cl-letf (((symbol-function 'window-system) (lambda (&rest _) 'ns))
-              ((symbol-function 'agent-shell--dot-subdir)
-               (lambda (_subdir) "/project/.agent-shell/screenshots"))
+              ((symbol-function 'agent-shell--dot-subdir) (lambda (_subdir) project))
               ((symbol-function 'agent-shell--save-clipboard-image)
                (lambda (&rest args)
-                 (setq saved-to (plist-get args :destination-dir))
-                 "/project/.agent-shell/screenshots/clipboard.png"))
+                 (let ((file (expand-file-name "clipboard.png" (plist-get args :destination-dir))))
+                   (write-region "image" nil file nil 'silent)
+                   file)))
               ((symbol-function 'agent-shell--get-files-context)
                (lambda (&rest args)
                  (format "@%s" (car (plist-get args :files)))))
@@ -14365,10 +14385,12 @@ at or after point, which puts diagnostics from other lines at point."
         (insert "look at\n\nregion")
         (goto-char 8)
         (agent-shell-quick-prompt-yank)
-        (should (equal saved-to "/project/.agent-shell/screenshots"))
-        (should (equal (buffer-string)
-                       "look at\n\nregion\n\n@/project/.agent-shell/screenshots/clipboard.png"))
-        (should (equal (point) 8))))))
+        (let ((image (expand-file-name "clipboard.png" project)))
+          (should (file-exists-p image))
+          (should (equal (buffer-string) (format "look at\n\nregion\n\n@%s" image))))
+        (should (equal (point) 8))))
+    (delete-directory project t)
+    (delete-directory temporary-file-directory t)))
 
 (ert-deftest agent-shell-quick-prompt-yank-falls-back-to-yank-test ()
   "Without a clipboard image, text is yanked as usual."

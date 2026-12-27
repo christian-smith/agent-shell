@@ -2099,9 +2099,7 @@ Point stays where it is.  For example:
 Otherwise, invoke `yank' with ARG as usual."
   (interactive "*P")
   (if-let* (((window-system))
-            (image-path (agent-shell--save-clipboard-image
-                         :destination-dir (agent-shell--dot-subdir "screenshots")
-                         :no-error t)))
+            (image-path (agent-shell--take-clipboard-image)))
       (save-excursion
         (goto-char (point-max))
         (insert "\n\n"
@@ -5978,6 +5976,18 @@ for details."
           (error "No image found in clipboard")))
        (t
         file-path))))))
+
+(defun agent-shell--take-clipboard-image ()
+  "Save a clipboard image to the screenshots directory and return its path.
+Return nil when the clipboard has no image, without a look at that
+directory: it can be on another machine, and most yanks are text."
+  (when-let* ((image (let ((default-directory temporary-file-directory))
+                       (agent-shell--save-clipboard-image
+                        :destination-dir temporary-file-directory :no-error t)))
+              (path (expand-file-name (file-name-nondirectory image)
+                                      (agent-shell--dot-subdir "screenshots"))))
+    (rename-file image path t)
+    path))
 
 (defcustom agent-shell-status-kind-label-function
   #'agent-shell--icon-and-kind-status-kind-label
@@ -11744,10 +11754,8 @@ for details."
   (interactive "*P")
   (if-let* (((window-system))
             (shell-buffer (agent-shell--shell-buffer))
-            (image-path (agent-shell--save-clipboard-image
-                         :destination-dir (with-current-buffer shell-buffer
-                                            (agent-shell--dot-subdir "screenshots"))
-                         :no-error t)))
+            (image-path (with-current-buffer shell-buffer
+                          (agent-shell--take-clipboard-image))))
       (agent-shell-insert
        :text (agent-shell--get-files-context :files (list image-path))
        :shell-buffer shell-buffer)
