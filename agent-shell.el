@@ -8473,7 +8473,7 @@ Session events:
   `input-submitted'       - User submitted input to the agent
     :data contains :prompt (the text sent to the agent, with any
     truncated regions expanded).  Emitted for accepted active-turn input also.
-    Adapter active-turn input may include :source identifying its caller,
+    Input may include :source identifying its caller,
     for example `a2a' or `codex-question'.
   `idle'                  - Agent idle for variable `agent-shell-idle-timeout'
     seconds :data contains :idle-event and :buffer
@@ -8660,7 +8660,7 @@ echoes it back; an answer to an agent's question is not a prompt."
                      (numberp (map-elt state :chunked-group-count)))
             (condition-case err
                 (agent-shell-experimental--render-steered-prompt
-                 :state state :prompt (map-elt event :prompt))
+                 :state state :prompt (map-elt event :prompt) :input-event event)
               (error (message "Could not show the steered prompt: %s"
                               (error-message-string err)))))
           (agent-shell--emit-event
@@ -11122,6 +11122,7 @@ For example, a broken image renderer must not prevent the next prompt."
 (cl-defun agent-shell--send-command (&key prompt shell-buffer)
   "Send PROMPT to agent using SHELL-BUFFER."
   (let* ((expanded-prompt (agent-shell--expand-truncated-regions prompt))
+         (source (and (eq (current-buffer) agent-shell-a2a--dispatch-buffer) 'a2a))
          (content-blocks (agent-shell--prompt-content-blocks expanded-prompt))
          (request (acp-make-session-prompt-request
                    :session-id (map-nested-elt agent-shell--state '(:session :id))
@@ -11132,8 +11133,9 @@ For example, a broken image renderer must not prevent the next prompt."
 
     (agent-shell--cancel-idle-timer)
     (agent-shell--emit-event :event 'input-submitted
-                             :data (list (cons :prompt (substring-no-properties expanded-prompt))
-                                         (cons :request request)))
+                             :data `((:prompt . ,(substring-no-properties expanded-prompt))
+                                     (:request . ,request)
+                                     ,@(when source (list (cons :source source)))))
 
     (map-put! agent-shell--state :last-entry-type nil)
 
@@ -11144,11 +11146,7 @@ For example, a broken image renderer must not prevent the next prompt."
                 (agent-shell--local-command-p expanded-prompt))
       (agent-shell--set-session-title (substring-no-properties prompt)))
 
-    (agent-shell--append-transcript
-     :text (format "## User (%s)\n\n%s\n\n"
-                   (format-time-string "%F %T")
-                   (agent-shell--indent-markdown-headers expanded-prompt))
-     :file-path agent-shell--transcript-file)
+    (agent-shell--record-prompt expanded-prompt source)
 
     (when-let* ((viewport-buffer (agent-shell-viewport--buffer
                                   :shell-buffer shell-buffer
@@ -14006,6 +14004,19 @@ For example:
        (t (push line result))))
     (mapconcat #'identity (nreverse result) "\n")))
 
+
+(defun agent-shell--record-prompt (prompt source &optional steered)
+  "Record PROMPT in the transcript with its SOURCE and whether STEERED."
+  (let ((author (if (eq source 'a2a)
+                    (if-let* ((sender (agent-shell-a2a--sender-name prompt)))
+                        (concat "A2A from " sender)
+                      "A2A")
+                  "User")))
+    (agent-shell--append-transcript
+     :text (format "## %s%s (%s)\n\n%s\n\n"
+                   author (if steered " (steered)" "") (format-time-string "%F %T")
+                   (agent-shell--indent-markdown-headers prompt))
+     :file-path agent-shell--transcript-file)))
 
 (cl-defun agent-shell--append-transcript (&key text file-path agent-message-key)
   "Append TEXT to the transcript at FILE-PATH.

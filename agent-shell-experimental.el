@@ -51,8 +51,7 @@
 (declare-function agent-shell--expand-truncated-regions "agent-shell")
 (declare-function agent-shell--prompt-content-blocks "agent-shell")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
-(declare-function agent-shell--append-transcript "agent-shell")
-(declare-function agent-shell--indent-markdown-headers "agent-shell")
+(declare-function agent-shell--record-prompt "agent-shell")
 (declare-function agent-shell--reset-undo-history "agent-shell")
 (declare-function agent-shell--make-boxed-message "agent-shell")
 (declare-function agent-shell--send-request "agent-shell")
@@ -67,7 +66,6 @@
 (declare-function shell-maker-insert-end-of-prompt-marker "shell-maker")
 
 (defvar agent-shell-show-busy-indicator)
-(defvar agent-shell--transcript-file)
 (defvar shell-maker--busy)
 
 (cl-defun agent-shell-experimental--on-session-push-request (&key state acp-request)
@@ -287,8 +285,10 @@ agent cannot continue in a direction the user believes they corrected."
           (agent-shell--cancel-idle-timer))
          (_ (funcall decline (map-elt acp-response 'outcome))))))))
 
-(cl-defun agent-shell-experimental--render-steered-prompt (&key state prompt)
+(cl-defun agent-shell-experimental--render-steered-prompt (&key state prompt input-event)
   "Render PROMPT into STATE's shell as the user prompt it is.
+When INPUT-EVENT comes from an adapter, the caller announces its
+submission with the original source even if rendering fails.
 
 A steered prompt is never echoed back: neither the Claude nor the Codex
 adapter forwards it as a `user_message_chunk' while the turn runs, so
@@ -312,11 +312,7 @@ prompt at the buffer end by the time the agent answers.  Rendering above
 it then keeps this out of comint's input area, where submitting would
 send it as input."
   (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
-  (agent-shell--append-transcript
-   :text (format "## User (steered) (%s)\n\n%s\n\n"
-                 (format-time-string "%F %T")
-                 (agent-shell--indent-markdown-headers prompt))
-   :file-path agent-shell--transcript-file)
+  (agent-shell--record-prompt prompt (map-elt input-event :source) t)
   (with-current-buffer (map-elt state :buffer)
     ;; Both inserts land above a live input prompt.
     ;; `shell-maker-insert-end-of-prompt-marker' documents that narrowing as
@@ -349,10 +345,10 @@ send it as input."
         ;; Rendering above the prompt pushed any unsubmitted input down, so
         ;; undo entries recorded for it point at the shifted text.
         (agent-shell--reset-undo-history)))
-    ;; An accepted steer is a user submission. Announce it.
-    (agent-shell--emit-event
-     :event 'input-submitted
-     :data (list (cons :prompt (substring-no-properties prompt)))))
+    (unless input-event
+      (agent-shell--emit-event
+       :event 'input-submitted
+       :data (list (cons :prompt (substring-no-properties prompt))))))
   ;; Deliberately not "user_message_chunk": that value asks the replay path
   ;; to insert the end-of-prompt marker on the next notification, and one
   ;; has already gone in above.

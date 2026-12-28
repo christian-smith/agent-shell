@@ -305,10 +305,12 @@ HEADERS is a string of CRLF-terminated lines, for example
 
 (defun agent-shell-a2a--end-task (agent task state &optional text)
   "End AGENT's TASK in terminal STATE with optional TEXT and release the shell."
-  (agent-shell-a2a--set-state task state text)
-  (agent-shell-a2a--finish-cancel task)
-  (when (eq task (map-elt agent :active-task))
-    (map-put! agent :active-task nil)))
+  (unwind-protect
+      (progn
+        (agent-shell-a2a--set-state task state text)
+        (agent-shell-a2a--finish-cancel task))
+    (when (eq task (map-elt agent :active-task))
+      (map-put! agent :active-task nil))))
 
 (defun agent-shell-a2a--compose-draft-p ()
   "Return non-nil when the current shell's viewport holds a compose draft."
@@ -322,6 +324,13 @@ HEADERS is a string of CRLF-terminated lines, for example
   "Return non-nil when AGENT's current buffer can accept a new prompt.
 The shell must be idle with a live, empty prompt, no local queued
 prompts, and no viewport compose draft."
+  ;; Forwarding can stop before the turn does.  A missed completion
+  ;; must not leave an already terminal task holding an idle shell.
+  (when-let* ((task (map-elt agent :active-task))
+              ((agent-shell-a2a--terminal-p task))
+              ((not (or (map-elt agent :dispatching) (map-elt agent :delivery)
+                        (shell-maker-busy)))))
+    (agent-shell-a2a--end-task agent task (map-elt task :state)))
   (and (not (map-elt agent :active-task))
        (not (map-elt agent :delivery))
        (not (map-elt agent :dispatching))
@@ -330,6 +339,24 @@ prompts, and no viewport compose draft."
        (not (agent-shell-a2a--compose-draft-p))
        (when-let* ((start (agent-shell--prompt-input-start)))
          (string-empty-p (string-trim (buffer-substring-no-properties start (point-max)))))))
+
+(defvar agent-shell-a2a--dispatch-buffer nil
+  "Shell currently submitting a prompt from the gateway.")
+
+(defun agent-shell-a2a--sender-name (text)
+  "Return the callback name declared at the end of A2A TEXT, if any.
+This is a display label only, never proof of identity."
+  (with-temp-buffer
+    (insert text)
+    (let ((case-fold-search nil))
+      (when (and (re-search-backward "Callback buffer name: \\|No callback destination was provided" nil t)
+                 (looking-at "Callback buffer name: "))
+        (goto-char (match-end 0))
+        (when-let* ((name (ignore-errors (json-parse-buffer)))
+                    ((stringp name))
+                    ((<= 1 (length name) 256))
+                    ((not (string-match-p "[[:cntrl:]]" name))))
+          name)))))
 
 (defun agent-shell-a2a--dispatch-task (agent task)
   "Submit AGENT's TASK through the normal prompt pipeline."
@@ -340,10 +367,11 @@ prompts, and no viewport compose draft."
       (condition-case err
           (progn
             (agent-shell-a2a--set-state task 'working)
-            (agent-shell--insert-to-shell-buffer
-             :shell-buffer (map-elt agent :buffer)
-             :text (agent-shell-a2a--text (car (map-elt task :requests)))
-             :submit t :no-focus t)
+            (let ((agent-shell-a2a--dispatch-buffer (map-elt agent :buffer)))
+              (agent-shell--insert-to-shell-buffer
+               :shell-buffer agent-shell-a2a--dispatch-buffer
+               :text (agent-shell-a2a--text (car (map-elt task :requests)))
+               :submit t :no-focus t))
             (unless (map-elt agent :dispatched)
               (error "The shell did not submit the message to the agent")))
         (error (agent-shell-a2a--end-task agent task 'failed (error-message-string err))))
@@ -392,7 +420,7 @@ TASKS is an alist of task IDs to tasks.  Unfinished tasks are kept."
 (defun agent-shell-a2a--on-event (agent event)
   "Route a shell EVENT to AGENT's owned task only.
 Runs in AGENT's shell buffer, as `agent-shell--emit-event' does."
-  (when (or (memq (map-elt event :event) '(turn-complete error clean-up))
+  (when (or (memq (map-elt event :event) '(turn-complete turn-failed error clean-up))
             (not (equal (map-nested-elt (agent-shell--state) '(:session :id))
                         (map-elt agent :session-id))))
     (map-put! agent :turn-sequence (1+ (map-elt agent :turn-sequence)))
@@ -439,7 +467,8 @@ Runs in AGENT's shell buffer, as `agent-shell--emit-event' does."
         ((or 'permission-response 'elicitation-response)
          (agent-shell-a2a--resume task))
         ('turn-complete
-         (unless (string-empty-p (map-elt task :output))
+         (unless (or (agent-shell-a2a--terminal-p task)
+                     (string-empty-p (map-elt task :output)))
            (agent-shell-a2a--publish
             task `((artifactUpdate . ((taskId . ,(map-elt task :id))
                                       (contextId . ,(map-elt task :context-id))
@@ -451,7 +480,7 @@ Runs in AGENT's shell buffer, as `agent-shell--emit-event' does."
              ("cancelled" (agent-shell-a2a--end-task agent task 'canceled))
              (_ (agent-shell-a2a--end-task agent task 'failed
                                            (format "Agent stopped: %s" (or reason "unknown")))))))
-        ('error
+        ((or 'turn-failed 'error)
          (agent-shell-a2a--end-task agent task 'failed
                                     (or (map-nested-elt event '(:data :message)) "Agent failed")))
         ('clean-up
