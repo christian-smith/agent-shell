@@ -52,6 +52,7 @@
 (declare-function acp-subscribe-to-requests "acp")
 (declare-function acp-shutdown "acp")
 (declare-function agent-shell--active-input-accepted "agent-shell")
+(declare-function agent-shell--emit-event "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell-session-name--apply "agent-shell-session-name")
 
@@ -686,6 +687,20 @@ clears the warning so a later limit can be reported again."
             (when-let* ((code (map-elt info 'errorCode))) (format ", %s" code)))
            info))))))
 
+(defun agent-shell-anthropic-cli--usage-limit (client result)
+  "Return a list with the time CLIENT's usage limit resets if it ended RESULT.
+The time is nil when Claude Code did not report it.  Without a limit,
+return nil: too many requests at once give the same status."
+  (when (and (map-elt result 'is_error) (equal (map-elt result 'api_error_status) 429))
+    (let ((rejected (seq-filter (lambda (signature) (equal (car signature) "rejected"))
+                                (hash-table-values
+                                 (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits)))))
+      (when (or rejected (string-prefix-p "You've hit your " (or (map-elt result 'result) "")))
+        ;; All blocked windows must reset, and an old one may be left over.
+        (let ((resets (seq-filter (lambda (time) (and (numberp time) (> time (float-time))))
+                                  (mapcar #'cadr rejected))))
+          (list (and resets (seq-max resets))))))))
+
 (defun agent-shell-anthropic-cli--permission-denied (client denial)
   "Report CLIENT's tool DENIAL once, including result-only denials.
 For example a Bash denial with auto_mode_unchecked no_verdict explains
@@ -1252,7 +1267,12 @@ Older Claude Code without message names settles on the first result."
           (pcase (agent-shell-anthropic-cli--result-end result)
             (`(error ,message)
              (agent-shell-anthropic-cli--settle
-              client :on-failure (agent-shell-anthropic-cli--make-error message) result))
+              client :on-failure (agent-shell-anthropic-cli--make-error message) result)
+             (when-let* ((limit (agent-shell-anthropic-cli--usage-limit client result)))
+               (agent-shell-anthropic-cli--call-with-buffer
+                client (lambda ()
+                         (agent-shell--emit-event :event 'usage-limited
+                                                  :data (list (cons :resets-at (car limit))))))))
             (`(stop ,reason)
              (agent-shell-anthropic-cli--settle
               client :on-success (agent-shell-anthropic-cli--prompt-response reason result)))))))))

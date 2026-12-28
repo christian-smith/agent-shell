@@ -5288,5 +5288,31 @@ busy forever."
       (agent-shell-codex-app-server--process-filter client "1}\n"))
     (should (= (length seen) 1))))
 
+(ert-deftest agent-shell-codex-app-server-reports-a-usage-limit ()
+  "The latest reset of the used up windows counts, and other errors do not."
+  (let* ((now (float-time)) sent events
+         (client (list (cons :thread-id "main") (cons :pending-prompt nil) (cons :active-turn-id nil)))
+         (limited '((status . "failed") (error . ((codexErrorInfo . "usageLimitExceeded"))))))
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+               (lambda (&rest args) (push args sent)))
+              ((symbol-function 'agent-shell--emit-event)
+               (lambda (&rest args) (push args events))))
+      (agent-shell-codex-app-server--report-usage-limit
+       client '((status . "failed") (error . ((codexErrorInfo . "serverOverloaded")))))
+      (should-not sent)
+      (agent-shell-codex-app-server--report-usage-limit client limited)
+      (funcall (plist-get (car sent) :on-success)
+               `((rateLimitsByLimitId
+                  . ((codex . ((primary . ((usedPercent . 100) (resetsAt . ,(+ now 60))))
+                               (secondary . ((usedPercent . 100) (resetsAt . ,(+ now 600))))))
+                     (other . ((primary . ((usedPercent . 40) (resetsAt . ,(+ now 9000))))))))))
+      (should (equal (map-elt (plist-get (car events) :data) :resets-at) (+ now 600)))
+      (funcall (plist-get (car sent) :on-failure) nil nil)
+      (should (equal (plist-get (car events) :data) '((:resets-at))))
+      ;; A turn that started meanwhile has its own end.
+      (map-put! client :active-turn-id "next")
+      (funcall (plist-get (car sent) :on-failure) nil nil)
+      (should (= (length events) 2)))))
+
 (provide 'agent-shell-codex-app-server-tests)
 ;;; agent-shell-codex-app-server-tests.el ends here

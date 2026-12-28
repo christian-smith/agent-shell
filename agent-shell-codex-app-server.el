@@ -71,6 +71,7 @@ and :questions contains the server's question titles and options.")
 (declare-function agent-shell--send-permission-response "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell--active-input-accepted "agent-shell")
+(declare-function agent-shell--emit-event "agent-shell")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function shell-maker-busy "shell-maker")
 (declare-function agent-shell--update-header-and-mode-line "agent-shell")
@@ -3201,6 +3202,35 @@ A status change never completes a prompt.  Only turn events own that."
       (agent-shell-codex-app-server--set-state-value client :codex-status hint)
       (agent-shell-codex-app-server--agents-changed client))))
 
+(defun agent-shell-codex-app-server--limit-reset (limits)
+  "Return when the used up windows of account LIMITS reset, or nil if unknown."
+  (let (resets)
+    (dolist (limit (or (map-values (map-elt limits 'rateLimitsByLimitId))
+                       (list (map-elt limits 'rateLimits))))
+      (dolist (key '(primary secondary))
+        (when-let* ((window (map-elt limit key))
+                    (used (map-elt window 'usedPercent))
+                    ((>= used 100))
+                    (reset (map-elt window 'resetsAt))
+                    ((> reset (float-time))))
+          (push reset resets))))
+    (and resets (seq-max resets))))
+
+(defun agent-shell-codex-app-server--report-usage-limit (client turn)
+  "Emit `usage-limited' in CLIENT's shell if its usage limit ended TURN.
+The error does not tell when the limit resets, so ask for that first."
+  (when (equal (map-nested-elt turn '(error codexErrorInfo)) "usageLimitExceeded")
+    (let ((report (lambda (limits)
+                    (unless (or (map-elt client :pending-prompt) (map-elt client :active-turn-id))
+                      (agent-shell--emit-event
+                       :event 'usage-limited
+                       :data (list (cons :resets-at (agent-shell-codex-app-server--limit-reset limits))))))))
+      (agent-shell-codex-app-server--send-rpc-request
+       :client client :buffer (map-elt client :context-buffer) :method "account/rateLimits/read"
+       :params `((threadId . ,(map-elt client :thread-id)))
+       :on-success report
+       :on-failure (lambda (&rest _) (funcall report nil))))))
+
 (defun agent-shell-codex-app-server--end-side-question (client thread key text)
   "Settle CLIENT's side question in THREAD, calling its KEY function with TEXT."
   (let ((sides (agent-shell-codex-app-server--state-table client :side-threads)))
@@ -3610,7 +3640,8 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
            ;; The completion callback can synchronously start another turn.
            (agent-shell-codex-app-server--clear-tool-state client t)
            (agent-shell-codex-app-server--dismiss-turn client turn-id)
-           (agent-shell-codex-app-server--respond-to-pending-prompt client turn))))
+           (agent-shell-codex-app-server--respond-to-pending-prompt client turn)
+           (agent-shell-codex-app-server--report-usage-limit client turn))))
       (_ nil))))
 
 (defun agent-shell-codex-app-server--handle-response (client response)

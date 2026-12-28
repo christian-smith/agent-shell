@@ -1552,6 +1552,24 @@ which is not the reset's `new_conversation_id'."
       (should (string-match-p "429. Retrying in 1.5 seconds (attempt 2 of 5)"
                               (map-elt (car errors) 'message))))))
 
+(ert-deftest agent-shell-anthropic-cli-usage-limit-has-its-reset-time ()
+  "A blocked window tells when to go on, but a short rate limit is no usage limit."
+  (agent-shell-anthropic-cli-tests--with-client
+    (map-put! client :session-id "s")
+    (let ((result '((is_error . t) (api_error_status . 429) (result . "Try again")))
+          (reset (floor (+ (float-time) 3600))))
+      (should-not (agent-shell-anthropic-cli--usage-limit client result))
+      (should (equal (agent-shell-anthropic-cli--usage-limit
+                      client '((is_error . t) (api_error_status . 429)
+                               (result . "You've hit your weekly limit")))
+                     '(nil)))
+      (agent-shell-anthropic-cli-tests--feed
+       client `((type . "rate_limit_event") (session_id . "s")
+                (rate_limit_info . ((status . "rejected") (rateLimitType . "seven_day")
+                                    (resetsAt . ,reset)))))
+      (should (equal (agent-shell-anthropic-cli--usage-limit client result) (list reset)))
+      (should-not (agent-shell-anthropic-cli--usage-limit client '((result . "Done")))))))
+
 (ert-deftest agent-shell-anthropic-cli-rate-limits-upgrade-and-clear ()
   "Old clients accept rate events, extra usage details, and conversation resets."
   (agent-shell-anthropic-cli-tests--with-client

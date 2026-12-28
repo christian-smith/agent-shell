@@ -8464,6 +8464,9 @@ Session events:
     :data contains :stop-reason, :usage and :meta
   `turn-failed'           - Agent turn request failed
     :data contains :code and :message
+  `usage-limited'         - Agent turn ended at a usage limit of the account
+    :data contains :resets-at (seconds since the epoch, or nil if unknown).
+    Follows the event for the end of the turn.
   `session-title-changed' - Session title updated
     :data contains :title
   `status-changed'        - `agent-shell-status' changed
