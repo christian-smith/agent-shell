@@ -979,6 +979,13 @@ An agent with a goal keeps working on it, turn after turn, until it is met. Run 
 
 Agent Shell saves a longer goal in a file on the agent's host, under =.agent-shell/goals/= in the project by default, and sends its beginning with instructions to read the file. Keep the file until the goal is complete. Interrupt Claude Code before clearing its goal, since it pursues a goal within a single turn. In Codex, =manage= opens the view described under [[codex-goals][Codex]].
 
+*** Side questions
+:PROPERTIES:
+:CUSTOM_ID: side-questions
+:END:
+
+Run =M-x agent-shell-side-question= to ask an agent about its session without adding to the conversation, also while it works. The answer appears in a separate buffer, and the running turn never learns about it. In that buffer, =a= asks a follow-up question, =i= inserts the question and its answer into the shell's prompt without sending it, and =w= copies the answer. Claude Code answers from the conversation alone. Codex answers in a temporary, read-only fork of the thread. Other agents do not support side questions, but some can fork the session with =M-x agent-shell-fork=.
+
 *** Specific Agent Commands
 
 Start a specific agent shell session directly:
@@ -1686,6 +1693,7 @@ always go to Evil modes if you need to with ~C-z~).
 | C-c C-v                                               | agent-shell-set-session-model                           | Set session model.                                                             |
 | C-c C-t                                               | agent-shell-set-session-thought-level                   | Set thought level (reasoning effort) for the current session.                  |
 |                                                       | agent-shell-show-usage                                  | Display current session usage information in the minibuffer.                   |
+|                                                       | agent-shell-side-question                               | Ask the agent something without adding to its conversation.                    |
 | RET                                                   | agent-shell-submit                                      | Submit the current input to the agent, or queue it while the agent is busy.    |
 | M-<return> or M-RET                                   | agent-shell-submit-override                             | Submit the current input through the override route.                           |
 |                                                       | agent-shell-switch-buffer                               | Switch to another `agent-shell-mode' buffer via `completing-read'.             |

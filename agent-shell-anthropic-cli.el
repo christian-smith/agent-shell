@@ -460,6 +460,25 @@ An exit of a process CLIENT already replaced is ignored."
                 subtype agent-shell-anthropic-cli-control-timeout))
        nil))))
 
+(defconst agent-shell-anthropic-cli--side-question-timeout 600
+  "Seconds to wait for the answer to a side question.")
+
+(defun agent-shell-anthropic-cli--side-question (client question on-answer on-failure)
+  "Ask CLIENT QUESTION outside its conversation, also during a turn.
+Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
+  (unless (agent-shell-anthropic-cli--started-p client)
+    (user-error "Claude Code is not running, send it a prompt first"))
+  (let ((agent-shell-anthropic-cli-control-timeout agent-shell-anthropic-cli--side-question-timeout))
+    (agent-shell-anthropic-cli--control
+     client `((subtype . "side_question") (question . ,question))
+     :on-success (lambda (reply)
+                   (let ((answer (map-elt reply 'response)))
+                     (if (and (stringp answer) (not (string-blank-p answer)))
+                         (funcall on-answer answer)
+                       (funcall on-failure "Claude gave no answer"))))
+     :on-failure (lambda (err &rest _)
+                   (funcall on-failure (or (map-elt err 'message) "The question failed"))))))
+
 (defun agent-shell-anthropic-cli--respond (client request-id response)
   "Answer CLIENT's control request REQUEST-ID with successful RESPONSE."
   (when (agent-shell-anthropic-cli--started-p client)

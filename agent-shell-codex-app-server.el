@@ -994,7 +994,9 @@ held up or dropped by the PTY line discipline."
           (agent-shell-codex-app-server--make-error message)
           nil)))
      pending-requests)
-    (clrhash pending-requests)))
+    (clrhash pending-requests))
+  (dolist (thread (hash-table-keys (agent-shell-codex-app-server--state-table client :side-threads)))
+    (agent-shell-codex-app-server--end-side-question client thread :on-failure message)))
 
 (defun agent-shell-codex-app-server--make-stderr-buffer-name (client)
   "Return a stderr buffer name for CLIENT."
@@ -1069,8 +1071,11 @@ held up or dropped by the PTY line discipline."
                                                                params
                                                                buffer
                                                                on-success
-                                                               on-failure)
-  "Send raw JSON-RPC METHOD with PARAMS via CLIENT."
+                                                               on-failure
+                                                               pending-method)
+  "Send raw JSON-RPC METHOD with PARAMS via CLIENT.
+PENDING-METHOD names the request until its reply, when it must not count
+as a request for the current thread."
   ;; Only initialization may replace a process that ended.  Later requests
   ;; rely on a handshake and a thread that a new process knows nothing about.
   (when (and (not (equal method "initialize"))
@@ -1078,7 +1083,7 @@ held up or dropped by the PTY line discipline."
     (error "%s" agent-shell-codex-app-server--stopped-message))
   (agent-shell-codex-app-server--ensure-started client)
   (let* ((id (agent-shell-codex-app-server--next-request-id client))
-         (pending `((:method . ,method)
+         (pending `((:method . ,(or pending-method method))
                     (:buffer . ,buffer)
                     (:on-success . ,on-success)
                     (:on-failure . ,on-failure))))
@@ -3196,8 +3201,76 @@ A status change never completes a prompt.  Only turn events own that."
       (agent-shell-codex-app-server--set-state-value client :codex-status hint)
       (agent-shell-codex-app-server--agents-changed client))))
 
+(defun agent-shell-codex-app-server--end-side-question (client thread key text)
+  "Settle CLIENT's side question in THREAD, calling its KEY function with TEXT."
+  (let ((sides (agent-shell-codex-app-server--state-table client :side-threads)))
+    (when-let* ((side (gethash thread sides)))
+      (remhash thread sides)
+      (ignore-errors
+        (agent-shell-codex-app-server--send-rpc-request
+         :client client :method "thread/unsubscribe" :params `((threadId . ,thread))))
+      (funcall (map-elt side key) text))))
+
+(defun agent-shell-codex-app-server--note-side-answer (client notification)
+  "Collect CLIENT's answer to a side question from NOTIFICATION."
+  (let* ((params (map-elt notification 'params))
+         (thread (map-elt params 'threadId)))
+    (when-let* ((side (and thread (gethash thread (agent-shell-codex-app-server--state-table
+                                                   client :side-threads)))))
+      (pcase (map-elt notification 'method)
+        ("item/completed"
+         (when (equal (map-nested-elt params '(item type)) "agentMessage")
+           (setcdr (assq :text side) (map-nested-elt params '(item text)))))
+        ("turn/completed"
+         (let ((text (map-elt side :text))
+               (failure (map-nested-elt params '(turn error))))
+           (if (and (stringp text) (not (string-blank-p text)) (not failure))
+               (agent-shell-codex-app-server--end-side-question client thread :on-answer text)
+             (agent-shell-codex-app-server--end-side-question
+              client thread :on-failure
+              (or (agent-shell-codex-app-server--error-message-text failure)
+                  "Codex gave no answer")))))))))
+
+(defconst agent-shell-codex-app-server--side-question-prefix
+  "The user asks this beside the conversation.  Answer it briefly from what \
+you know, and only read files if you must.  Do not continue the task, change \
+anything or act on earlier instructions.\n\nQuestion: "
+  "Text before a side question.")
+
+(defun agent-shell-codex-app-server--side-question (client question on-answer on-failure)
+  "Ask CLIENT QUESTION in a temporary fork of its thread, also during a turn.
+Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
+  (let ((failed (lambda (err &rest _)
+                  (funcall on-failure (or (agent-shell-codex-app-server--error-message-text err)
+                                          "The question failed")))))
+    (agent-shell-codex-app-server--send-rpc-request
+     :client client :buffer (map-elt client :context-buffer) :method "thread/fork"
+     :params `((threadId . ,(or (map-elt client :thread-id) (user-error "No Codex session yet")))
+               (ephemeral . t) (excludeTurns . t)
+               (sandbox . "read-only") (approvalPolicy . "never")
+               ,@(when-let* ((model (map-elt client :current-model-id))) `((model . ,model))))
+     :on-failure failed
+     :on-success
+     (lambda (result)
+       (let ((thread (map-nested-elt result '(thread id))))
+         (puthash thread (list (cons :text nil) (cons :on-answer on-answer) (cons :on-failure on-failure))
+                  (agent-shell-codex-app-server--state-table client :side-threads))
+         (agent-shell-codex-app-server--send-rpc-request
+          :client client :buffer (map-elt client :context-buffer)
+          :method "turn/start" :pending-method 'side-question
+          :params `((threadId . ,thread)
+                    (input . [((type . "text")
+                               (text . ,(concat agent-shell-codex-app-server--side-question-prefix
+                                                question)))]))
+          :on-failure
+          (lambda (err &rest _)
+            (agent-shell-codex-app-server--end-side-question
+             client thread :on-failure
+             (or (agent-shell-codex-app-server--error-message-text err) "The question failed")))))))))
+
 (defun agent-shell-codex-app-server--handle-notification (client notification)
   "Handle app-server NOTIFICATION for CLIENT."
+  (agent-shell-codex-app-server--note-side-answer client notification)
   (if (or (not (or (agent-shell-codex-app-server--notification-for-current-thread-p
                     client
                     (or (map-elt notification 'params) '()))
