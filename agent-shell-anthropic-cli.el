@@ -691,11 +691,13 @@ clears the warning so a later limit can be reported again."
   "Return a list with the time CLIENT's usage limit resets if it ended RESULT.
 The time is nil when Claude Code did not report it.  Without a limit,
 return nil: too many requests at once give the same status."
-  (when (and (map-elt result 'is_error) (equal (map-elt result 'api_error_status) 429))
+  (when (map-elt result 'is_error)
     (let ((rejected (seq-filter (lambda (signature) (equal (car signature) "rejected"))
                                 (hash-table-values
-                                 (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits)))))
-      (when (or rejected (string-prefix-p "You've hit your " (or (map-elt result 'result) "")))
+                                 (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits))))
+          (text (string-join (cons (or (map-elt result 'result) "") (map-elt result 'errors)) "\n")))
+      (when (or (string-match-p "You've hit your .*limit" text)
+                (and rejected (equal (map-elt result 'api_error_status) 429)))
         ;; All blocked windows must reset, and an old one may be left over.
         (let ((resets (seq-filter (lambda (time) (and (numberp time) (> time (float-time))))
                                   (mapcar #'cadr rejected))))

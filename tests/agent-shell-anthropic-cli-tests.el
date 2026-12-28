@@ -1560,8 +1560,8 @@ which is not the reset's `new_conversation_id'."
           (reset (floor (+ (float-time) 3600))))
       (should-not (agent-shell-anthropic-cli--usage-limit client result))
       (should (equal (agent-shell-anthropic-cli--usage-limit
-                      client '((is_error . t) (api_error_status . 429)
-                               (result . "You've hit your weekly limit")))
+                      client '((is_error . t)
+                               (result . "Error during compaction: You've hit your weekly limit")))
                      '(nil)))
       (agent-shell-anthropic-cli-tests--feed
        client `((type . "rate_limit_event") (session_id . "s")
