@@ -4658,10 +4658,8 @@ Clears STATE's `:expanded-activity-group'."
                             (map-nested-elt acp-notification '(params update)))
                            "\n\n"))
                   (diff-text (agent-shell--format-diffs-as-text diffs))
-                  (body-text (agent-shell--truncate-tool-lines
-                              (if diff-text
-                                  (concat output "\n\n" diff-text)
-                                output)))
+                  (transcript-output (if diff-text (concat output "\n\n" diff-text) output))
+                  (body-text (agent-shell--truncate-tool-lines transcript-output))
                   ;; Whether this update introduces a new tool call rather than
                   ;; editing an earlier one in place.  Captured before the
                   ;; group-id helper assigns a group, so an in-place update
@@ -4680,7 +4678,7 @@ Clears STATE's `:expanded-activity-group'."
                        :command (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :command))
                        :parameters (agent-shell--extract-tool-parameters
                                     (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :raw-input)))
-                       :output body-text)
+                       :output transcript-output)
                 :file-path agent-shell--transcript-file))
              ;; Hide permission after sending response.
              ;; A successful tool may have moved to a background job with
@@ -14102,12 +14100,21 @@ For example:
             pos (match-end 0)))
     max-run))
 
+(defconst agent-shell--transcript-tool-output-limit (* 1024 1024)
+  "Maximum number of output characters to retain per tool call, across all lines.")
+
 (cl-defun agent-shell--make-transcript-tool-call-entry (&key status title kind description command parameters output)
   "Create a formatted transcript entry for a tool call.
 
 Includes STATUS, TITLE, KIND, DESCRIPTION, COMMAND, PARAMETERS, and OUTPUT."
   (let* ((trimmed (string-trim output))
-         (fence (make-string (max 3 (1+ (agent-shell--longest-backtick-run trimmed))) ?`)))
+         (omitted (- (length trimmed) agent-shell--transcript-tool-output-limit))
+         (body (if (<= omitted 0) trimmed
+                 (let ((end (/ agent-shell--transcript-tool-output-limit 2)))
+                   (concat (substring trimmed 0 end)
+                           (format "\n... [%d characters omitted from transcript] ...\n" omitted)
+                           (substring trimmed (+ end omitted))))))
+         (fence (make-string (max 3 (1+ (agent-shell--longest-backtick-run body))) ?`)))
     (concat
      (agent-shell--truncate-tool-lines
       (concat
@@ -14125,7 +14132,7 @@ Includes STATUS, TITLE, KIND, DESCRIPTION, COMMAND, PARAMETERS, and OUTPUT."
      "\n\n"
      fence
      "\n"
-     trimmed
+     body
      "\n"
      fence
      "\n")))

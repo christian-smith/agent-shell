@@ -698,8 +698,8 @@ image-rendering path as `![alt](uri)'."
                     (make-string agent-shell--tool-max-line-length ?x))
                    (make-string agent-shell--tool-max-line-length ?x)))))
 
-(ert-deftest agent-shell-tool-line-limit-applies-to-chat-and-transcript-test ()
-  "Shorten tool inputs and output in both the chat and transcript."
+(ert-deftest agent-shell-tool-line-limit-keeps-output-in-transcript-test ()
+  "Shorten long lines for display but keep tool output in the transcript."
   (let* ((raw (make-string (* 2 agent-shell--tool-max-line-length) ?x))
          (omitted (- (length raw) (* 2 agent-shell--tool-truncation-context-length)))
          (input (concat "input-" raw))
@@ -730,10 +730,22 @@ image-rendering path as `![alt](uri)'."
                              (rawOutput (formatted_output . ,raw))))))
           (should (equal (map-nested-elt state '(:tool-calls "tool-1" :raw-input))
                          raw-input))
+          (should (string-search (format "[%d characters omitted]" omitted) chat))
+          (should-not (string-search raw chat))
+          (should (string-search (concat "\n" raw "\n") transcript))
           (dolist (rendered (list chat transcript))
-            (should (string-search (format "[%d characters omitted]" omitted) rendered))
-            (should (string-match-p "input-x+ \\.\\.\\. \\[[0-9]+ characters omitted\\]" rendered))
-            (should-not (string-search raw rendered))))))))
+            (should (string-match-p "input-x+ \\.\\.\\. \\[[0-9]+ characters omitted\\]" rendered))))))))
+
+(ert-deftest agent-shell-transcript-tool-output-bound-test ()
+  "Count across lines, keep both ends and fence the retained output."
+  (let ((agent-shell--transcript-tool-output-limit 9))
+    (let ((entry (agent-shell--make-transcript-tool-call-entry :output "abcd\nefgh")))
+      (should (string-search "\nabcd\nefgh\n" entry))
+      (should-not (string-search "omitted" entry)))
+    (let ((entry (agent-shell--make-transcript-tool-call-entry
+                  :output "head\n12345\n```ok")))
+      (should (string-search "\n````\nhead\n... [7 characters omitted from transcript] ...\n```ok\n````\n"
+                             entry)))))
 
 (ert-deftest agent-shell--image-data-to-file-test ()
   "Test `agent-shell--image-data-to-file'.
