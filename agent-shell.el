@@ -8632,9 +8632,11 @@ DATA is an optional alist of event-specific data."
       ((or 'error 'clean-up) (agent-shell--uninhibit-sleep state))
       (_ (agent-shell--sync-system-sleep state)))
     ;; Subscribers must see any paused queue before considering new work.
-    (when (eq event 'init-session)
-      (with-demoted-errors "Could not restore queued prompts: %S"
-        (agent-shell--prompt-queue-restore)))
+    (pcase event
+      ('init-session
+       (with-demoted-errors "Could not restore queued prompts: %S"
+         (agent-shell--prompt-queue-restore)))
+      ((or 'turn-complete 'error) (agent-shell--prompt-queue-sync)))
     (dolist (sub (map-elt state :event-subscriptions))
       (when (and (buffer-live-p (map-elt state :buffer))
                  (or (not (map-elt sub :event))

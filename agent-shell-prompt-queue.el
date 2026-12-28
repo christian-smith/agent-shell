@@ -107,12 +107,15 @@ Restored prompts stay paused until you explicitly resume them."
 (defvar-local agent-shell--prompt-queue-saved nil
   "Pair of the session file and the exact queue entries saved in it.")
 
+(defvar-local agent-shell--prompt-queue-session nil
+  "The live session's ID cell and its value when the queue was attached.")
+
 (defvar-local agent-shell--prompt-queue-paused nil
   "Non-nil while the queue awaits explicit resumption.")
 
-(defun agent-shell--prompt-queue-file ()
-  "Return the local file for this shell's confirmed session, if any."
-  (when-let* ((id (map-nested-elt agent-shell--state '(:session :id)))
+(defun agent-shell--prompt-queue-file (&optional session-id)
+  "Return the local file for SESSION-ID or this shell's confirmed session."
+  (when-let* ((id (or session-id (map-nested-elt agent-shell--state '(:session :id))))
               ((stringp id)) ((not (string-empty-p id)))
               (provider (map-nested-elt agent-shell--state '(:agent-config :identifier))))
     (let ((key (json-serialize (vector (format "%s" provider) default-directory id))))
@@ -142,12 +145,10 @@ Restored prompts stay paused until you explicitly resume them."
   (vconcat (mapcar (lambda (s) (substring-no-properties (agent-shell--expand-truncated-regions s)))
                    prompts)))
 
-(defun agent-shell--prompt-queue-write (file old new)
-  "Replace OLD prompts with NEW in FILE before allowing submission."
+(defun agent-shell--prompt-queue-locked (file old operation)
+  "Run OPERATION while FILE is locked and still holds OLD prompts."
   (let ((dir (file-name-directory file))
-        (create-lockfiles t)
-        (coding-system-for-write 'utf-8-unix)
-        temp)
+        (create-lockfiles t))
     (when (file-remote-p file) (error "Expected a local queue file"))
     (unless (file-directory-p dir)
       (make-directory dir t)
@@ -161,15 +162,52 @@ Restored prompts stay paused until you explicitly resume them."
           (unless (equal (agent-shell--prompt-queue-load file)
                          (agent-shell--prompt-queue-text old))
             (user-error "Prompt queue changed in another shell"))
-          (if (not new)
-              (delete-file file)
-            (setq temp (make-temp-file (expand-file-name ".queue-" dir)))
-            (set-file-modes temp #o600)
-            (write-region (json-serialize (agent-shell--prompt-queue-text new)) nil temp nil 'silent)
-            (rename-file temp file t)
-            (setq temp nil)))
-      (unlock-file file)
-      (when temp (delete-file temp)))))
+          (funcall operation))
+      (unlock-file file))))
+
+(defun agent-shell--prompt-queue-write (file old new)
+  "Replace OLD prompts with NEW in FILE before allowing submission."
+  (agent-shell--prompt-queue-locked
+   file old
+   (lambda ()
+     (if (not new)
+         (delete-file file)
+       (let ((temp (make-temp-file (expand-file-name ".queue-" (file-name-directory file))))
+             (coding-system-for-write 'utf-8-unix))
+         (unwind-protect
+             (progn
+               (set-file-modes temp #o600)
+               (write-region (json-serialize (agent-shell--prompt-queue-text new)) nil temp nil 'silent)
+               (rename-file temp file t)
+               (setq temp nil))
+           (when temp (delete-file temp))))))))
+
+(defun agent-shell--prompt-queue-attach ()
+  "Remember which session owns this buffer's pending prompts."
+  (let ((cell (assq :id (map-elt agent-shell--state :session))))
+    (setq agent-shell--prompt-queue-session
+          (and (stringp (cdr cell)) (not (string-empty-p (cdr cell)))
+               (cons cell (cdr cell))))))
+
+(defun agent-shell--prompt-queue-follow (file)
+  "Move the queue to FILE only for an in-place session ID change."
+  (let ((previous (car agent-shell--prompt-queue-saved))
+        (owner agent-shell--prompt-queue-session))
+    ;; A live /clear mutates the ID.  Selecting or reopening a session
+    ;; installs a fresh record, even if the transport client is reused.
+    (unless (and file owner
+                 (eq (car owner) (assq :id (map-elt agent-shell--state :session)))
+                 (equal previous (agent-shell--prompt-queue-file (cdr owner))))
+      (user-error "The queued prompts belong to another session"))
+    ;; Move before retiring any entry.  A crash must never leave two
+    ;; recoverable copies, and neither another writer nor a stale shell
+    ;; can replace the destination.
+    (agent-shell--prompt-queue-locked
+     previous (cdr agent-shell--prompt-queue-saved)
+     (lambda ()
+       (agent-shell--prompt-queue-locked file nil (lambda () (rename-file previous file)))))
+    (setcar agent-shell--prompt-queue-saved file)
+    (agent-shell--prompt-queue-attach)))
 
 (defun agent-shell--prompt-queue-replace (pending &optional remember)
   "Set PENDING prompts, saving only previously saved entries and REMEMBER.
@@ -178,36 +216,59 @@ Each queued string is distinct, even when two prompts have identical text."
     (when (or agent-shell--prompt-queue-saved
               (and agent-shell-prompt-queue-persist remember))
       (let* ((file (agent-shell--prompt-queue-file))
+             (previous (car agent-shell--prompt-queue-saved))
              (old (cdr agent-shell--prompt-queue-saved))
              (new (seq-filter (lambda (s) (or (eq s remember) (memq s old))) pending)))
-        (when (and (car agent-shell--prompt-queue-saved)
-                   (not (equal file (car agent-shell--prompt-queue-saved))))
-          (user-error "The queued prompts belong to another session"))
-        (when (and file (not (equal-including-properties old new)))
-          (agent-shell--prompt-queue-write file old new))
+        (when (and previous (not (equal file previous)))
+          (agent-shell--prompt-queue-follow file))
+        ;; Until an ID is known the early prompts exist only in memory.
+        (when (and file (not (equal-including-properties (and previous old) new)))
+          (agent-shell--prompt-queue-write file (and previous old) new))
         (setq agent-shell--prompt-queue-saved (and new (cons file new)))))
+    (when agent-shell-prompt-queue-persist (agent-shell--prompt-queue-attach))
     (map-put! agent-shell--state :pending-prompts pending)
     (unless pending (setq agent-shell--prompt-queue-paused nil))))
 
+(defun agent-shell--prompt-queue-sync ()
+  "Follow a live session change even when automatic sending is paused."
+  (when (and agent-shell--prompt-queue-saved
+             (not (equal (cdr agent-shell--prompt-queue-session)
+                         (map-nested-elt agent-shell--state '(:session :id)))))
+    (condition-case err
+        (agent-shell--prompt-queue-replace (map-elt agent-shell--state :pending-prompts))
+      (error
+       (setq agent-shell--prompt-queue-paused t)
+       (message "Queue paused: %s" (error-message-string err))))))
+
 (defun agent-shell--prompt-queue-restore ()
   "Attach saved user prompts to the initialized session, paused."
-  (when-let* ((file (and agent-shell-prompt-queue-persist (agent-shell--prompt-queue-file)))
-              ((not (equal file (car agent-shell--prompt-queue-saved)))))
-    (when (car agent-shell--prompt-queue-saved)
-      ;; A different session in the same buffer must never inherit these.
+  (when-let* ((file (and agent-shell-prompt-queue-persist (agent-shell--prompt-queue-file))))
+    (when-let* ((previous (or (car agent-shell--prompt-queue-saved)
+                              (and agent-shell--prompt-queue-session
+                                   (agent-shell--prompt-queue-file
+                                    (cdr agent-shell--prompt-queue-session)))))
+                ((not (equal file previous))))
+      ;; Leave the old file with its session.  Some entries (e.g.
+      ;; steering fallbacks) may only exist in this buffer.
+      (when-let* ((pending (map-elt agent-shell--state :pending-prompts)))
+        (let ((interprogram-cut-function nil))
+          (kill-new (string-join (append (agent-shell--prompt-queue-text pending) nil) "\n\n")))
+        (message "Session changed. Previous queued prompts copied to the kill ring"))
       (setq agent-shell--prompt-queue-saved nil agent-shell--prompt-queue-paused nil)
       (map-put! agent-shell--state :pending-prompts nil))
-    (let* ((restored (append (agent-shell--prompt-queue-load file) nil))
-           (pending (map-elt agent-shell--state :pending-prompts))
-           (early (cdr agent-shell--prompt-queue-saved)))
-      ;; A first turn can get follow-ups before a session ID is assigned.
-      (when early (agent-shell--prompt-queue-write file restored (append restored early)))
-      (when (or early restored)
-        (setq agent-shell--prompt-queue-saved (cons file (append restored early)))
-        (map-put! agent-shell--state :pending-prompts (append restored pending))
-        (when restored
-          (setq agent-shell--prompt-queue-paused t)
-          (agent-shell--prompt-queue-display))))))
+    (agent-shell--prompt-queue-attach)
+    (unless (equal file (car agent-shell--prompt-queue-saved))
+      (let* ((restored (append (agent-shell--prompt-queue-load file) nil))
+             (pending (map-elt agent-shell--state :pending-prompts))
+             (early (cdr agent-shell--prompt-queue-saved)))
+        ;; A first turn can get follow-ups before a session ID is assigned.
+        (when early (agent-shell--prompt-queue-write file restored (append restored early)))
+        (when (or early restored)
+          (setq agent-shell--prompt-queue-saved (cons file (append restored early)))
+          (map-put! agent-shell--state :pending-prompts (append restored pending))
+          (when restored
+            (setq agent-shell--prompt-queue-paused t)
+            (agent-shell--prompt-queue-display)))))))
 
 (defun agent-shell--local-command-p (prompt)
   "Return non-nil if PROMPT controls this shell without starting a model turn."

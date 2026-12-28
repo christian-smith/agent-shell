@@ -94,6 +94,103 @@
       (agent-shell-prompt-queue-resume)
       (should-not sent))))
 
+(ert-deftest agent-shell-queue-persist-follows-live-clear ()
+  "A live /clear moves the remaining queue before the next submission."
+  (require 'agent-shell-anthropic-cli)
+  (agent-shell-queue-test--with-store
+    (agent-shell-queue-test--session "before"
+      (let ((client (list (cons :backend 'anthropic-cli)
+                          (cons :context-buffer (current-buffer))
+                          (cons :session-id "before")))
+            (old (agent-shell--prompt-queue-file)))
+        (map-put! agent-shell--state :client client)
+        (map-put! agent-shell--state :available-commands '(((name . "clear"))))
+        (agent-shell-busy-submit-queue "/clear")
+        (agent-shell-busy-submit-queue "do X")
+        (agent-shell--prompt-queue-process-next)
+        (should (equal sent '("/clear")))
+        (agent-shell-anthropic-cli--adopt-session client "after")
+        (agent-shell--emit-event :event 'turn-complete)
+        (should-not (file-exists-p old))
+        (agent-shell-queue-test--session "after"
+          (should agent-shell--prompt-queue-paused)
+          (should (equal (map-elt agent-shell--state :pending-prompts) '("do X"))))
+        (agent-shell--prompt-queue-process-next)
+        (should (equal sent '("do X" "/clear")))
+        (should-not (file-exists-p (agent-shell--prompt-queue-file)))))))
+
+(ert-deftest agent-shell-queue-persist-retry-after-move ()
+  "A failed dequeue after an ID change leaves one recoverable copy."
+  (agent-shell-queue-test--with-store
+    (agent-shell-queue-test--session "first"
+      (agent-shell-busy-submit-queue "mine")
+      (map-put! (map-elt agent-shell--state :session) :id "second")
+      (cl-letf (((symbol-function 'agent-shell--prompt-queue-write)
+                 (lambda (&rest _) (error "Disk full"))))
+        (agent-shell--prompt-queue-process-next))
+      (should agent-shell--prompt-queue-paused)
+      (should-not sent)
+      (agent-shell-queue-test--session "first"
+        (should-not (map-elt agent-shell--state :pending-prompts)))
+      (agent-shell-queue-test--session "second"
+        (should (equal (map-elt agent-shell--state :pending-prompts) '("mine"))))
+      (agent-shell-prompt-queue-resume)
+      (should (equal sent '("mine")))
+      (should-not (file-exists-p (agent-shell--prompt-queue-file))))))
+
+(ert-deftest agent-shell-queue-persist-conflicting-move ()
+  "Changing a live ID cannot overwrite another queue or steal its prompts."
+  (agent-shell-queue-test--with-store
+    (agent-shell-queue-test--session "other"
+      (agent-shell-busy-submit-queue "theirs"))
+    (agent-shell-queue-test--session "first"
+      (agent-shell-busy-submit-queue "mine")
+      (map-put! (map-elt agent-shell--state :session) :id "other")
+      (agent-shell--prompt-queue-process-next)
+      (should agent-shell--prompt-queue-paused)
+      (should-not sent))
+    (agent-shell-queue-test--session "first"
+      (should (equal (map-elt agent-shell--state :pending-prompts) '("mine"))))
+    (agent-shell-queue-test--session "other"
+      (should (equal (map-elt agent-shell--state :pending-prompts) '("theirs"))))))
+
+(ert-deftest agent-shell-queue-persist-selection-preserves-unsent-text ()
+  "A selected session must not take over or silently discard pending work."
+  (agent-shell-queue-test--with-store
+    (agent-shell-queue-test--session "first"
+      (let ((kill-ring nil)
+            (kill-ring-yank-pointer nil)
+            (interprogram-cut-function (lambda (&rest _) (ert-fail "Clipboard export"))))
+        (agent-shell-busy-submit-queue "mine")
+        (agent-shell--prompt-queue-enqueue :prompt "unsaved")
+        (map-put! agent-shell--state :session '((:id . "selected")))
+        (agent-shell--emit-event :event 'init-session)
+        (should-not (map-elt agent-shell--state :pending-prompts))
+        (should (equal (car kill-ring) "mine\n\nunsaved"))
+        (should-not sent)))
+    (agent-shell-queue-test--session "first"
+      (should agent-shell--prompt-queue-paused)
+      (should (equal (map-elt agent-shell--state :pending-prompts) '("mine"))))))
+
+(ert-deftest agent-shell-queue-persist-late-id-without-init ()
+  "Early entries have no old file to compare against on the next write."
+  (agent-shell-queue-test--with-store
+    (agent-shell-queue-test--session nil
+      (agent-shell-busy-submit-queue "early")
+      (map-put! agent-shell--state :session '((:id . "now-known")))
+      (agent-shell-busy-submit-queue "later")
+      (agent-shell-queue-test--session "now-known"
+        (should agent-shell--prompt-queue-paused)
+        (should (equal (map-elt agent-shell--state :pending-prompts) '("early" "later"))))
+      (agent-shell--prompt-queue-process-next)
+      (should (equal sent '("early\n\nlater"))))
+    (agent-shell-queue-test--session nil
+      (agent-shell-busy-submit-queue "only")
+      (map-put! agent-shell--state :session '((:id . "next")))
+      (agent-shell--prompt-queue-process-next)
+      (should (equal sent '("only" "early\n\nlater")))
+      (should-not (file-exists-p (agent-shell--prompt-queue-file))))))
+
 (ert-deftest agent-shell-queue-persist-uncertain-delivery ()
   "Once submission begins the disk queue must contain only later prompts."
   (agent-shell-queue-test--with-store
