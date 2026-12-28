@@ -1573,6 +1573,18 @@ which is not the reset's `new_conversation_id'."
       (setcar (cdr (car (hash-table-values (map-elt client :rate-limits)))) (- (float-time) 1))
       (should-not (agent-shell-anthropic-cli--usage-limit client result)))))
 
+(ert-deftest agent-shell-anthropic-cli-an-answer-ends-a-block-without-a-reset ()
+  "Too many requests at once is no usage limit after a turn that worked."
+  (agent-shell-anthropic-cli-tests--with-client
+    (map-put! client :session-id "s")
+    (let ((result '((is_error . t) (api_error_status . 429) (result . "Too many concurrent requests"))))
+      (agent-shell-anthropic-cli-tests--feed
+       client '((type . "rate_limit_event") (session_id . "s")
+                (rate_limit_info . ((status . "rejected") (rateLimitType . "seven_day")))))
+      (should (equal (agent-shell-anthropic-cli--usage-limit client result) '(nil)))
+      (agent-shell-anthropic-cli--answer-result client '((subtype . "success") (result . "Done")) nil)
+      (should-not (agent-shell-anthropic-cli--usage-limit client result)))))
+
 (ert-deftest agent-shell-anthropic-cli-rate-limits-upgrade-and-clear ()
   "Old clients accept rate events, extra usage details, and conversation resets."
   (agent-shell-anthropic-cli-tests--with-client

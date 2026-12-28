@@ -3246,16 +3246,29 @@ Threads stay known after their answer, since messages can still follow."
   (when-let* ((thread (map-nested-elt message '(params threadId))))
     (and (gethash thread (agent-shell-codex-app-server--state-table client :side-threads)) thread)))
 
+(defun agent-shell-codex-app-server--forget-requests (client on-failure)
+  "Stop waiting for the replies to CLIENT's requests that have ON-FAILURE.
+A reply that never comes would otherwise count as work forever."
+  (let ((requests (map-elt client :pending-requests)))
+    (maphash (lambda (id pending)
+               (when (eq (map-elt pending :on-failure) on-failure) (remhash id requests)))
+             requests)))
+
 (defun agent-shell-codex-app-server--end-side-question (client thread key text)
   "Settle CLIENT's side question in THREAD, calling its KEY function with TEXT."
   (let* ((sides (agent-shell-codex-app-server--state-table client :side-threads))
          (side (gethash thread sides)))
     (when (consp side)
       (puthash thread 'ended sides)
-      (when-let* ((timer (map-elt side :timer))) (cancel-timer timer))
-      (ignore-errors
-        (agent-shell-codex-app-server--send-rpc-request
-         :client client :method "thread/unsubscribe" :params `((threadId . ,thread))))
+      (cancel-timer (map-elt side :timer))
+      (agent-shell-codex-app-server--forget-requests client (map-elt side :failed))
+      ;; Nothing depends on the reply.
+      (let ((unanswered (lambda (&rest _))))
+        (ignore-errors
+          (agent-shell-codex-app-server--send-rpc-request
+           :client client :method "thread/unsubscribe" :params `((threadId . ,thread))
+           :on-failure unanswered))
+        (agent-shell-codex-app-server--forget-requests client unanswered))
       (funcall (map-elt side key) text))))
 
 (defun agent-shell-codex-app-server--note-side-answer (client notification)
@@ -3298,41 +3311,50 @@ anything or act on earlier instructions.\n\nQuestion: "
 (defun agent-shell-codex-app-server--side-question (client question on-answer on-failure)
   "Ask CLIENT QUESTION in a temporary fork of its thread, also during a turn.
 Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
-  (let ((failed (lambda (err &rest _)
-                  (funcall on-failure (or (agent-shell-codex-app-server--error-message-text err)
-                                          "The question failed")))))
-    (agent-shell-codex-app-server--send-rpc-request
-     :client client :buffer (map-elt client :context-buffer) :method "thread/fork"
-     :params `((threadId . ,(or (map-elt client :thread-id) (user-error "No Codex session yet")))
-               (ephemeral . t) (excludeTurns . t)
-               (sandbox . "read-only") (approvalPolicy . "never")
-               ,@(when-let* ((model (map-elt client :current-model-id))) `((model . ,model))))
-     :on-failure failed
-     :on-success
-     (lambda (result)
-       (let ((thread (map-nested-elt result '(thread id))))
-         (puthash thread
-                  (list (cons :text nil) (cons :on-answer on-answer) (cons :on-failure on-failure)
-                        (cons :timer (run-at-time
-                                      agent-shell-codex-app-server--side-question-timeout nil
-                                      #'agent-shell-codex-app-server--end-side-question
-                                      client thread :on-failure "Codex did not answer in time")))
-                  (agent-shell-codex-app-server--state-table client :side-threads))
-         (setq failed (lambda (err &rest _)
-                        (agent-shell-codex-app-server--end-side-question
-                         client thread :on-failure
-                         (or (agent-shell-codex-app-server--error-message-text err)
-                             "The question failed"))))
-         (condition-case err
-             (agent-shell-codex-app-server--send-rpc-request
-              :client client :buffer (map-elt client :context-buffer)
-              :method "turn/start" :pending-method 'side-question
-              :params `((threadId . ,thread)
-                        (input . [((type . "text")
-                                   (text . ,(concat agent-shell-codex-app-server--side-question-prefix
-                                                    question)))]))
-              :on-failure failed)
-           (error (funcall failed (error-message-string err)))))))))
+  (let (thread timer settled failed)
+    (setq failed
+          (lambda (err &rest _)
+            (unless settled
+              (setq settled t)
+              (cancel-timer timer)
+              (agent-shell-codex-app-server--forget-requests client failed)
+              (let ((text (or (agent-shell-codex-app-server--error-message-text err)
+                              "The question failed")))
+                (if thread
+                    (agent-shell-codex-app-server--end-side-question client thread :on-failure text)
+                  (funcall on-failure text)))))
+          timer (run-at-time agent-shell-codex-app-server--side-question-timeout nil
+                             failed "Codex did not answer in time"))
+    (condition-case err
+        (agent-shell-codex-app-server--send-rpc-request
+         :client client :buffer (map-elt client :context-buffer) :method "thread/fork"
+         :params `((threadId . ,(or (map-elt client :thread-id) (user-error "No Codex session yet")))
+                   (ephemeral . t) (excludeTurns . t)
+                   (sandbox . "read-only") (approvalPolicy . "never")
+                   ,@(when-let* ((model (map-elt client :current-model-id))) `((model . ,model))))
+         :on-failure failed
+         :on-success
+         (lambda (result)
+           (unless settled
+             (setq thread (map-nested-elt result '(thread id)))
+             (puthash thread
+                      (list (cons :text nil) (cons :on-answer on-answer) (cons :on-failure on-failure)
+                            (cons :timer timer) (cons :failed failed))
+                      (agent-shell-codex-app-server--state-table client :side-threads))
+             (condition-case err
+                 (agent-shell-codex-app-server--send-rpc-request
+                  :client client :buffer (map-elt client :context-buffer)
+                  :method "turn/start" :pending-method 'side-question
+                  :params `((threadId . ,thread)
+                            (input . [((type . "text")
+                                       (text . ,(concat agent-shell-codex-app-server--side-question-prefix
+                                                        question)))]))
+                  :on-failure failed)
+               (error (funcall failed (error-message-string err)))))))
+      ((error quit)
+       (setq settled t)
+       (cancel-timer timer)
+       (signal (car err) (cdr err))))))
 
 (defun agent-shell-codex-app-server--handle-notification (client notification)
   "Handle app-server NOTIFICATION for CLIENT."
@@ -4901,6 +4923,8 @@ pages are loaded."
                    (funcall on-failure (agent-shell-codex-app-server--make-error input-error) nil)
                  (agent-shell-codex-app-server--call-error-handlers client input-error))
              (agent-shell-codex-app-server--set-state-value client :early-completion nil)
+             ;; A late report about the previous turn must not stop this one.
+             (agent-shell-codex-app-server--set-state-value client :last-ended-turn nil)
              (agent-shell-codex-app-server--send-rpc-request
               :client client
               :method "turn/start"

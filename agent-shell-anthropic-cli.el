@@ -172,6 +172,7 @@ in.  The process starts when a session is created or resumed."
         (cons :streamed-messages nil)
         (cons :turn-text nil)
         (cons :rate-limits (make-hash-table :test #'equal))
+        (cons :blocked-limits (make-hash-table :test #'equal))
         (cons :permission-denials (make-hash-table :test #'equal))
         (cons :draining-cancelled nil)
         (cons :shutting-down nil)))
@@ -300,7 +301,8 @@ on the shell's buffer-local state."
 
 (defun agent-shell-anthropic-cli--upgrade (client)
   "Add slots newer than CLIENT, which an earlier version of this file made."
-  (dolist (key '(:pending-forms :background-tasks :foreground-tasks :rate-limits :permission-denials))
+  (dolist (key '(:pending-forms :background-tasks :foreground-tasks :rate-limits :blocked-limits
+                 :permission-denials))
     (unless (assq key client)
       (nconc client (list (cons key (make-hash-table :test #'equal))))))
   (agent-shell-anthropic-cli--ensure-slot client :partial-chunks nil)
@@ -532,7 +534,7 @@ names the new session in its next `init' message."
                                :fork-source))
     (map-put! client key nil))
   (dolist (key '(:background-tasks :foreground-tasks :tool-uses :hidden-tool-uses :pending-forms
-                                  :rate-limits :permission-denials))
+                                  :rate-limits :blocked-limits :permission-denials))
     (clrhash (map-elt client key)))
   (agent-shell-anthropic-cli--withdraw-questions client)
   (let ((permissions (map-elt client :pending-permissions)))
@@ -555,6 +557,7 @@ or forking with the old ID would bring back the old conversation."
       (map-put! client :session-id session-id)
       (agent-shell-anthropic-cli--upgrade client)
       (clrhash (map-elt client :rate-limits))
+      (clrhash (map-elt client :blocked-limits))
       (clrhash (map-elt client :permission-denials))
       (when-let* ((buffer (map-elt client :context-buffer))
                   ((buffer-live-p buffer))
@@ -656,6 +659,8 @@ clears the warning so a later limit can be reported again."
            (signature (mapcar (lambda (key) (map-elt info key))
                               '(status resetsAt overageStatus overageResetsAt
                                 overageDisabledReason isUsingOverage overageInUse limitScope errorCode))))
+      (if (equal status "rejected") (puthash kind t (map-elt client :blocked-limits))
+        (remhash kind (map-elt client :blocked-limits)))
       (if (not limited)
           (when previous
             (remhash kind table)
@@ -701,7 +706,9 @@ return nil: too many requests at once give the same status."
                                  (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits))))
           (text (string-join (cons (or (map-elt result 'result) "") (map-elt result 'errors)) "\n")))
       (when (or (string-match-p "You've hit your .*limit" text)
-                (and rejected (equal (map-elt result 'api_error_status) 429)))
+                ;; Only a rejection since the last answer explains this one.
+                (and rejected (equal (map-elt result 'api_error_status) 429)
+                     (not (map-empty-p (map-elt client :blocked-limits)))))
         ;; All blocked windows must reset.
         (let ((resets (seq-filter #'numberp (mapcar #'cadr rejected))))
           (list (and resets (seq-max resets))))))))
@@ -1243,6 +1250,8 @@ Older Claude Code without message names settles on the first result."
 (defun agent-shell-anthropic-cli--answer-result (client result named)
   "Settle CLIENT's pending prompt if RESULT, naming messages NAMED, ends it."
   (progn
+    (unless (map-elt result 'is_error)
+      (clrhash (map-elt (agent-shell-anthropic-cli--upgrade client) :blocked-limits)))
     (when-let* ((prompt (map-elt client :pending-prompt)))
       (let* ((waiting (map-elt prompt :waiting))
              (autonomous (member (map-nested-elt result '(origin kind))

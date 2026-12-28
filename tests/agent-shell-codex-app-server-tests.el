@@ -5318,6 +5318,16 @@ busy forever."
       (let ((reply (plist-get (car sent) :on-failure)))
         (agent-shell-codex-app-server--report-usage-limit client '((status . "completed")))
         (funcall reply nil nil))
+      (should (= (length events) 2))
+      ;; Or before the server has confirmed it.
+      (agent-shell-codex-app-server--report-usage-limit client limited)
+      (let ((reply (plist-get (car sent) :on-failure)))
+        (agent-shell-codex-app-server-send-request
+         :client client
+         :request '((:method . "session/prompt")
+                    (:params . ((prompt . (((type . "text") (text . "Next"))))))))
+        (should (equal (plist-get (car sent) :method) "turn/start"))
+        (funcall reply nil nil))
       (should (= (length events) 2)))))
 
 (provide 'agent-shell-codex-app-server-tests)

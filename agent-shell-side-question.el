@@ -81,6 +81,11 @@ Each is an alist with :question, :answer and :error.")
       (apply-partially #'agent-shell-codex-app-server--side-question client))
      (t (user-error "This agent does not support side questions")))))
 
+(defun agent-shell-side-question--here ()
+  "Return the shell of the current buffer."
+  (or (agent-shell-shell-buffer :no-create t :no-error t)
+      (user-error "No agent shell here")))
+
 (defun agent-shell-side-question--session-of (shell)
   "Return the ID of SHELL's session."
   (or (map-nested-elt (buffer-local-value 'agent-shell--state shell) '(:session :id))
@@ -156,16 +161,22 @@ The agent keeps no memory of side questions."
     question))
 
 ;;;###autoload
-(defun agent-shell-side-question (question)
+(defun agent-shell-side-question (question &optional session)
   "Ask this shell's agent QUESTION without adding it to the conversation.
 The agent knows the conversation so far, uses no tools that change
-anything, and answers in a separate buffer.  A running turn goes on."
-  (interactive (list (agent-shell-side-question--read)))
-  (let* ((shell (or (agent-shell-shell-buffer :no-create t :no-error t)
-                    (user-error "No agent shell here")))
-         (session (agent-shell-side-question--session-of shell))
+anything, and answers in a separate buffer.  A running turn goes on.
+SESSION is the ID of the conversation asked about, by default the current one."
+  ;; The conversation can change while you type.
+  (interactive (let ((session (agent-shell-side-question--session-of
+                               (agent-shell-side-question--here))))
+                 (list (agent-shell-side-question--read) session)))
+  (let* ((shell (agent-shell-side-question--here))
+         (current (agent-shell-side-question--session-of shell))
+         (session (or session current))
          (name (format "*Side question: %s*" (buffer-name shell)))
          (old (get-buffer name)))
+    (unless (equal session current)
+      (user-error "The agent has another conversation now"))
     (agent-shell-side-question--asker shell)
     (with-current-buffer (if (and old (with-current-buffer old (agent-shell-side-question--pending-p)))
                              ;; Its answer is still to come.
