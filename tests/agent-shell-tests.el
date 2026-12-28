@@ -12333,6 +12333,34 @@ command would otherwise flash as a block before the description lands."
                               "t1")
                              :title))))))
 
+(ert-deftest agent-shell-make-tool-call-label-repeated-command-fits-line-test ()
+  "A title or description that repeats the command takes one line.
+
+Codex describes a command with the command itself.  The label is what
+remains of a folded tool call, so a whole script there never folds."
+  (cl-letf (((symbol-function 'window-body-width) (lambda (&rest _) 60)))
+    (dolist (kind '("execute" "read"))
+      (let ((label (lambda (command text)
+                     (substring-no-properties
+                      (map-elt (agent-shell-make-tool-call-label
+                                `((:tool-calls . (("t1" . ((:kind . ,kind)
+                                                           (:status . "completed")
+                                                           (:command . ,command)
+                                                           (:title . ,text)
+                                                           (:description . ,text))))))
+                                "t1")
+                               :title)))))
+        (should (equal "python3 - <<'X'…"
+                       (funcall label "python3 - <<'X'\nimport os\nX"
+                                "python3 - <<'X'\nimport os\nX")))
+        ;; The transport strips a leading kind from the text.
+        (should (equal "make a…" (funcall label "run make a\nmake b" "make a\nmake b")))
+        (let ((long (make-string 200 ?x)))
+          (should (< (string-width (funcall label long long)) 60))
+          ;; A real description is kept whole.
+          (should (equal long (funcall label "make" long))))
+        (should (equal "make" (funcall label "make" "make")))))))
+
 (ert-deftest agent-shell--fit-to-window-line-undisplayed-on-split-frame-test ()
   "A buffer shown in no window is measured against a live window.
 

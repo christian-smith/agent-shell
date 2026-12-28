@@ -6060,6 +6060,25 @@ displayed in no window is measured against the selected frame instead.
         (truncate-string-to-width text (max available 1) nil nil "…")
       text)))
 
+(cl-defun agent-shell--tool-call-label-text (&key text tool-call buffer reserved)
+  "Return TEXT, a title or description of TOOL-CALL, readied for its label.
+
+TEXT that only repeats the command is cut to one line of BUFFER's window,
+less RESERVED columns.  A label stays visible when its tool call is
+folded, and the body shows the whole command."
+  (when-let* ((label (agent-shell--abbreviate-home
+                      (agent-shell--shorten-paths
+                       (agent-shell--truncate-tool-label text)))))
+    (if (and (stringp (map-elt tool-call :command))
+             (not (string-blank-p text))
+             ;; A suffix, as the kind may be stripped from the front.
+             (string-suffix-p text (map-elt tool-call :command)))
+        (agent-shell--fit-to-window-line
+         :text (agent-shell--first-line label)
+         :buffer buffer
+         :reserved reserved)
+      label)))
+
 (cl-defun agent-shell--propertize-tool-call-title (&key title kind)
   "Return TITLE faced as `default', with a read's line range dimmed.
 
@@ -6089,10 +6108,13 @@ Returns propertized labels in :status and :title propertized."
                                (map-elt tool-call :raw-input))
                               "question"
                             (map-elt tool-call :kind))))
-           (title (when-let* ((text (agent-shell--abbreviate-home
-                                     (agent-shell--shorten-paths
-                                      (agent-shell--truncate-tool-label
-                                       (map-elt tool-call :title)))))
+           ;; Indicator, separator and group indent.
+           (reserved (+ (string-width (or status "")) 5))
+           (title (when-let* ((text (agent-shell--tool-call-label-text
+                                     :text (map-elt tool-call :title)
+                                     :tool-call tool-call
+                                     :buffer (map-elt state :buffer)
+                                     :reserved reserved))
                               ;; Execute commands go to body instead; use description as title.
                               ((not (equal (map-elt tool-call :kind) "execute"))))
                     ;; Strip kind prefix from title to avoid
@@ -6104,10 +6126,11 @@ Returns propertized labels in :status and :title propertized."
                                              (downcase text)))
                         (string-trim-left (substring text (length (map-elt tool-call :kind))))
                       text)))
-           (description (or (agent-shell--abbreviate-home
-                             (agent-shell--shorten-paths
-                              (agent-shell--truncate-tool-label
-                               (map-elt tool-call :description))))
+           (description (or (agent-shell--tool-call-label-text
+                             :text (map-elt tool-call :description)
+                             :tool-call tool-call
+                             :buffer (map-elt state :buffer)
+                             :reserved reserved)
                             ;; Fall back to the first line of the command when
                             ;; description is missing for execute tool calls.
                             ;; Claude Code streams the command ahead of its
@@ -6118,8 +6141,7 @@ Returns propertized labels in :status and :title propertized."
                                :text (agent-shell--abbreviate-home
                                       (agent-shell--first-line (map-elt tool-call :title)))
                                :buffer (map-elt state :buffer)
-                               ;; Indicator, separator and group indent.
-                               :reserved (+ (string-width (or status "")) 5)))))
+                               :reserved reserved))))
            ;; Append a "+N -M" diff summary to edit titles.
            (stats (agent-shell--format-diffs-line-stats (map-elt tool-call :diffs)))
            (label (cond ((and title description
