@@ -8631,6 +8631,10 @@ DATA is an optional alist of event-specific data."
     (pcase event
       ((or 'error 'clean-up) (agent-shell--uninhibit-sleep state))
       (_ (agent-shell--sync-system-sleep state)))
+    ;; Subscribers must see any paused queue before considering new work.
+    (when (eq event 'init-session)
+      (with-demoted-errors "Could not restore queued prompts: %S"
+        (agent-shell--prompt-queue-restore)))
     (dolist (sub (map-elt state :event-subscriptions))
       (when (and (buffer-live-p (map-elt state :buffer))
                  (or (not (map-elt sub :event))
@@ -11236,6 +11240,8 @@ For example, a broken image renderer must not prevent the next prompt."
                            (agent-shell--render-turn-end #'agent-shell--render-deferred-markup))
                          (agent-shell-viewport--update-header)))
                      (cond
+                      (agent-shell--prompt-queue-paused
+                       (agent-shell--prompt-queue-display))
                       (success
                        (agent-shell--prompt-queue-process-next))
                       ((not (equal (map-elt acp-response 'stopReason) "cancelled"))

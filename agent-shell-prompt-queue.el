@@ -30,6 +30,7 @@
 ;;; Code:
 
 (require 'map)
+(require 'json)
 (require 'ring)
 (require 'agent-shell-faces)
 (require 'agent-shell-prompt)
@@ -39,6 +40,7 @@
 (declare-function agent-shell-codex-app-server-local-command "agent-shell-codex-app-server")
 (declare-function agent-shell-codex-app-server-client-p "agent-shell-codex-app-server")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
+(declare-function agent-shell--expand-truncated-regions "agent-shell")
 (declare-function agent-shell--update-fragment "agent-shell")
 (declare-function agent-shell--shell-buffer "agent-shell")
 (declare-function agent-shell-buffers "agent-shell")
@@ -55,6 +57,7 @@
 (defvar agent-shell--state)
 (defvar comint-input-ring)
 (defvar yas-extra-modes)
+(defvar agent-shell-a2a--dispatch-buffer)
 
 ;; The queueing commands were renamed to the `agent-shell-prompt-queue'
 ;; namespace.  A package upgrade reloads this file into a running session
@@ -89,6 +92,122 @@ and sent as one turn.  Commands always run separately, in order.
 When nil, prompts are sent one turn each, in the order they were queued."
   :type 'boolean
   :group 'agent-shell)
+
+(defcustom agent-shell-prompt-queue-persist nil
+  "Keep unsent user prompts in private files under `user-emacs-directory'.
+Queues are local to a provider, working directory and session.  The
+files contain plain text, including the full text of pasted excerpts.
+Steers, gateway messages and attempts already sent are never saved.
+On reopening the session use `agent-shell-prompt-queue-edit',
+`agent-shell-prompt-queue-remove' or `agent-shell-prompt-queue-resume'.
+Restored prompts stay paused until you explicitly resume them."
+  :type 'boolean
+  :group 'agent-shell)
+
+(defvar-local agent-shell--prompt-queue-saved nil
+  "Pair of the session file and the exact queue entries saved in it.")
+
+(defvar-local agent-shell--prompt-queue-paused nil
+  "Non-nil while the queue awaits explicit resumption.")
+
+(defun agent-shell--prompt-queue-file ()
+  "Return the local file for this shell's confirmed session, if any."
+  (when-let* ((id (map-nested-elt agent-shell--state '(:session :id)))
+              ((stringp id)) ((not (string-empty-p id)))
+              (provider (map-nested-elt agent-shell--state '(:agent-config :identifier))))
+    (let ((key (json-serialize (vector (format "%s" provider) default-directory id))))
+      (expand-file-name
+       (concat "agent-shell/queues/" (secure-hash 'sha256 (encode-coding-string key 'utf-8)) ".json")
+       user-emacs-directory))))
+
+(defun agent-shell--prompt-queue-load (file)
+  "Return the vector of plain text prompts saved in FILE."
+  (when (or (file-remote-p file) (file-symlink-p file))
+    (error "Expected a local queue file"))
+  (if (not (file-exists-p file)) []
+    (unless (and (file-regular-p file) (= (file-modes file) #o600)
+                 (equal (file-attribute-user-id (file-attributes file)) (user-uid)))
+      (error "Expected a private queue file: %s" file))
+    (with-temp-buffer
+      (let ((coding-system-for-read 'utf-8-unix))
+        (insert-file-contents file))
+      (let ((entries (json-parse-string (buffer-string))))
+        (unless (and (vectorp entries)
+                     (seq-every-p (lambda (s) (and (stringp s) (not (string-blank-p s)))) entries))
+          (error "Invalid prompt queue: %s" file))
+        entries))))
+
+(defun agent-shell--prompt-queue-text (prompts)
+  "Return PROMPTS as plain strings without display properties."
+  (vconcat (mapcar (lambda (s) (substring-no-properties (agent-shell--expand-truncated-regions s)))
+                   prompts)))
+
+(defun agent-shell--prompt-queue-write (file old new)
+  "Replace OLD prompts with NEW in FILE before allowing submission."
+  (let ((dir (file-name-directory file))
+        (create-lockfiles t)
+        (coding-system-for-write 'utf-8-unix)
+        temp)
+    (when (file-remote-p file) (error "Expected a local queue file"))
+    (unless (file-directory-p dir)
+      (make-directory dir t)
+      (set-file-modes dir #o700))
+    (when (file-locked-p file) (user-error "Prompt queue is in use"))
+    (lock-file file)
+    (unwind-protect
+        (progn
+          (unless (eq t (file-locked-p file)) (error "Could not lock prompt queue"))
+          ;; Another shell may already have sent or edited this queue.
+          (unless (equal (agent-shell--prompt-queue-load file)
+                         (agent-shell--prompt-queue-text old))
+            (user-error "Prompt queue changed in another shell"))
+          (if (not new)
+              (delete-file file)
+            (setq temp (make-temp-file (expand-file-name ".queue-" dir)))
+            (set-file-modes temp #o600)
+            (write-region (json-serialize (agent-shell--prompt-queue-text new)) nil temp nil 'silent)
+            (rename-file temp file t)
+            (setq temp nil)))
+      (unlock-file file)
+      (when temp (delete-file temp)))))
+
+(defun agent-shell--prompt-queue-replace (pending &optional remember)
+  "Set PENDING prompts, saving only previously saved entries and REMEMBER.
+Each queued string is distinct, even when two prompts have identical text."
+  (let ((inhibit-quit t))
+    (when (or agent-shell--prompt-queue-saved
+              (and agent-shell-prompt-queue-persist remember))
+      (let* ((file (agent-shell--prompt-queue-file))
+             (old (cdr agent-shell--prompt-queue-saved))
+             (new (seq-filter (lambda (s) (or (eq s remember) (memq s old))) pending)))
+        (when (and (car agent-shell--prompt-queue-saved)
+                   (not (equal file (car agent-shell--prompt-queue-saved))))
+          (user-error "The queued prompts belong to another session"))
+        (when (and file (not (equal-including-properties old new)))
+          (agent-shell--prompt-queue-write file old new))
+        (setq agent-shell--prompt-queue-saved (and new (cons file new)))))
+    (map-put! agent-shell--state :pending-prompts pending)
+    (unless pending (setq agent-shell--prompt-queue-paused nil))))
+
+(defun agent-shell--prompt-queue-restore ()
+  "Attach saved user prompts to the initialized session, paused."
+  (when-let* ((file (and agent-shell-prompt-queue-persist (agent-shell--prompt-queue-file)))
+              ((not (equal file (car agent-shell--prompt-queue-saved)))))
+    (when (car agent-shell--prompt-queue-saved)
+      ;; A different session in the same buffer must never inherit these.
+      (setq agent-shell--prompt-queue-saved nil agent-shell--prompt-queue-paused nil)
+      (map-put! agent-shell--state :pending-prompts nil))
+    (let* ((restored (append (agent-shell--prompt-queue-load file) nil))
+           (pending (map-elt agent-shell--state :pending-prompts))
+           (early (cdr agent-shell--prompt-queue-saved)))
+      ;; A first turn can get follow-ups before a session ID is assigned.
+      (when early (agent-shell--prompt-queue-write file restored (append restored early)))
+      (when (or early restored)
+        (setq agent-shell--prompt-queue-saved (cons file (append restored early)))
+        (map-put! agent-shell--state :pending-prompts (append restored pending))
+        (when restored
+          (setq agent-shell--prompt-queue-paused t)
+          (agent-shell--prompt-queue-display))))))
 
 (defun agent-shell--local-command-p (prompt)
   "Return non-nil if PROMPT controls this shell without starting a model turn."
@@ -132,33 +251,43 @@ and leaves :pending-prompts empty.  With merging off, submits
   (unless (derived-mode-p 'agent-shell-mode)
     (error "Not in a shell"))
   (agent-shell--prompt-queue-migrate)
-  (when-let* ((pending (map-elt agent-shell--state :pending-prompts))
+  (when-let* (((not agent-shell--prompt-queue-paused))
+              (pending (map-elt agent-shell--state :pending-prompts))
               (count (if agent-shell-prompt-queue-merge
                          (max 1 (or (cl-position-if #'agent-shell--runs-alone-p pending)
                                     (length pending)))
                        1)))
     (let ((state agent-shell--state)
+          (persisted agent-shell--prompt-queue-saved)
           (request (map-elt agent-shell--state :request-count))
           submitted)
       ;; Dequeue before submission, which can finish synchronously.
-      (map-put! state :pending-prompts (seq-drop pending count))
+      (condition-case err
+          (agent-shell--prompt-queue-replace (seq-drop pending count))
+        (error
+         (setq agent-shell--prompt-queue-paused t)
+         (message "Queue paused: %s" (error-message-string err))
+         (cl-return-from agent-shell--prompt-queue-process-next nil)))
       (unwind-protect
           (progn
             (agent-shell--submit-preserving-draft (string-join (seq-take pending count) "\n\n"))
             (setq submitted t))
-        ;; Never resend a prompt that started before the error.
-        (when (and (not submitted) (equal request (map-elt state :request-count)))
+        ;; Once retired from disk a delivery may be uncertain, even
+        ;; without a new request count.  Never put it back on disk.
+        (when (and (not submitted) (not persisted)
+                   (equal request (map-elt state :request-count)))
           (map-put! state :pending-prompts
                     (append (seq-take pending count) (map-elt state :pending-prompts))))))))
 
 (defun agent-shell--submit-preserving-draft (prompt)
   "Submit PROMPT without including or trimming a persistent input draft."
-  (let* ((start (and agent-shell-persistent-prompt-enabled (agent-shell--prompt-input-start)))
+  (let* ((start (agent-shell--prompt-input-start))
          (draft (and start (< start (point-max)) (buffer-substring start (point-max))))
          (offset (and draft (>= (point) start) (- (point) start))))
     (when draft (delete-region start (point-max)))
     (unwind-protect
-        (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t)
+        (agent-shell--insert-to-shell-buffer :shell-buffer (current-buffer)
+                                             :text prompt :submit t :no-focus t)
       (when draft
         (goto-char (point-max))
         (let ((new-start (point)))
@@ -211,9 +340,11 @@ because the user has just seen that list elsewhere."
      :state (agent-shell--state)
      :block-id (format "%s-pending-prompts"
                        (map-elt (agent-shell--state) :request-count))
-     :body (concat (unless skip-summary
+     :body (concat (when agent-shell--prompt-queue-paused "Queue paused\n")
+                   (unless skip-summary
                      (concat (agent-shell--prompt-queue-summary) "\n\n"))
-                   "Resume: M-x agent-shell-prompt-queue-resume
+                   "Edit: M-x agent-shell-prompt-queue-edit
+Resume: M-x agent-shell-prompt-queue-resume
 Remove: M-x agent-shell-prompt-queue-remove
 ")
      :create-new t
@@ -269,8 +400,9 @@ messages:
                   pending-prompts))
         "\n")))))
 
-(cl-defun agent-shell--prompt-queue-enqueue (&key prompt)
+(cl-defun agent-shell--prompt-queue-enqueue (&key prompt remember)
   "Add PROMPT to the pending prompts queue and echo the resulting queue.
+REMEMBER marks an explicit user queue operation, never a steering fallback.
 
 The running prompt (the most recent `comint-input-ring' entry) is shown
 as \"active\" and the queued prompts, PROMPT included, as \"queued\".
@@ -281,9 +413,12 @@ Signals a `user-error' when PROMPT is blank, as there is nothing to send."
   (when (string-empty-p (string-trim prompt))
     (user-error "No prompt given"))
   (agent-shell--prompt-queue-migrate)
-  (map-put! agent-shell--state :pending-prompts
-            (append (map-elt agent-shell--state :pending-prompts)
-                    (list prompt)))
+  (let ((entry (copy-sequence prompt)))
+    (agent-shell--prompt-queue-replace
+     (append (map-elt agent-shell--state :pending-prompts) (list entry))
+     (and remember agent-shell-prompt-queue-persist
+          (not (eq (current-buffer) (bound-and-true-p agent-shell-a2a--dispatch-buffer)))
+          entry)))
   (agent-shell--prompt-queue-echo
    :active-prompt (when (and (bound-and-true-p comint-input-ring)
                              (not (ring-empty-p comint-input-ring)))
@@ -482,7 +617,7 @@ buffer open."
 
 One of the functions `agent-shell-busy-submit-default-function' and
 `agent-shell-busy-submit-override-function' choose between."
-  (agent-shell--prompt-queue-enqueue :prompt prompt))
+  (agent-shell--prompt-queue-enqueue :prompt prompt :remember t))
 
 (defun agent-shell-busy-submit-steer (prompt)
   "Hand PROMPT to the running turn so the agent can change course.
@@ -547,7 +682,8 @@ asks:
   Steer \"sorted by size\" instead? (y or n)
 
 and when confirmed, steers it and leaves (\"just the filenames\")
-pending.  The prompt is put back in the queue if steering signals.
+pending.  With persistence disabled a failed steer goes back in the
+queue.  A saved prompt is retired before attempting the steer.
 
 The default `agent-shell-busy-submit-reroute-function'."
   (when (and (eq agent-shell-busy-submit-default-function
@@ -556,6 +692,7 @@ The default `agent-shell-busy-submit-reroute-function'."
                  #'agent-shell-busy-submit-steer))
     (agent-shell--prompt-queue-migrate)
     (let ((prompt (car (last (map-elt agent-shell--state :pending-prompts))))
+          (persisted agent-shell--prompt-queue-saved)
           (sent nil))
       (unless prompt
         (user-error "No queued prompt"))
@@ -574,13 +711,12 @@ The default `agent-shell-busy-submit-reroute-function'."
         (user-error "Queued prompt already sent"))
       (unless (shell-maker-busy)
         (user-error "No running turn to steer into"))
-      (map-put! agent-shell--state :pending-prompts
-                (butlast (map-elt agent-shell--state :pending-prompts)))
+      (agent-shell--prompt-queue-replace (butlast (map-elt agent-shell--state :pending-prompts)))
       (unwind-protect
           (progn
             (agent-shell-busy-submit-steer prompt)
             (setq sent t))
-        (unless sent
+        (unless (or sent persisted)
           (map-put! agent-shell--state :pending-prompts
                     (append (map-elt agent-shell--state :pending-prompts)
                             (list prompt))))))))
@@ -610,7 +746,7 @@ commands when the agent has reported them."
     (user-error "No prompt given"))
   (with-current-buffer (agent-shell--shell-buffer :no-create t)
     (if (shell-maker-busy)
-        (agent-shell--prompt-queue-enqueue :prompt prompt)
+        (agent-shell--prompt-queue-enqueue :prompt prompt :remember t)
       (agent-shell--insert-to-shell-buffer :text prompt :submit t :no-focus t))))
 
 (defun agent-shell-prompt-send-immediately (prompt)
@@ -654,9 +790,42 @@ shell buffer."
     (agent-shell--prompt-queue-migrate)
     (when (seq-empty-p (map-elt agent-shell--state :pending-prompts))
       (user-error "No pending prompts"))
+    (setq agent-shell--prompt-queue-paused nil)
     (if (shell-maker-busy)
         (message "Shell is busy, prompts will auto-resume when ready")
       (agent-shell--prompt-queue-process-next))))
+
+(defun agent-shell--prompt-queue-select (pending &optional remove)
+  "Choose an index in PENDING, or all entries if REMOVE is non-nil."
+  (unless pending (user-error "No pending prompts"))
+  (let ((choices (seq-map-indexed
+                  (lambda (prompt idx)
+                    (cons (format "%d: %s" (1+ idx)
+                                  (truncate-string-to-width
+                                   (substring-no-properties prompt) 60 nil nil "..."))
+                          idx))
+                  pending)))
+    (when remove (push '("Remove all" . nil) choices))
+    (cdr (or (assoc (completing-read (if remove "Remove: " "Edit: ") choices nil t) choices)
+             (user-error "No prompt selected")))))
+
+(defun agent-shell-prompt-queue-edit ()
+  "Edit a pending prompt without resuming the queue."
+  (interactive)
+  (with-current-buffer (agent-shell--shell-buffer :no-create t)
+    (agent-shell--prompt-queue-migrate)
+    (let* ((pending (map-elt agent-shell--state :pending-prompts))
+           (index (agent-shell--prompt-queue-select pending))
+           (old (nth index pending))
+           (text (copy-sequence
+                  (agent-shell--prompt-queue-read :initial (agent-shell--expand-truncated-regions old)))))
+      (unless (eq pending (map-elt agent-shell--state :pending-prompts))
+        (user-error "Queue changed while editing"))
+      (when (string-blank-p text) (user-error "No prompt given"))
+      (agent-shell--prompt-queue-replace
+       (append (seq-take pending index) (list text) (seq-drop pending (1+ index)))
+       (and (memq old (cdr agent-shell--prompt-queue-saved)) text))
+      (agent-shell--prompt-queue-display))))
 
 (defun agent-shell-prompt-queue-remove (&optional remove-index)
   "Remove all pending prompts or a specific prompt by REMOVE-INDEX.
@@ -665,44 +834,26 @@ Acts on the current project's shell, resolving it via
 `agent-shell--shell-buffer' so this works even when invoked outside a
 shell buffer.  When called interactively with pending prompts, prompt to
 either remove all or select a specific prompt to remove."
-  (interactive
-   (with-current-buffer (agent-shell--shell-buffer :no-create t)
-     (agent-shell--prompt-queue-migrate)
-     (when (seq-empty-p (map-elt agent-shell--state :pending-prompts))
-       (user-error "No pending prompts"))
-     (let* ((pending (map-elt agent-shell--state :pending-prompts))
-            (choices (append
-                      '(("Remove all" . remove-all))
-                      (seq-map-indexed
-                       (lambda (prompt idx)
-                         (cons (format "%d: %s" (1+ idx)
-                                       (truncate-string-to-width
-                                        (substring-no-properties prompt) 60 nil nil "..."))
-                               idx))
-                       pending)))
-            (selection (cdr (assoc (completing-read "Remove: " choices nil t) choices))))
-       (list (unless (eq selection 'remove-all) selection)))))
+  (interactive)
   (with-current-buffer (agent-shell--shell-buffer :no-create t)
-    (if remove-index
-        (when (y-or-n-p (format "Remove \"%s\"?"
-                                (nth remove-index
-                                     (map-elt agent-shell--state :pending-prompts))))
-          (let* ((pending (map-elt agent-shell--state :pending-prompts))
-                 (new-pending (append (seq-take pending remove-index)
-                                      (seq-drop pending (1+ remove-index)))))
-            (map-put! agent-shell--state :pending-prompts new-pending)
-            (message "Removed (%d remaining)"
-                     (length new-pending))))
-      (when (y-or-n-p (format "Remove %d pending prompts?"
-                              (length (map-elt agent-shell--state :pending-prompts))))
-        (map-put! agent-shell--state :pending-prompts nil)
-        (message "Removed all pending prompts")))))
+    (agent-shell--prompt-queue-migrate)
+    (let* ((pending (map-elt agent-shell--state :pending-prompts))
+           (index (if (called-interactively-p 'interactive)
+                      (agent-shell--prompt-queue-select pending t)
+                    remove-index)))
+      (when (y-or-n-p (if index (format "Remove \"%s\"?" (nth index pending))
+                        (format "Remove %d pending prompts?" (length pending))))
+        (unless (eq pending (map-elt agent-shell--state :pending-prompts))
+          (user-error "Queue changed while selecting"))
+        (agent-shell--prompt-queue-replace
+         (and index (append (seq-take pending index) (seq-drop pending (1+ index)))))
+        (message "Removed (%d remaining)" (length (map-elt agent-shell--state :pending-prompts)))))))
 
 (defun agent-shell--prompt-queue-confirm-kill-buffer ()
   "Return non-nil if the current shell may be killed.
 
-Queued prompts live only in the shell buffer, as the agent has not
-received them yet, so killing the shell loses them.  Asks for
+Unless persisted, queued prompts live only in the shell buffer.
+Killing the shell loses those prompts.  Asks for
 confirmation when any are queued, unless running in batch mode.
 
 For example, given:
