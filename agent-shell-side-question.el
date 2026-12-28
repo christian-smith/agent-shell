@@ -43,6 +43,9 @@
 (defvar-local agent-shell-side-question--shell nil
   "Shell buffer that this buffer's questions are about.")
 
+(defvar-local agent-shell-side-question--session nil
+  "ID of the session that this buffer's questions are about.")
+
 (defvar-local agent-shell-side-question--exchanges nil
   "Questions asked here, oldest first.
 Each is an alist with :question, :answer and :error.")
@@ -78,6 +81,24 @@ Each is an alist with :question, :answer and :error.")
       (apply-partially #'agent-shell-codex-app-server--side-question client))
      (t (user-error "This agent does not support side questions")))))
 
+(defun agent-shell-side-question--session-of (shell)
+  "Return the ID of SHELL's session."
+  (or (map-nested-elt (buffer-local-value 'agent-shell--state shell) '(:session :id))
+      (user-error "This agent has no conversation yet")))
+
+(defun agent-shell-side-question--check ()
+  "Signal an error unless the shell still has the conversation asked about."
+  (unless (buffer-live-p agent-shell-side-question--shell)
+    (user-error "The agent's shell is gone"))
+  (unless (equal agent-shell-side-question--session
+                 (agent-shell-side-question--session-of agent-shell-side-question--shell))
+    (user-error "The agent has another conversation now")))
+
+(defun agent-shell-side-question--pending-p ()
+  "Return non-nil while an answer is due in the current buffer."
+  (seq-some (lambda (exchange) (not (or (map-elt exchange :answer) (map-elt exchange :error))))
+            agent-shell-side-question--exchanges))
+
 (defun agent-shell-side-question--prompt (question exchanges)
   "Return QUESTION together with the earlier answered EXCHANGES.
 The agent keeps no memory of side questions."
@@ -108,8 +129,7 @@ The agent keeps no memory of side questions."
 
 (defun agent-shell-side-question--ask (question)
   "Ask QUESTION in the current side question buffer."
-  (unless (buffer-live-p agent-shell-side-question--shell)
-    (user-error "The agent's shell is gone"))
+  (agent-shell-side-question--check)
   (let* ((buffer (current-buffer))
          (exchange (list (cons :question question) (cons :answer nil) (cons :error nil)))
          (settle (lambda (key text)
@@ -141,13 +161,20 @@ The agent keeps no memory of side questions."
 The agent knows the conversation so far, uses no tools that change
 anything, and answers in a separate buffer.  A running turn goes on."
   (interactive (list (agent-shell-side-question--read)))
-  (let ((shell (or (agent-shell-shell-buffer :no-create t :no-error t)
-                   (user-error "No agent shell here"))))
+  (let* ((shell (or (agent-shell-shell-buffer :no-create t :no-error t)
+                    (user-error "No agent shell here")))
+         (session (agent-shell-side-question--session-of shell))
+         (name (format "*Side question: %s*" (buffer-name shell)))
+         (old (get-buffer name)))
     (agent-shell-side-question--asker shell)
-    (with-current-buffer (get-buffer-create (format "*Side question: %s*" (buffer-name shell)))
+    (with-current-buffer (if (and old (with-current-buffer old (agent-shell-side-question--pending-p)))
+                             ;; Its answer is still to come.
+                             (generate-new-buffer name)
+                           (get-buffer-create name))
       (unless (derived-mode-p 'agent-shell-side-question-mode)
         (agent-shell-side-question-mode))
       (setq agent-shell-side-question--shell shell
+            agent-shell-side-question--session session
             agent-shell-side-question--exchanges nil)
       (agent-shell-side-question--ask question))))
 
@@ -172,8 +199,7 @@ anything, and answers in a separate buffer.  A running turn goes on."
   (interactive nil agent-shell-side-question-mode)
   (let ((answer (agent-shell-side-question--answer))
         (question (map-elt (car (last agent-shell-side-question--exchanges)) :question)))
-    (unless (buffer-live-p agent-shell-side-question--shell)
-      (user-error "The agent's shell is gone"))
+    (agent-shell-side-question--check)
     (agent-shell-insert :text (format "I asked beside this conversation: %s\n\nThe answer was:\n\n%s\n\n"
                                       question answer)
                         :shell-buffer agent-shell-side-question--shell)))

@@ -59,6 +59,46 @@
     (should (equal failure "Codex stopped"))
     (should-not answer)))
 
+(ert-deftest agent-shell-side-question-codex-needs-a-completed-turn ()
+  (agent-shell-side-question-tests--with-codex
+    (funcall (plist-get (car sent) :on-success) '((thread . ((id . "side")))))
+    (agent-shell-side-question-tests--notify
+     client "item/completed" '(item . ((type . "agentMessage") (text . "Let me look."))))
+    (agent-shell-side-question-tests--notify
+     client "turn/completed" '(turn . ((status . "interrupted"))))
+    (should-not answer)
+    (should failure))
+  ;; The request can fail before it is sent.
+  (agent-shell-side-question-tests--with-codex
+    (let ((forked (plist-get (car sent) :on-success)))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                 (lambda (&rest _) (error "Codex stopped"))))
+        (funcall forked '((thread . ((id . "side")))))))
+    (should (equal failure "Codex stopped"))))
+
+(ert-deftest agent-shell-side-question-codex-never-asks-through-the-main-thread ()
+  (agent-shell-side-question-tests--with-codex
+    (funcall (plist-get (car sent) :on-success) '((thread . ((id . "side")))))
+    (let (declined asked)
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-error)
+                 (lambda (&rest args) (push (plist-get args :request-id) declined)))
+                ((symbol-function 'agent-shell-codex-app-server--send-mcp-elicitation-result)
+                 (lambda (_client request &rest _) (push (map-elt request 'id) declined)))
+                ((symbol-function 'agent-shell-codex-app-server--handle-user-input-request)
+                 (lambda (&rest _) (setq asked t))))
+        (dolist (request '((1 . "item/tool/requestUserInput") (2 . "mcpServer/elicitation/request")))
+          (agent-shell-codex-app-server--route-message
+           client `((id . ,(car request)) (method . ,(cdr request)) (params . ((threadId . "side"))))))
+        ;; Also once the question is settled.
+        (agent-shell-side-question-tests--notify client "turn/completed" '(turn . ((status . "failed"))))
+        (agent-shell-codex-app-server--route-message
+         client '((id . 3) (method . "item/tool/requestUserInput") (params . ((threadId . "side")))))
+        (should (equal declined '(3 2 1)))
+        (should-not asked)
+        (agent-shell-codex-app-server--route-message
+         client '((id . 4) (method . "item/tool/requestUserInput") (params . ((threadId . "main")))))
+        (should asked)))))
+
 (ert-deftest agent-shell-side-question-claude-uses-its-own-request ()
   (let (request handlers answer failure)
     (cl-letf (((symbol-function 'agent-shell-anthropic-cli--started-p) #'always)
@@ -74,24 +114,37 @@
     (should failure)))
 
 (ert-deftest agent-shell-side-question-follow-up-repeats-earlier-answers ()
-  (let ((shell (generate-new-buffer "side shell")) asked)
+  (let ((shell (generate-new-buffer "side shell")) asked answers)
+    (with-current-buffer shell
+      (setq-local agent-shell--state (list (cons :session (list (cons :id "one"))))))
     (unwind-protect
         (cl-letf (((symbol-function 'display-buffer) #'ignore)
+                  ((symbol-function 'agent-shell-shell-buffer) (lambda (&rest _) shell))
                   ((symbol-function 'agent-shell-side-question--asker)
                    (lambda (_shell)
                      (lambda (question on-answer _on-failure)
                        (push question asked)
-                       (funcall on-answer (format "Answer %d" (length asked)))))))
-          (with-temp-buffer
-            (agent-shell-side-question-mode)
-            (setq agent-shell-side-question--shell shell)
-            (agent-shell-side-question--ask "First?")
-            (should (equal (car asked) "First?"))
+                       (push on-answer answers)))))
+          (agent-shell-side-question "First?")
+          (with-current-buffer "*Side question: side shell*"
+            (funcall (car answers) "Answer 1")
             (agent-shell-side-question--ask "Second?")
             (should (string-match-p "First\\?\nAnswer: Answer 1" (car asked)))
             (should (string-suffix-p "Second?" (car asked)))
-            (should (string-match-p "Answer 2" (buffer-string)))
-            (should (looking-at "Second\\?"))))
+            (should (looking-at "Second\\?"))
+            ;; A new question does not replace one that waits for its answer.
+            (agent-shell-side-question "Third?")
+            (funcall (cadr answers) "Answer 2")
+            (should (string-match-p "Answer 2" (buffer-string))))
+          (with-current-buffer "*Side question: side shell*<2>"
+            (funcall (car answers) "Answer 3")
+            (should-not (string-match-p "First" (car asked)))
+            ;; Another conversation must not get this one's answers.
+            (map-put! (map-elt (buffer-local-value 'agent-shell--state shell) :session) :id "two")
+            (should-error (agent-shell-side-question--ask "Fourth?") :type 'user-error)
+            (should-error (agent-shell-side-question-insert) :type 'user-error)))
+      (dolist (buffer (buffer-list))
+        (when (string-prefix-p "*Side question: side shell" (buffer-name buffer)) (kill-buffer buffer)))
       (kill-buffer shell))))
 
 (provide 'agent-shell-side-question-tests)

@@ -692,15 +692,18 @@ clears the warning so a later limit can be reported again."
 The time is nil when Claude Code did not report it.  Without a limit,
 return nil: too many requests at once give the same status."
   (when (map-elt result 'is_error)
-    (let ((rejected (seq-filter (lambda (signature) (equal (car signature) "rejected"))
+    (let ((rejected (seq-filter (lambda (signature)
+                                  (and (equal (car signature) "rejected")
+                                       ;; An old one may be left over.
+                                       (or (not (numberp (cadr signature)))
+                                           (> (cadr signature) (float-time)))))
                                 (hash-table-values
                                  (map-elt (agent-shell-anthropic-cli--upgrade client) :rate-limits))))
           (text (string-join (cons (or (map-elt result 'result) "") (map-elt result 'errors)) "\n")))
       (when (or (string-match-p "You've hit your .*limit" text)
                 (and rejected (equal (map-elt result 'api_error_status) 429)))
-        ;; All blocked windows must reset, and an old one may be left over.
-        (let ((resets (seq-filter (lambda (time) (and (numberp time) (> time (float-time))))
-                                  (mapcar #'cadr rejected))))
+        ;; All blocked windows must reset.
+        (let ((resets (seq-filter #'numberp (mapcar #'cadr rejected))))
           (list (and resets (seq-max resets))))))))
 
 (defun agent-shell-anthropic-cli--permission-denied (client denial)

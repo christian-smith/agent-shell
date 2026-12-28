@@ -3219,23 +3219,40 @@ A status change never completes a prompt.  Only turn events own that."
 (defun agent-shell-codex-app-server--report-usage-limit (client turn)
   "Emit `usage-limited' in CLIENT's shell if its usage limit ended TURN.
 The error does not tell when the limit resets, so ask for that first."
+  (agent-shell-codex-app-server--set-state-value client :last-ended-turn turn)
   (when (equal (map-nested-elt turn '(error codexErrorInfo)) "usageLimitExceeded")
-    (let ((report (lambda (limits)
-                    (unless (or (map-elt client :pending-prompt) (map-elt client :active-turn-id))
-                      (agent-shell--emit-event
-                       :event 'usage-limited
-                       :data (list (cons :resets-at (agent-shell-codex-app-server--limit-reset limits))))))))
+    (let* ((thread (map-elt client :thread-id))
+           (report (lambda (limits)
+                     ;; Another turn or thread meanwhile has its own end.
+                     (when (and (eq turn (map-elt client :last-ended-turn))
+                                (equal thread (map-elt client :thread-id))
+                                (not (map-elt client :pending-prompt))
+                                (not (map-elt client :active-turn-id)))
+                       (agent-shell--emit-event
+                        :event 'usage-limited
+                        :data (list (cons :resets-at (agent-shell-codex-app-server--limit-reset limits))))))))
       (agent-shell-codex-app-server--send-rpc-request
        :client client :buffer (map-elt client :context-buffer) :method "account/rateLimits/read"
-       :params `((threadId . ,(map-elt client :thread-id)))
+       :params `((threadId . ,thread))
        :on-success report
        :on-failure (lambda (&rest _) (funcall report nil))))))
 
+(defconst agent-shell-codex-app-server--side-question-timeout 600
+  "Seconds to wait for the answer to a side question.")
+
+(defun agent-shell-codex-app-server--side-thread (client message)
+  "Return the thread of MESSAGE if CLIENT forked it for a side question.
+Threads stay known after their answer, since messages can still follow."
+  (when-let* ((thread (map-nested-elt message '(params threadId))))
+    (and (gethash thread (agent-shell-codex-app-server--state-table client :side-threads)) thread)))
+
 (defun agent-shell-codex-app-server--end-side-question (client thread key text)
   "Settle CLIENT's side question in THREAD, calling its KEY function with TEXT."
-  (let ((sides (agent-shell-codex-app-server--state-table client :side-threads)))
-    (when-let* ((side (gethash thread sides)))
-      (remhash thread sides)
+  (let* ((sides (agent-shell-codex-app-server--state-table client :side-threads))
+         (side (gethash thread sides)))
+    (when (consp side)
+      (puthash thread 'ended sides)
+      (when-let* ((timer (map-elt side :timer))) (cancel-timer timer))
       (ignore-errors
         (agent-shell-codex-app-server--send-rpc-request
          :client client :method "thread/unsubscribe" :params `((threadId . ,thread))))
@@ -3243,23 +3260,34 @@ The error does not tell when the limit resets, so ask for that first."
 
 (defun agent-shell-codex-app-server--note-side-answer (client notification)
   "Collect CLIENT's answer to a side question from NOTIFICATION."
-  (let* ((params (map-elt notification 'params))
-         (thread (map-elt params 'threadId)))
-    (when-let* ((side (and thread (gethash thread (agent-shell-codex-app-server--state-table
-                                                   client :side-threads)))))
+  (when-let* ((thread (agent-shell-codex-app-server--side-thread client notification))
+              (side (gethash thread (agent-shell-codex-app-server--state-table client :side-threads)))
+              ((consp side)))
+    (let ((params (map-elt notification 'params)))
       (pcase (map-elt notification 'method)
         ("item/completed"
          (when (equal (map-nested-elt params '(item type)) "agentMessage")
            (setcdr (assq :text side) (map-nested-elt params '(item text)))))
         ("turn/completed"
-         (let ((text (map-elt side :text))
-               (failure (map-nested-elt params '(turn error))))
-           (if (and (stringp text) (not (string-blank-p text)) (not failure))
+         (let ((text (map-elt side :text)))
+           ;; The last message of a turn that was cut off is no answer.
+           (if (and (equal (map-nested-elt params '(turn status)) "completed")
+                    (stringp text) (not (string-blank-p text)))
                (agent-shell-codex-app-server--end-side-question client thread :on-answer text)
              (agent-shell-codex-app-server--end-side-question
               client thread :on-failure
-              (or (agent-shell-codex-app-server--error-message-text failure)
+              (or (agent-shell-codex-app-server--error-message-text
+                   (map-nested-elt params '(turn error)))
                   "Codex gave no answer")))))))))
+
+(defun agent-shell-codex-app-server--decline-side-request (client request)
+  "Decline REQUEST, which a side question of CLIENT makes.
+Its readers belong to the conversation, and would interrupt that."
+  (if (equal (map-elt request 'method) "mcpServer/elicitation/request")
+      (agent-shell-codex-app-server--send-mcp-elicitation-result client request "decline" nil)
+    (agent-shell-codex-app-server--send-rpc-error
+     :client client :request-id (map-elt request 'id) :code -32601
+     :message "A side question cannot ask the user anything")))
 
 (defconst agent-shell-codex-app-server--side-question-prefix
   "The user asks this beside the conversation.  Answer it briefly from what \
@@ -3283,20 +3311,28 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
      :on-success
      (lambda (result)
        (let ((thread (map-nested-elt result '(thread id))))
-         (puthash thread (list (cons :text nil) (cons :on-answer on-answer) (cons :on-failure on-failure))
+         (puthash thread
+                  (list (cons :text nil) (cons :on-answer on-answer) (cons :on-failure on-failure)
+                        (cons :timer (run-at-time
+                                      agent-shell-codex-app-server--side-question-timeout nil
+                                      #'agent-shell-codex-app-server--end-side-question
+                                      client thread :on-failure "Codex did not answer in time")))
                   (agent-shell-codex-app-server--state-table client :side-threads))
-         (agent-shell-codex-app-server--send-rpc-request
-          :client client :buffer (map-elt client :context-buffer)
-          :method "turn/start" :pending-method 'side-question
-          :params `((threadId . ,thread)
-                    (input . [((type . "text")
-                               (text . ,(concat agent-shell-codex-app-server--side-question-prefix
-                                                question)))]))
-          :on-failure
-          (lambda (err &rest _)
-            (agent-shell-codex-app-server--end-side-question
-             client thread :on-failure
-             (or (agent-shell-codex-app-server--error-message-text err) "The question failed")))))))))
+         (setq failed (lambda (err &rest _)
+                        (agent-shell-codex-app-server--end-side-question
+                         client thread :on-failure
+                         (or (agent-shell-codex-app-server--error-message-text err)
+                             "The question failed"))))
+         (condition-case err
+             (agent-shell-codex-app-server--send-rpc-request
+              :client client :buffer (map-elt client :context-buffer)
+              :method "turn/start" :pending-method 'side-question
+              :params `((threadId . ,thread)
+                        (input . [((type . "text")
+                                   (text . ,(concat agent-shell-codex-app-server--side-question-prefix
+                                                    question)))]))
+              :on-failure failed)
+           (error (funcall failed (error-message-string err)))))))))
 
 (defun agent-shell-codex-app-server--handle-notification (client notification)
   "Handle app-server NOTIFICATION for CLIENT."
@@ -3679,6 +3715,8 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
        :client client
        :request-id (map-elt message 'id)
        :result `((currentTimeAt . ,(floor (float-time))))))
+     ((agent-shell-codex-app-server--side-thread client message)
+      (agent-shell-codex-app-server--decline-side-request client message))
      ((equal (map-elt message 'method) "item/tool/requestUserInput")
       (agent-shell-codex-app-server--handle-user-input-request client message))
      ((equal (map-elt message 'method) "mcpServer/elicitation/request")

@@ -5312,6 +5312,12 @@ busy forever."
       ;; A turn that started meanwhile has its own end.
       (map-put! client :active-turn-id "next")
       (funcall (plist-get (car sent) :on-failure) nil nil)
+      (should (= (length events) 2))
+      ;; Also when it has ended before the reply.
+      (map-put! client :active-turn-id nil)
+      (let ((reply (plist-get (car sent) :on-failure)))
+        (agent-shell-codex-app-server--report-usage-limit client '((status . "completed")))
+        (funcall reply nil nil))
       (should (= (length events) 2)))))
 
 (provide 'agent-shell-codex-app-server-tests)

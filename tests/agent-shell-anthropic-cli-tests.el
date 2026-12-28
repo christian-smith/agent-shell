@@ -1568,7 +1568,10 @@ which is not the reset's `new_conversation_id'."
                 (rate_limit_info . ((status . "rejected") (rateLimitType . "seven_day")
                                     (resetsAt . ,reset)))))
       (should (equal (agent-shell-anthropic-cli--usage-limit client result) (list reset)))
-      (should-not (agent-shell-anthropic-cli--usage-limit client '((result . "Done")))))))
+      (should-not (agent-shell-anthropic-cli--usage-limit client '((result . "Done"))))
+      ;; A block that is over does not explain a later refusal.
+      (setcar (cdr (car (hash-table-values (map-elt client :rate-limits)))) (- (float-time) 1))
+      (should-not (agent-shell-anthropic-cli--usage-limit client result)))))
 
 (ert-deftest agent-shell-anthropic-cli-rate-limits-upgrade-and-clear ()
   "Old clients accept rate events, extra usage details, and conversation resets."
