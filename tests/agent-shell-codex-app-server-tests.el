@@ -10,6 +10,7 @@
 (defvar agent-shell--state)
 (defvar agent-shell--stream-render-interval)
 (defvar agent-shell--transcript-file)
+(defvar agent-shell-inhibit-system-sleep)
 (defvar agent-shell-persistent-prompt-enabled)
 (defvar agent-shell-prompt-queue-merge)
 (defvar agent-shell-show-busy-indicator)
@@ -20,6 +21,7 @@
 (declare-function agent-shell--flush-stream-render "agent-shell")
 (declare-function agent-shell--make-state "agent-shell")
 (declare-function agent-shell--on-notification "agent-shell")
+(declare-function agent-shell-subscribe-to "agent-shell")
 
 (ert-deftest agent-shell-codex-app-server-decode-message-preserves-json-values ()
   "Protocol objects use symbol keys, lists, and nil for false and null."
@@ -1725,6 +1727,82 @@ whichever buffer is current when the settings notification arrives."
           (should-not (map-elt (map-elt agent-shell--state :client) :reconnecting))
           (should (eq (eq (car stopped) old) (eq outcome 'success)))
           (should-not (map-elt old :reconnecting)))))))
+
+(ert-deftest agent-shell-codex-app-server-reconnect-from-exit-event ()
+  "Lisp can reconnect the same thread from the exit event without asking.
+Nothing is sent but the resume, even when the exit cut off a turn."
+  (require 'agent-shell)
+  (dolist (outcome '(success failure))
+    (dolist (turn-running '(t nil))
+      (with-temp-buffer
+        (setq-local major-mode 'agent-shell-mode)
+        (let* ((agent-shell-inhibit-system-sleep nil)
+               (shell (current-buffer))
+               (old (agent-shell-codex-app-server-make-client :command "sh" :context-buffer shell))
+               (state (agent-shell--make-state :buffer shell :agent-config '((:buffer-name . "Codex"))))
+               exits calls results)
+          (setq-local agent-shell--state state)
+          (map-put! state :client old)
+          (map-put! old :thread-id "thread")
+          (when turn-running
+            (map-put! old :active-turn-id "turn")
+            (map-put! old :pending-prompt
+                      `((:buffer . ,shell)
+                        (:on-failure . ,(lambda (&rest _) (push 'turn-failed exits))))))
+          (cl-letf (((symbol-function 'yes-or-no-p) (lambda (&rest _) (ert-fail "Asked")))
+                    ((symbol-function 'agent-shell-codex-app-server-send-request)
+                     (lambda (&rest args)
+                       (push (map-elt (plist-get args :request) :method) calls)
+                       (funcall (plist-get args :on-success) nil)))
+                    ((symbol-function 'agent-shell-codex-app-server--fetch-models)
+                     (lambda (_client success &optional _failure) (funcall success)))
+                    ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                     (lambda (&rest args)
+                       (push (cons (plist-get args :method)
+                                   (map-elt (plist-get args :params) 'threadId))
+                             calls)
+                       (if (eq outcome 'success)
+                           (funcall (plist-get args :on-success) '((thread . ((id . "thread")))))
+                         (funcall (plist-get args :on-failure) '((message . "Login required")) nil)))))
+            (agent-shell-subscribe-to
+             :shell-buffer shell :event 'agent-exited
+             :on-event (lambda (event)
+                         (push (map-elt event :data) exits)
+                         (agent-shell-codex-app-server-reconnect
+                          :no-confirm t
+                          :on-success (lambda () (push (list 'success (current-buffer)) results))
+                          :on-failure (lambda (reason) (push (list reason (current-buffer)) results)))))
+            (with-temp-buffer
+              (agent-shell-codex-app-server--process-sentinel old "killed\n")))
+          (should (equal (car exits) `((:reason . "Codex app-server exited: killed")
+                                       (:turn-running . ,turn-running))))
+          (should (equal (cdr exits) (when turn-running '(turn-failed))))
+          (should (equal calls '(("thread/resume" . "thread") "initialize")))
+          (should (equal results `((,(if (eq outcome 'success) 'success "Login required") ,shell))))
+          (should (equal (map-nested-elt state '(:client :thread-id)) "thread"))
+          (setq major-mode 'fundamental-mode))))))
+
+(ert-deftest agent-shell-codex-app-server-shutdown-is-not-an-exit ()
+  "Stopping or replacing Codex on purpose reports no exit."
+  (require 'agent-shell)
+  (with-temp-buffer
+    (setq-local major-mode 'agent-shell-mode)
+    (let* ((agent-shell-inhibit-system-sleep nil)
+           (client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer (current-buffer)))
+           (state (agent-shell--make-state :buffer (current-buffer)))
+           exits)
+      (setq-local agent-shell--state state)
+      (agent-shell-subscribe-to :shell-buffer (current-buffer) :event 'agent-exited
+                                :on-event (lambda (_) (push t exits)))
+      (agent-shell-codex-app-server--process-sentinel client "killed\n")
+      (should-not exits)
+      (map-put! state :client client)
+      (agent-shell-codex-app-server--process-sentinel client "killed\n")
+      (should (equal exits '(t)))
+      (map-put! client :shutting-down t)
+      (agent-shell-codex-app-server--process-sentinel client "killed\n")
+      (should (equal exits '(t)))
+      (setq major-mode 'fundamental-mode))))
 
 (ert-deftest agent-shell-codex-app-server-reconnect-checks-saved-history ()
   "Release a live writer only after the replacement can read its history."

@@ -1097,6 +1097,8 @@ For example, to have new OpenCode shells remember the last model and effort leve
                                    (map-nested-elt event '(:data :config-options))))))))))
 #+end_src
 
+Code that submits prompts on its own can call =agent-shell-automatic-prompt-blocker= first. It returns nil when a prompt would not get in the way of the agent or the user, and otherwise a symbol for the reason to wait, such as =busy=, =permission= or =draft=. The =agent-exited= event reports an agent process that ended unexpectedly, idle or not. Claude Code resumes its session at the next prompt. For Codex, call =agent-shell-codex-app-server-reconnect= with =:no-confirm t=, and =:on-success= and =:on-failure= functions to learn the outcome; it resumes the same thread and never sends a prompt.
+
 ** Running agents in Devcontainers / Docker containers (Experimental)
 
 =agent-shell= provides rudimentary support for running agents and shell commands in containers.

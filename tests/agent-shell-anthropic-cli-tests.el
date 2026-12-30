@@ -40,6 +40,7 @@
                   (map-put! client :process 'fake)))
                ((symbol-function 'agent-shell-anthropic-cli--started-p)
                 (lambda (client) (eq (map-elt client :process) 'fake)))
+               ((symbol-function 'agent-shell--agent-exited) #'ignore)
                ((symbol-function 'process-send-string)
                 (lambda (_process string)
                   (dolist (line (split-string string "\n" t))
@@ -896,6 +897,37 @@ transcript yet is started under its own ID rather than resumed."
       (should (equal (map-nested-elt (agent-shell-anthropic-cli-tests--last-written "user")
                                      '(message content))
                      '(((type . "text") (text . "Again"))))))))
+
+(ert-deftest agent-shell-anthropic-cli-reports-exit ()
+  "An exit is reported last, with whether Claude Code was working."
+  (dolist (ending '(turn own-work idle shutdown replaced))
+    (agent-shell-anthropic-cli-tests--with-client
+      (let (calls)
+        (with-temp-buffer
+          (map-put! client :context-buffer (current-buffer))
+          (agent-shell-anthropic-cli-tests--open client)
+          (agent-shell-anthropic-cli-subscribe-to-errors
+           :client client :on-error (lambda (_) (push 'error calls)))
+          (cl-letf (((symbol-function 'agent-shell--agent-exited)
+                     (lambda (&rest args) (push args calls))))
+            (pcase ending
+              ('turn (agent-shell-anthropic-cli-send-request
+                      :client client
+                      :request '((:method . "session/prompt")
+                                 (:params . ((prompt . (((type . "text") (text . "Hi")))))))
+                      :on-failure (lambda (&rest _) (push 'turn-failed calls))))
+              ('own-work (map-put! client :session-state "running"))
+              ('shutdown (map-put! client :shutting-down t)))
+            (if (eq ending 'replaced)
+                (agent-shell-anthropic-cli--sentinel client "killed\n" 'older)
+              (map-put! client :process nil)
+              (agent-shell-anthropic-cli--sentinel client "killed\n")))
+          (pcase ending
+            ((or 'shutdown 'replaced) (should-not calls))
+            (_ (should (eq (plist-get (car calls) :client) client))
+               (should (string-prefix-p "Claude Code exited: killed" (plist-get (car calls) :reason)))
+               (should (eq (and (plist-get (car calls) :turn-running) t) (not (eq ending 'idle))))
+               (should (equal (cdr calls) (if (eq ending 'turn) '(error turn-failed) '(error)))))))))))
 
 (ert-deftest agent-shell-anthropic-cli-cancel-keeps-only-surviving-steers ()
   "Cancelling asks Claude Code to drop queued steers; only cancelled ones return.

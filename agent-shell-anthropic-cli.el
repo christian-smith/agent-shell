@@ -52,6 +52,7 @@
 (declare-function acp-subscribe-to-requests "acp")
 (declare-function acp-shutdown "acp")
 (declare-function agent-shell--active-input-accepted "agent-shell")
+(declare-function agent-shell--agent-exited "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell-session-name--apply "agent-shell-session-name")
@@ -391,7 +392,10 @@ An exit of a process CLIENT already replaced is ignored."
     ;; Take the outstanding work before waiting for stderr: a callback run
     ;; meanwhile may start a new process whose work must survive.
     (let ((controls (hash-table-values (map-elt client :pending-controls)))
-          (prompt (map-elt client :pending-prompt)))
+          (prompt (map-elt client :pending-prompt))
+          (turn-running (or (map-elt client :pending-prompt)
+                            (and (member (map-elt client :session-state) '("running" "requires_action"))
+                                 (zerop (map-elt client :owed-idles))))))
       (clrhash (map-elt client :pending-controls))
       (clrhash (map-elt client :pending-permissions))
       (clrhash (agent-shell-anthropic-cli--pending-forms client))
@@ -429,7 +433,10 @@ An exit of a process CLIENT already replaced is ignored."
               (agent-shell-anthropic-cli--call-with-buffer
                client on-failure (agent-shell-anthropic-cli--make-error reason) nil)))
           (unless quiet
-            (agent-shell-anthropic-cli--call-error-handlers client reason)))))))
+            (agent-shell-anthropic-cli--call-error-handlers client reason)
+            (agent-shell-anthropic-cli--call-with-buffer
+             client #'agent-shell--agent-exited
+             :client client :reason reason :turn-running turn-running)))))))
 
 (cl-defun agent-shell-anthropic-cli--control (client request &key on-success on-failure)
   "Send control REQUEST to CLIENT, calling ON-SUCCESS or ON-FAILURE on reply."

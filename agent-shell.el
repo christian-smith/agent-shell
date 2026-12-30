@@ -3294,6 +3294,111 @@ Returns one of:
         'busy))
      (t 'ready))))
 
+(defun agent-shell--agent-stopped-p ()
+  "Return non-nil if the current shell's agent ended and stays ended.
+Claude Code resumes its session at the next prompt, so only a shut down
+client counts for it."
+  (let* ((client (map-elt agent-shell--state :client))
+         (process (map-elt client :process)))
+    (or (null client)
+        (map-elt client :shutting-down)
+        (and (not (eq (map-elt client :backend) 'anthropic-cli))
+             (not (and (processp process) (process-live-p process)))))))
+
+(defun agent-shell--agent-working-p ()
+  "Return non-nil while the current shell's agent works, prompted or not.
+Codex and Claude Code can start turns of their own, which leave the
+shell itself idle."
+  (let ((client (map-elt agent-shell--state :client)))
+    (or (shell-maker-busy)
+        (map-elt client :pending-prompt)
+        (map-elt client :active-turn-id)
+        ;; A result can precede the idle report it owes.
+        (and (member (map-elt client :session-state) '("running" "requires_action"))
+             (zerop (or (map-elt client :owed-idles) 0))))))
+
+(cl-defun agent-shell-automatic-prompt-blocker (&key shell-buffer)
+  "Return why a prompt must not be sent without the user, or nil if it can be.
+When SHELL-BUFFER is non-nil, check that buffer instead of the current one.
+
+Returns the first that applies:
+  `failed'       - Shell can't be used (see `agent-shell-status').
+  `starting'     - Session is not initialized.
+  `reconnecting' - Codex is reconnecting.
+  `stopped'      - Agent process ended, and a prompt would not resume the
+                   session.  Claude Code resumes it, so an exited one is
+                   no reason to wait.
+  `permission'   - A permission request is open.
+  `question'     - A question or form is open.
+  `goal'         - Agent is pursuing a goal.
+  `busy'         - A turn is running, including one the agent started.
+  `paused'       - Prompt queue is paused.
+  `queued'       - Prompts are queued.
+  `draft'        - User has typed at the prompt or in the viewport.
+  `no-prompt'    - Shell shows no live prompt.
+
+Background tasks that outlive their turn are no reason to wait.
+
+For example:
+
+  (unless (agent-shell-automatic-prompt-blocker :shell-buffer buffer)
+    (agent-shell-insert :text \"continue\" :submit t :no-focus t
+                        :shell-buffer buffer))"
+  (with-current-buffer (or shell-buffer (current-buffer))
+    (cond
+     ((map-elt agent-shell--state :failure) 'failed)
+     ((not (agent-shell-initialized-p)) 'starting)
+     ((map-nested-elt agent-shell--state '(:client :reconnecting)) 'reconnecting)
+     ((agent-shell--agent-stopped-p) 'stopped)
+     ((agent-shell--permission-pending-p) 'permission)
+     ((or (agent-shell-elicitation--pending-p)
+          (agent-shell-status-display--question))
+      'question)
+     ((agent-shell-status-display--goal-active-p) 'goal)
+     ((agent-shell--agent-working-p) 'busy)
+     (agent-shell--prompt-queue-paused 'paused)
+     ((map-elt agent-shell--state :pending-prompts) 'queued)
+     ((or (agent-shell--prompt-input) (agent-shell-viewport--draft-p)) 'draft)
+     ((not (agent-shell--prompt-input-start)) 'no-prompt))))
+
+(cl-defun agent-shell--agent-exited (&key client reason turn-running)
+  "Emit `agent-exited' if CLIENT still serves the current shell.
+See `agent-shell-subscribe-to' for REASON and TURN-RUNNING."
+  (when (and (derived-mode-p 'agent-shell-mode)
+             (eq client (map-elt agent-shell--state :client)))
+    (agent-shell--emit-event :event 'agent-exited
+                             :data (list (cons :reason reason)
+                                         (cons :turn-running (and turn-running t))))))
+
+(cl-defun agent-shell--watch-agent-exit (&key state client)
+  "Report to the shell of STATE when the process of its ACP CLIENT exits.
+The Codex and Claude Code transports report their own."
+  (when-let* (((consp client))
+              ((not (map-elt client :backend)))
+              (shell-buffer (map-elt state :buffer))
+              (process (map-elt client :process))
+              ((processp process))
+              ((not (process-get process 'agent-shell-exit-watched))))
+    (process-put process 'agent-shell-exit-watched t)
+    (add-function
+     :around (process-sentinel process)
+     (lambda (sentinel process event)
+       ;; The sentinel fails the running turn, which forgets its request.
+       (let ((turn-running
+              (seq-some (lambda (request)
+                          (equal (map-elt request :method) "session/prompt"))
+                        (map-elt state :active-requests))))
+         (funcall sentinel process event)
+         ;; Shutting down detaches the process from its client first.
+         (when (and (memq (process-status process) '(exit signal))
+                    (eq process (map-elt client :process))
+                    (buffer-live-p shell-buffer))
+           (with-current-buffer shell-buffer
+             (agent-shell--agent-exited
+              :client client
+              :reason (format "Agent exited: %s" (string-trim event))
+              :turn-running turn-running))))))))
+
 (defun agent-shell--sync-status ()
   "Emit `status-changed' if `agent-shell-status' moved since last emitted.
 
@@ -8465,6 +8570,11 @@ Session events:
   `usage-limited'         - Agent turn ended at a usage limit of the account
     :data contains :resets-at (seconds since the epoch, or nil if unknown).
     Follows the event for the end of the turn.
+  `agent-exited'          - Agent process ended without being asked to
+    :data contains :reason (a string) and :turn-running (non-nil if a turn
+    was running).  Emitted for an idle agent too.  Follows the events for
+    the end of the turn.  Not emitted when the shell shuts its agent down
+    or has already replaced it.
   `session-title-changed' - Session title updated
     :data contains :title
   `status-changed'        - `agent-shell-status' changed
@@ -8818,7 +8928,9 @@ through to `acp-send-request'."
              :on-failure (lambda (err &optional raw-message)
                            (when (and (funcall release) on-failure)
                              (funcall on-failure err raw-message))))
-          (setq sent t))
+          (setq sent t)
+          ;; Sending is what starts the process.
+          (agent-shell--watch-agent-exit :state state :client client))
       (unless sent (funcall release)))))
 
 (cl-defun agent-shell--initiate-handshake (&key shell-buffer on-initiated)

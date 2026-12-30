@@ -71,6 +71,7 @@ and :questions contains the server's question titles and options.")
 (declare-function agent-shell--send-permission-response "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell--active-input-accepted "agent-shell")
+(declare-function agent-shell--agent-exited "agent-shell")
 (declare-function agent-shell--emit-event "agent-shell")
 (declare-function agent-shell--insert-to-shell-buffer "agent-shell")
 (declare-function shell-maker-busy "shell-maker")
@@ -3899,8 +3900,14 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
 (defun agent-shell-codex-app-server--process-sentinel (client event)
   "Handle CLIENT process EVENT."
   (unless (process-live-p (map-elt client :process))
-    (agent-shell-codex-app-server--end-thread
-     client (format "Codex app-server exited: %s" (string-trim event)))))
+    (let ((reason (format "Codex app-server exited: %s" (string-trim event)))
+          (expected (map-elt client :shutting-down))
+          (turn-running (or (map-elt client :pending-prompt) (map-elt client :active-turn-id))))
+      (agent-shell-codex-app-server--end-thread client reason)
+      (unless expected
+        (agent-shell-codex-app-server--call-with-buffer
+         client nil #'agent-shell--agent-exited
+         :client client :reason reason :turn-running turn-running)))))
 
 ;;;###autoload
 (cl-defun agent-shell-codex-app-server-subscribe-to-errors (&key client on-error buffer)
@@ -5380,13 +5387,25 @@ cancel a tracked turn first.  A failed or timed-out check changes nothing."
             (message "Checking Codex runtime status...")))
       (error (funcall failure (error-message-string err))))))
 
-(defun agent-shell-codex-app-server-reconnect ()
+(cl-defun agent-shell-codex-app-server-reconnect (&key no-confirm on-success on-failure)
   "Reconnect an idle Codex shell using the credentials currently on disk.
 Run `codex-auth switch' first, then invoke this command in the shell.
 Preserve the buffer and resume its thread without replaying history.
 Keep asynchronous questions answerable on the resumed connection.
 Allow up to five minutes for initialization, model refresh, and thread resume.
-Background terminals and browser connections may not survive reconnecting."
+Background terminals and browser connections may not survive reconnecting.
+
+From Lisp, non-nil NO-CONFIRM reconnects without asking.  Once done, call
+ON-SUCCESS with no arguments or ON-FAILURE with the reason, a string, in
+the shell buffer.  A shell that cannot reconnect now signals a
+`user-error' instead.  Never sends a prompt, so a turn cut off by an exit
+stays unfinished.
+
+For example:
+
+  (agent-shell-codex-app-server-reconnect
+   :no-confirm t
+   :on-failure (lambda (reason) (message \"Still offline: %s\" reason)))"
   (interactive)
   (let* ((shell (current-buffer))
          (state (and (boundp 'agent-shell--state) agent-shell--state))
@@ -5400,7 +5419,8 @@ Background terminals and browser connections may not survive reconnecting."
               (> (hash-table-count (map-elt old :pending-requests)) 0)
               (map-elt old :reconnecting))
       (user-error "Wait for the current requests or reconnect to finish"))
-    (unless (yes-or-no-p "Background terminals and browser connections may be lost.  Reconnect Codex? ")
+    (unless (or no-confirm
+                (yes-or-no-p "Background terminals and browser connections may be lost.  Reconnect Codex? "))
       (user-error "Reconnect cancelled"))
     (let ((replacement
            (agent-shell-codex-app-server-make-client
@@ -5424,13 +5444,16 @@ Background terminals and browser connections may not survive reconnecting."
                 (map-put! old :reconnecting nil)
                 (map-put! replacement :reconnecting nil)
                 (agent-shell-codex-app-server-shutdown :client replacement)
-                (message "Codex reconnect failed: %s. %s"
-                         (or (and (stringp reason) reason)
-                             (and (listp reason) (map-elt reason 'message))
-                             "Unexpected reconnect error")
-                         (if retired
-                             "Buffer retained; run reconnect again to retry"
-                           "Original connection and buffer retained")))))
+                (let ((reason (or (and (stringp reason) reason)
+                                  (and (listp reason) (map-elt reason 'message))
+                                  "Unexpected reconnect error")))
+                  (message "Codex reconnect failed: %s. %s" reason
+                           (if retired
+                               "Buffer retained; run reconnect again to retry"
+                             "Original connection and buffer retained"))
+                  (when (and on-failure (buffer-live-p shell))
+                    (with-current-buffer shell
+                      (funcall on-failure reason)))))))
       (setq timer
             (run-at-time
              agent-shell-codex-app-server--reconnect-timeout nil
@@ -5505,7 +5528,10 @@ Background terminals and browser connections may not survive reconnecting."
                               (map-elt old :daybreak)))
                          (agent-shell-codex-app-server--announce-commands replacement)
                          (agent-shell-codex-app-server--restore-session-name replacement result)
-                         (message "Codex reconnected using current credentials; conversation preserved")))))))))
+                         (message "Codex reconnected using current credentials; conversation preserved")
+                         (when on-success
+                           (with-current-buffer shell
+                             (funcall on-success)))))))))))
       (condition-case err
           (agent-shell-codex-app-server-send-request
            :client replacement :buffer shell

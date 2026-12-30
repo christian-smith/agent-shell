@@ -845,6 +845,19 @@ With EXISTING-ONLY, only return existing buffers without creating."
               (agent-shell-viewport-edit-mode)
               (current-buffer))))))))
 
+(cl-defun agent-shell-viewport--draft-p (&key shell-buffer)
+  "Return non-nil when SHELL-BUFFER's viewport holds an unsent draft.
+Drafts set aside while viewing history count too."
+  (when-let* ((viewport-buffer (agent-shell-viewport--buffer :shell-buffer shell-buffer
+                                                            :existing-only t)))
+    (with-current-buffer viewport-buffer
+      (seq-some (lambda (text)
+                  (not (string-blank-p text)))
+                (list (if (derived-mode-p 'agent-shell-viewport-edit-mode)
+                          (buffer-string)
+                        "")
+                      (or (map-elt agent-shell-viewport--compose-snapshot :content) ""))))))
+
 (defun agent-shell-viewport--follow-shell-rename (old-shell-name new-shell-name)
   "Rename the viewport paired with OLD-SHELL-NAME to pair with NEW-SHELL-NAME.
 
