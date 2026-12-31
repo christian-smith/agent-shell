@@ -92,6 +92,9 @@ BODY receives a function reporting a session's goal and the process."
            (shell-maker--busy nil))
       (set-process-query-on-exit-flag process nil)
       (map-put! agent-shell--state :init-finished t)
+      (map-put! agent-shell--state :supports-session-close t)
+      (map-put! agent-shell--state :supports-session-resume t)
+      (map-put! agent-shell--state :supports-session-delete t)
       (map-put! agent-shell--state :client
                 (list (cons :process process)))
       (map-put! (map-elt agent-shell--state :session) :id "root")
@@ -235,6 +238,8 @@ VALUE is the status or update; ROOT defaults to root."
                                  `((:state . ,state) (:acp-request . ,request))))))
       (should (eq request (funcall decorate)))
       (let ((agent-shell-opencode-additional-directories '("/example/shared/" "/ssh:host:/data")))
+        (should (eq request (funcall decorate)))
+        (map-put! state :supports-session-additional-directories t)
         (should (equal (map-nested-elt (funcall decorate) '(:params additionalDirectories))
                        ["/example/shared" "/data"]))
         (should-not (map-nested-elt request '(:params additionalDirectories)))))))
@@ -790,6 +795,13 @@ VALUE is the status or update; ROOT defaults to root."
       (should (eq (map-elt config :session-name-handler)
                   #'agent-shell-opencode--set-session-name)))))
 
+(ert-deftest agent-shell-opencode-official-cli-aliases-test ()
+  "Session naming keeps the selected executable and its launch arguments."
+  (dolist (program '("opencode" "opencode2" "opencode-native"))
+    (let ((command (list "env" "PROFILE=work" (concat "/bin/" program) "--log-level" "warn" "acp")))
+      (should (equal (agent-shell-opencode--api-command command)
+                     (append (butlast command) '("api")))))))
+
 (ert-deftest agent-shell-opencode-rename-active-and-saved ()
   "Use the launched profile and wait for confirmation before updating labels."
   (with-temp-buffer
@@ -1188,6 +1200,53 @@ VALUE is the status or update; ROOT defaults to root."
                                              (status . "completed")
                                              (summary . [])))))
         (should (equal rendered '("No summary was saved.")))))))
+
+(ert-deftest agent-shell-opencode-session-capability-gates-test ()
+  "Unadvertised lifecycle operations preserve the usual cancellation path."
+  (agent-shell-opencode-tests--call-with-goal-shell
+   (lambda (report _process)
+     (let ((state agent-shell--state) (agent-shell-confirm-interrupt nil) cancelled)
+       (cl-letf (((symbol-function 'acp-send-request)
+                  (lambda (&rest _) (ert-fail "Unadvertised session request")))
+                 ((symbol-function 'acp-send-notification)
+                  (lambda (&rest args)
+                    (push (map-elt (plist-get args :notification) :method) cancelled)))
+                 ((symbol-function 'agent-shell-opencode--shell-state) (lambda () state))
+                 ((symbol-function 'agent-shell-initialized-p) (lambda () t))
+                 ((symbol-function 'agent-shell--list-sessions)
+                  (lambda (&rest _) (ert-fail "Listed sessions without deletion support")))
+                 ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                 ((symbol-function 'message) #'ignore))
+         (funcall report "root" '((status . "active")))
+         (dolist (missing '(:supports-session-close :supports-session-resume))
+           (map-put! state missing nil)
+           (agent-shell-interrupt)
+           (map-put! state missing t))
+         (should (equal cancelled '("session/cancel" "session/cancel")))
+         (map-put! state :supports-session-delete nil)
+         (should-error (agent-shell-opencode-delete-session) :type 'user-error))))))
+
+(ert-deftest agent-shell-opencode-child-compaction-summary-test ()
+  "Child compaction summaries remain inspectable without duplicate final text."
+  (with-temp-buffer
+    (let ((state (agent-shell--make-state :buffer (current-buffer))))
+      (map-put! state :session '((:id . "root")))
+      (dolist (update '(((sessionUpdate . "compaction_summary_chunk") (compactionId . "c1")
+                         (content (type . "text") (text . "Keep ")))
+                        ((sessionUpdate . "compaction_summary_chunk") (compactionId . "c1")
+                         (content (type . "text") (text . "the invariant.")))
+                        ((sessionUpdate . "compaction_update") (compactionId . "c1") (status . "completed")
+                         (summary . [((type . "text") (text . "Keep the invariant."))]))
+                        ((sessionUpdate . "compaction_update") (compactionId . "c2") (status . "completed")
+                         (summary . [((type . "text") (text . "A saved summary."))]))))
+        (should (agent-shell-opencode--observe-notification
+                 (agent-shell-opencode-tests--child-event state "child" "update" update))))
+      (let ((history (map-nested-elt (agent-shell-opencode--children state) '(:children "child" :history))))
+        (should (string-match-p "Compaction summary:\nKeep the invariant\\." history))
+        (with-temp-buffer
+          (insert history)
+          (should (= 1 (how-many "Keep the invariant\\." (point-min) (point-max)))))
+        (should (string-match-p "A saved summary\\." history))))))
 
 (provide 'agent-shell-opencode-tests)
 ;;; agent-shell-opencode-tests.el ends here

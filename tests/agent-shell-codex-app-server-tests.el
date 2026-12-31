@@ -84,6 +84,7 @@
                (lambda (_) '(((:start . 7) (:end . 18) (:path . "sample.wav")))))
               ((symbol-function 'agent-shell-cwd) (lambda () "/tmp/"))
               ((symbol-function 'agent-shell--resolve-path) #'identity)
+              ((symbol-function 'file-regular-p) #'always)
               ((symbol-function 'file-readable-p) (lambda (_) t))
               ((symbol-function 'agent-shell--read-file-content)
                (lambda (&rest _) '((:base64-p . t) (:mime-type . "audio/x-wav")
@@ -631,7 +632,7 @@ Use STATUS and ENTRIES when supplied, otherwise send routine activity."
                                      '(clientInfo version))
                      "unknown"))
       (should (equal (map-elt notification-args :method) "initialized"))
-      (should (eq (map-nested-elt response '(sessionCapabilities fork)) t)))))
+      (should (assq 'fork (map-nested-elt response '(agentCapabilities sessionCapabilities)))))))
 
 (ert-deftest agent-shell-codex-app-server-ensures-session-title-slot ()
   "App-server sessions should have a title slot for core title updates."
@@ -1474,8 +1475,8 @@ whichever buffer is current when the settings notification arrives."
         (dolist (model '("ordinary" "ordinary" "gpt-reserve" "capable"))
           (funcall set-model model)))
       (should (equal (nreverse announced)
-                     '(("persistent" "goal" "compact" "thread-goal") ("compact" "thread-goal")
-                       ("persistent" "goal" "compact" "thread-goal")))))))
+                     '(("persistent" "goal" "review" "compact" "thread-goal") ("review" "compact" "thread-goal")
+                       ("persistent" "goal" "review" "compact" "thread-goal")))))))
 
 (ert-deftest agent-shell-codex-app-server-sleep-wait-lifecycle ()
   "A late completion cannot clear a newer sleep, and interrupt ends the wait."
@@ -5407,6 +5408,246 @@ busy forever."
         (should (equal (plist-get (car sent) :method) "turn/start"))
         (funcall reply nil nil))
       (should (= (length events) 2)))))
+
+(ert-deftest agent-shell-codex-app-server-catalog-change-coalesces ()
+  "Refresh only the active provider, retaining it on every page."
+  (with-temp-buffer
+    (let* ((client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer (current-buffer)))
+           (notice '((method . "model/list/changed") (params (modelProvider . "selected"))))
+           sent)
+      (setq-local agent-shell--state (list (cons :client client) '(:session (:id . "thread"))))
+      (map-put! client :thread-id "thread")
+      (map-put! client :model-provider "selected")
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--refresh-settings) #'ignore)
+                ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                 (lambda (&rest args)
+                   (should (equal (plist-get args :method) "model/list"))
+                   (should (equal (map-elt (plist-get args :params) 'modelProvider) "selected"))
+                   (push args sent))))
+        (agent-shell-codex-app-server--handle-notification
+         client '((method . "model/list/changed") (params (modelProvider . "other"))))
+        (should-not sent)
+        (dotimes (_ 3) (agent-shell-codex-app-server--handle-notification client notice))
+        (should (= 1 (length sent)))
+        (funcall (plist-get (car sent) :on-success) '((data . []) (nextCursor . "page")))
+        (should (equal (map-elt (plist-get (car sent) :params) 'cursor) "page"))
+        (funcall (plist-get (car sent) :on-success) '((data . [((model . "old"))])))
+        (should (= 3 (length sent)))
+        (should-not (map-elt (plist-get (car sent) :params) 'cursor))
+        (funcall (plist-get (car sent) :on-success) '((data . [((model . "new"))])))
+        (should (equal (map-elt client :available-models) '(((model . "new")))))
+        (should-not (map-elt client :catalog-request))))))
+
+(ert-deftest agent-shell-codex-app-server-review-result-appears-once ()
+  "Codex's agent message repeating the review is dropped; other text is not."
+  (dolist (case '(("No findings.\n" ("No findings."))
+                  ("Something else" ("No findings." "Something else"))))
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+          shown)
+      (agent-shell-codex-app-server-subscribe-to-notifications
+       :client client
+       :on-notification (lambda (value)
+                          (push (map-nested-elt value '(params update content text)) shown)))
+      (dolist (item `(((id . "exit") (type . "exitedReviewMode") (review . "No findings."))
+                      ((id . "message") (type . "agentMessage") (text . ,(car case)))))
+        (agent-shell-codex-app-server--handle-notification
+         client `((method . "item/completed") (params . ((item . ,item))))))
+      (should (equal (delete "" (nreverse shown)) (cadr case)))
+      ;; Only the message right after the review can repeat it.
+      (setq shown nil)
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "turn/started") (params . ((turn . ((id . "next")))))))
+      (agent-shell-codex-app-server--handle-notification
+       client '((method . "item/completed")
+                (params . ((item . ((id . "later") (type . "agentMessage")
+                                    (text . "No findings.")))))))
+      (should (member "No findings." shown)))))
+
+(ert-deftest agent-shell-codex-app-server-opened-thread-loads-its-provider-models ()
+  "Resumed and forked threads list the models of the provider they were saved with."
+  (dolist (method '("session/resume" "session/fork"))
+    (with-temp-buffer
+      (let ((client (agent-shell-codex-app-server-make-client
+                     :command "sh" :context-buffer (current-buffer)))
+            providers)
+        (setq-local agent-shell--state (list (cons :client client) (cons :session nil)))
+        (cl-letf (((symbol-function 'agent-shell-codex-app-server--refresh-settings) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--announce-commands) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--restore-session-name) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                   (lambda (&rest args)
+                     (funcall
+                      (plist-get args :on-success)
+                      (if (equal (plist-get args :method) "model/list")
+                          (let ((provider (map-elt (plist-get args :params) 'modelProvider)))
+                            (push provider providers)
+                            `((data . [((model . ,(or provider "default")))])))
+                        '((thread . ((id . "opened"))) (model . "m") (modelProvider . "local")))))))
+          (agent-shell-codex-app-server-send-request
+           :client client
+           :request `((:method . ,method) (:params . ((sessionId . "saved") (cwd . "/tmp"))))
+           :on-success (lambda (response)
+                         (map-put! agent-shell--state :session
+                                   (list (cons :id (map-elt response 'sessionId)))))))
+        (should (equal providers '("local" nil)))
+        (should (equal (map-elt client :available-models) '(((model . "local")))))))))
+
+(ert-deftest agent-shell-codex-app-server-provider-catalog-precedes-session-response ()
+  "Resolve saved effort only after the provider catalog arrives, or fail once."
+  (dolist (method '("session/resume" "session/load" "session/fork"))
+    (dolist (failure '(nil t))
+      (with-temp-buffer
+        (let ((client (agent-shell-codex-app-server-make-client
+                       :command "sh" :context-buffer (current-buffer)))
+              pending results)
+          (setq-local agent-shell--state (list (cons :client client) (cons :session nil)))
+          (cl-letf (((symbol-function 'agent-shell-codex-app-server--announce-commands) #'ignore)
+                    ((symbol-function 'agent-shell-codex-app-server--restore-session-name) #'ignore)
+                    ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                     (lambda (&rest args)
+                       (cond
+                        ((not (equal (plist-get args :method) "model/list"))
+                         (funcall (plist-get args :on-success)
+                                  '((thread (id . "opened") (modelProvider . "local"))
+                                    (model . "m") (reasoningEffort . "high"))))
+                        ((map-elt (plist-get args :params) 'modelProvider)
+                         (setq pending args))
+                        (t
+                         (funcall (plist-get args :on-success)
+                                  '((data . [((model . "m")
+                                              (supportedReasoningEfforts . [((reasoningEffort . "low"))]))]))))))))
+            (agent-shell-codex-app-server-send-request
+             :client client
+             :request `((:method . ,method) (:params (sessionId . "saved") (cwd . "/tmp")))
+             :on-success (lambda (response)
+                           (push (map-nested-elt response '(modes currentModeId)) results))
+             :on-failure (lambda (error _) (push (map-elt error 'message) results)))
+            (should-not results)
+            (should (equal (map-elt (plist-get pending :params) 'modelProvider) "local"))
+            (if failure
+                (funcall (plist-get pending :on-failure) '((message . "Unavailable")) nil)
+              (funcall (plist-get pending :on-success)
+                       '((data . [((model . "m")
+                                   (supportedReasoningEfforts . [((reasoningEffort . "high"))]))]))))
+            (should (equal results (if failure '("Unavailable") '("reasoning:high"))))))))))
+
+(ert-deftest agent-shell-codex-app-server-reconnect-keeps-model-provider ()
+  "A reconnect lists the thread's provider, following one Codex changed."
+  (dolist (resumed '("local" "other"))
+    (with-temp-buffer
+      (let* ((old (agent-shell-codex-app-server-make-client
+                   :command "sh" :context-buffer (current-buffer)))
+             (agent-shell--state (list (cons :client old) '(:session (:id . "thread"))))
+             providers)
+        (map-put! old :thread-id "thread")
+        (map-put! old :model-provider "local")
+        (cl-letf (((symbol-function 'agent-shell-codex-app-server-send-request)
+                   (lambda (&rest args) (funcall (plist-get args :on-success) nil)))
+                  ((symbol-function 'agent-shell-codex-app-server--refresh-settings) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--announce-commands) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--restore-session-name) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--stopped-p) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server-shutdown) #'ignore)
+                  ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                   (lambda (&rest args)
+                     (funcall
+                      (plist-get args :on-success)
+                      (pcase (plist-get args :method)
+                        ("model/list"
+                         (push (map-elt (plist-get args :params) 'modelProvider) providers)
+                         '((data . [])))
+                        (_ `((thread . ((id . "thread"))) (modelProvider . ,resumed))))))))
+          (agent-shell-codex-app-server-reconnect :no-confirm t))
+        (should (equal (map-elt (map-elt agent-shell--state :client) :model-provider) resumed))
+        (should (equal (seq-uniq (reverse providers))
+                       (if (equal resumed "local") '("local") '("local" "other"))))))))
+
+(ert-deftest agent-shell-codex-app-server-pagination-refuses-cycle ()
+  "A cyclic cursor fails once without publishing a partial catalog."
+  (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+        (count 0) failure)
+    (map-put! client :available-models '(previous))
+    (cl-letf (((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+               (lambda (&rest args)
+                 (should (< (cl-incf count) 3))
+                 (funcall (plist-get args :on-success) '((data . [partial]) (nextCursor . "loop"))))))
+      (agent-shell-codex-app-server--fetch-models
+       client #'ert-fail (lambda (err _) (setq failure err))))
+    (should (= count 2))
+    (should (string-match-p "repeated cursor" (map-elt failure 'message)))
+    (should (equal (map-elt client :available-models) '(previous)))))
+
+(ert-deftest agent-shell-codex-app-server-native-review-lifecycle ()
+  "Run an inline review through the ordinary prompt and interrupt lifecycle."
+  (dolist (order '(normal early cancel rejected))
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh"))
+          (done '((method . "turn/completed")
+                  (params (threadId . "thread") (turn (id . "r") (status . "completed")))))
+          writes outcomes)
+      (map-put! client :thread-id "thread")
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--ensure-started) #'ignore)
+                ((symbol-function 'agent-shell-codex-app-server--client-started-p) #'always)
+                ((symbol-function 'agent-shell-codex-app-server--write-message)
+                 (lambda (_ payload) (push payload writes))))
+        (agent-shell-codex-app-server-send-request
+         :client client :buffer (current-buffer)
+         :request '((:method . "session/prompt")
+                    (:params (prompt . [((type . "text") (text . "/review"))])))
+         :on-success (lambda (result) (push (map-elt result 'stopReason) outcomes))
+         :on-failure (lambda (_err _raw) (push 'failed outcomes)))
+        (should (equal (map-elt (car writes) 'method) "review/start"))
+        (should (equal (map-elt (car writes) 'params)
+                       '((threadId . "thread") (delivery . "inline")
+                         (target (type . "uncommittedChanges")))))
+        (when (eq order 'early) (agent-shell-codex-app-server--handle-notification client done))
+        (when (eq order 'cancel) (agent-shell-codex-app-server-interrupt client))
+        (agent-shell-codex-app-server--handle-response
+         client `((id . ,(map-elt (car writes) 'id))
+                  (result (reviewThreadId . ,(if (eq order 'rejected) "foreign" "thread"))
+                          (turn (id . "r") (status . "inProgress")))))
+        (when (eq order 'cancel)
+          (should (equal (map-elt (car writes) 'method) "turn/interrupt")))
+        (when (eq order 'normal)
+          (should-not outcomes)
+          (agent-shell-codex-app-server--handle-notification client done))
+        (should (equal outcomes (if (memq order '(cancel rejected)) '(failed) '("end_turn"))))
+        (should-not (map-elt client :pending-prompt))
+        (should-not (map-elt client :active-turn-id))))))
+
+(ert-deftest agent-shell-codex-app-server-inspection-is-thread-scoped ()
+  "Show complete tool and skill inventories only to the requesting thread."
+  (with-temp-buffer
+    (let ((client (agent-shell-codex-app-server-make-client :command "sh" :context-buffer (current-buffer)))
+          calls reports)
+      (map-put! client :thread-id "t1")
+      (setq-local agent-shell--state (list (cons :client client) '(:session (:id . "t1"))))
+      (cl-letf (((symbol-function 'agent-shell-codex-app-server--client-started-p) #'always)
+                ((symbol-function 'agent-shell-cwd) (lambda () "/workspace"))
+                ((symbol-function 'agent-shell-codex-app-server--display-report)
+                 (lambda (_ _ text) (push text reports)))
+                ((symbol-function 'agent-shell-codex-app-server--send-rpc-request)
+                 (lambda (&rest args) (push args calls))))
+        (agent-shell-codex-app-server-show-mcp-servers)
+        (should (equal (plist-get (car calls) :method) "mcpServerStatus/list"))
+        (should (equal (map-elt (plist-get (car calls) :params) 'threadId) "t1"))
+        (funcall (plist-get (car calls) :on-success)
+                 '((data . [((name . "alpha") (tools (lookup) (edit)) (httpUrl . "private"))])
+                   (nextCursor . "p2")))
+        (should-not reports)
+        (funcall (plist-get (car calls) :on-success) '((data . [((name . "beta"))])))
+        (should (string-match-p "edit, lookup" (car reports)))
+        (should (string-match-p "beta" (car reports)))
+        (should-not (string-match-p "private" (car reports)))
+        (agent-shell-codex-app-server-show-skills)
+        (should (equal (plist-get (car calls) :method) "skills/list"))
+        (should (equal (map-elt (plist-get (car calls) :params) 'cwds) ["/workspace"]))
+        (funcall (plist-get (car calls) :on-success)
+                 '((data . [((skills . [((name . "sample") (path . "/SKILL.md") (enabled . nil))]))])))
+        (should (string-match-p "sample (disabled)" (car reports)))
+        (agent-shell-codex-app-server-show-skills)
+        (map-put! client :thread-id "t2")
+        (funcall (plist-get (car calls) :on-success) '((data . [])))
+        (should (= (length reports) 2))))))
 
 (provide 'agent-shell-codex-app-server-tests)
 ;;; agent-shell-codex-app-server-tests.el ends here

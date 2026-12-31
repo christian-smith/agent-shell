@@ -6654,7 +6654,11 @@ BUFFER when given."
                                :sentinel #'ignore
                                :noquery t))
         (deadline (+ (float-time) agent-shell-markdown--document-preview-timeout)))
-    (process-send-eof process)
+    (condition-case err
+        (process-send-eof process)
+      (error (when (process-live-p process)
+               (delete-process process)
+               (signal (car err) (cdr err)))))
     (while (and (process-live-p process)
                 (< (float-time) deadline))
       ;; This runs mid-render, so an integer JUST-THIS-ONE keeps other

@@ -69,6 +69,8 @@ and :questions contains the server's question titles and options.")
   "Seconds to debounce streamed tool output updates.")
 
 (declare-function agent-shell--send-permission-response "agent-shell")
+(declare-function agent-shell--resolve-path "agent-shell")
+(declare-function agent-shell-cwd "agent-shell")
 (declare-function agent-shell--build-content-blocks "agent-shell")
 (declare-function agent-shell--active-input-accepted "agent-shell")
 (declare-function agent-shell--agent-exited "agent-shell")
@@ -278,6 +280,9 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :active-turn-id nil)
         (cons :current-model-id nil)
         (cons :available-models nil)
+        (cons :model-provider nil)
+        (cons :catalog-request nil)
+        (cons :catalog-dirty nil)
         (cons :reasoning-effort "medium")
         (cons :effort-before-persistent nil)
         (cons :daybreak nil)
@@ -286,6 +291,7 @@ APPROVAL-POLICY, SANDBOX-MODE, and CONNECTION-TYPE."
         (cons :latest-token-usage nil)
         (cons :turn-diff nil)
         (cons :proposed-plan nil)
+        (cons :review-text nil)
         (cons :thread-ended nil)
         (cons :codex-status nil)
         (cons :last-error-turn nil)
@@ -1319,6 +1325,8 @@ as a request for the current thread."
       (agent-shell-codex-app-server--set-state-value client :turn-diff nil)
       (agent-shell-codex-app-server--set-state-value client :proposed-plan nil))
     (map-put! client :thread-id thread-id)
+    (agent-shell-codex-app-server--set-state-value
+     client :model-provider (or (map-elt result 'modelProvider) (map-elt thread 'modelProvider)))
     (agent-shell-codex-app-server--set-state-value client :thread-ended nil)
     (agent-shell-codex-app-server--record-status client (map-elt thread 'status))
     (agent-shell-codex-app-server--set-state-value
@@ -2977,6 +2985,17 @@ return any incomplete trailing text unchanged and discard the buffer."
     (agent-shell-codex-app-server--handle-agent-message-text
      client item-id resolved)))
 
+(defun agent-shell-codex-app-server--repeated-review-p (client item)
+  "Return non-nil when ITEM repeats the review CLIENT just showed.
+Codex reports a finished review in its `exitedReviewMode' item, then
+records the same text as an unstreamed agent message."
+  (when-let* (((equal (map-elt item 'type) "agentMessage"))
+              (review (map-elt client :review-text))
+              (text (map-elt item 'text)))
+    (and (equal (string-trim text) (string-trim review))
+         (not (gethash (map-elt item 'id)
+                       (agent-shell-codex-app-server--state-table client :streamed-messages))))))
+
 (defun agent-shell-codex-app-server--complete-agent-message (client item)
   "Show ITEM's unstreamed text and structured questions once for CLIENT."
   (let* ((id (map-elt item 'id))
@@ -3419,6 +3438,9 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
                     (or (map-elt params 'toModel) "an unknown model")
                     (or (map-elt params 'reason) "unspecified reason"))
             params))))
+      ("model/list/changed"
+       (agent-shell-codex-app-server--catalog-changed
+        client (map-nested-elt notification '(params modelProvider))))
       ("thread/status/changed"
        (when (and (map-elt client :thread-id) (not (map-elt client :thread-ended)))
          (agent-shell-codex-app-server--record-status client (map-nested-elt notification '(params status)))))
@@ -3507,6 +3529,7 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
           (t
            (agent-shell-codex-app-server--set-state-value client :turn-diff nil)
            (agent-shell-codex-app-server--set-state-value client :proposed-plan nil)
+           (agent-shell-codex-app-server--set-state-value client :review-text nil)
            (map-put! client :active-turn-id turn-id)))))
       ("turn/diff/updated"
        (let ((diff (map-nested-elt notification '(params diff)))
@@ -3622,12 +3645,17 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
                                       (map-nested-elt client '(:pending-agent-message :item-id))))))
            (agent-shell-codex-app-server--flush-pending-agent-message client))
          (cond
+          ((agent-shell-codex-app-server--repeated-review-p client item)
+           (agent-shell-codex-app-server--set-state-value client :review-text nil))
           ((equal (map-elt item 'type) "agentMessage")
            (agent-shell-codex-app-server--complete-agent-message client item)
            (agent-shell-codex-app-server--flush-agent-message-citations
             client (map-elt item 'id))
            (agent-shell-codex-app-server--flush-pending-agent-message client))
           ((member (map-elt item 'type) '("enteredReviewMode" "exitedReviewMode"))
+           (agent-shell-codex-app-server--set-state-value
+            client :review-text (when (equal (map-elt item 'type) "exitedReviewMode")
+                                  (map-elt item 'review)))
            (agent-shell-codex-app-server--dispatch-agent-message
             client (map-elt item 'id) (map-elt item 'review)))
           ((equal (map-elt item 'type) "reasoning")
@@ -3942,48 +3970,99 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
         (alist-get :request-handlers client))
   on-request)
 
-(cl-defun agent-shell-codex-app-server--fetch-models-page (&key client
-                                                                cursor
-                                                                collected
-                                                                on-success
-                                                                on-failure)
-  "Fetch one `model/list' page for CLIENT.
-
-Reuse CURSOR, COLLECTED, ON-SUCCESS, and ON-FAILURE until all pages are loaded."
-  (agent-shell-codex-app-server--send-rpc-request
-   :client client
-   :method "model/list"
-   :params (if cursor
-               `((cursor . ,cursor))
-             (agent-shell-codex-app-server--json-empty-object))
-   :on-success (lambda (result)
-                 (let* ((page (append (or (map-elt result 'data) '()) nil))
-                        (all-models (append collected page))
-                        (next-cursor (map-elt result 'nextCursor)))
-                   (if next-cursor
-                       (agent-shell-codex-app-server--fetch-models-page
-                        :client client
-                        :cursor next-cursor
-                        :collected all-models
-                        :on-success on-success
-                        :on-failure on-failure)
-                     (map-put! client :available-models all-models)
-                     (when on-success
-                       (funcall on-success)))))
-   :on-failure (lambda (error raw)
-                 (if on-failure
-                     (funcall on-failure error raw)
-                   (agent-shell-codex-app-server--call-error-handlers
-                    client (agent-shell-codex-app-server--error-message-text error) raw)))))
+(cl-defun agent-shell-codex-app-server--collect-pages
+    (&key client method params buffer on-success on-failure)
+  "Collect METHOD's data pages for CLIENT with PARAMS in BUFFER.
+Call ON-SUCCESS with the complete list or ON-FAILURE with the error."
+  (let (rows cursors)
+    (cl-labels
+        ((page (cursor)
+           (agent-shell-codex-app-server--send-rpc-request
+            :client client :method method :buffer buffer
+            :params (or (if cursor (cons (cons 'cursor cursor) params) params)
+                        (agent-shell-codex-app-server--json-empty-object))
+            :on-failure on-failure
+            :on-success
+            (lambda (result)
+              (let ((next (map-elt result 'nextCursor)))
+                (seq-doseq (row (map-elt result 'data)) (push row rows))
+                (cond
+                 ((null next) (funcall on-success (nreverse rows)))
+                 ((or (not (stringp next)) (string-empty-p next) (member next cursors))
+                  (funcall on-failure (agent-shell-codex-app-server--make-error
+                                       (format "Invalid or repeated cursor from %s" method)) result))
+                 (t (push next cursors) (page next))))))))
+      (page nil))))
 
 (defun agent-shell-codex-app-server--fetch-models (client on-success &optional on-failure)
   "Refresh model metadata for CLIENT, then call ON-SUCCESS.
-Call ON-FAILURE when supplied if `model/list' fails."
-  (agent-shell-codex-app-server--fetch-models-page
-   :client client
-   :collected nil
-   :on-success on-success
-   :on-failure on-failure))
+Call ON-FAILURE if any page fails.  Publish only the latest complete list."
+  (let ((request (list (map-elt client :model-provider))))
+    (agent-shell-codex-app-server--set-state-value client :catalog-request request)
+    (agent-shell-codex-app-server--set-state-value client :catalog-dirty nil)
+    (cl-labels
+        ((finish (callback)
+           (when (eq request (map-elt client :catalog-request))
+             (map-put! client :catalog-request nil))
+           (funcall callback)
+           (when (and (map-elt client :catalog-dirty)
+                      (not (map-elt client :catalog-request)))
+             (agent-shell-codex-app-server--catalog-changed client nil))))
+      (condition-case err
+          (agent-shell-codex-app-server--collect-pages
+           :client client :method "model/list"
+           :params (when (car request) (list (cons 'modelProvider (car request))))
+           :on-success
+           (lambda (models)
+             (when (and (eq request (map-elt client :catalog-request))
+                        (equal (car request) (map-elt client :model-provider)))
+               (map-put! client :available-models models))
+             (finish (or on-success #'ignore)))
+           :on-failure
+           (lambda (error raw)
+             (finish (lambda ()
+                       (if on-failure
+                           (funcall on-failure error raw)
+                         (agent-shell-codex-app-server--call-error-handlers
+                          client (agent-shell-codex-app-server--error-message-text error) raw))))))
+        ((error quit)
+         (when (eq request (map-elt client :catalog-request))
+           (map-put! client :catalog-request nil))
+         (signal (car err) (cdr err)))))))
+
+(defun agent-shell-codex-app-server--catalog-changed (client provider)
+  "Refresh CLIENT after a catalog change for PROVIDER.
+Coalesce changes during pagination into one subsequent refresh."
+  (let ((thread (map-elt client :thread-id))
+        (current (map-elt client :model-provider)))
+    (when (and thread (or (not provider) (not current) (equal provider current))
+               (agent-shell-codex-app-server--thread-current-p client thread)
+               (not (agent-shell-codex-app-server--stopped-p client)))
+      (if (map-elt client :catalog-request)
+          (agent-shell-codex-app-server--set-state-value client :catalog-dirty t)
+        (agent-shell-codex-app-server--fetch-models
+         client (lambda ()
+                  (when (agent-shell-codex-app-server--thread-current-p client thread)
+                    (agent-shell-codex-app-server--refresh-settings client))))))))
+
+(defun agent-shell-codex-app-server--open-saved-thread (client result on-success on-failure)
+  "Finish opening CLIENT's saved thread from RESULT.
+Resolve the saved effort against its provider's catalog before calling
+ON-SUCCESS.  Report discovery errors through ON-FAILURE."
+  (when on-success
+    (let ((provider (or (map-elt result 'modelProvider)
+                        (map-nested-elt result '(thread modelProvider))))
+          (finish (lambda ()
+                    (funcall on-success
+                             (agent-shell-codex-app-server--session-response client result))
+                    (agent-shell-codex-app-server--ensure-session-title-slot client)
+                    (agent-shell-codex-app-server--restore-session-name client result)
+                    (agent-shell-codex-app-server--announce-commands client))))
+      ;; The preflight catalog belongs to the default or previous provider.
+      (if (or (not provider) (equal provider (map-elt client :model-provider)))
+          (funcall finish)
+        (agent-shell-codex-app-server--set-state-value client :model-provider provider)
+        (agent-shell-codex-app-server--fetch-models client finish on-failure)))))
 
 (defun agent-shell-codex-app-server--session-models (models)
   "Translate app-server MODELS into Agent Shell session models."
@@ -4558,6 +4637,7 @@ Only a single command is local.  Additional text is ordinary model input."
       ("/daybreak on" 'daybreak-on)
       ("/daybreak off" 'daybreak-off)
       ("/daybreak status" 'daybreak-status)
+      ("/review" 'review)
       ("/compact" 'compact)
       ("/thread-goal" 'manage)
       ("/persistent" 'toggle)
@@ -4574,7 +4654,8 @@ Only a single command is local.  Additional text is ordinary model input."
           (when (or (eq (map-elt client :daybreak) 'on)
                     (agent-shell-codex-app-server--daybreak-options client))
             '(((name . "daybreak") (description . "Toggle Daybreak for this Codex thread"))))
-          '(((name . "compact") (description . "Compact the current Codex thread"))
+          '(((name . "review") (description . "Review staged, unstaged and untracked changes"))
+            ((name . "compact") (description . "Compact the current Codex thread"))
             ((name . "thread-goal") (description . "Manage the saved goal and token budget")))))
         ;; Settings notifications arrive in whichever buffer is current.
         (state (when-let* ((shell (map-elt client :context-buffer))
@@ -4638,46 +4719,6 @@ Only a single command is local.  Additional text is ordinary model input."
     ,@(when-let* ((model-id (map-elt client :current-model-id)))
         (list (cons 'model model-id)))))
 
-(cl-defun agent-shell-codex-app-server--list-threads-page (&key client
-                                                                cwd
-                                                                buffer
-                                                                cursor
-                                                                collected
-                                                                on-success
-                                                                on-failure)
-  "Fetch one `thread/list' page for CLIENT in CWD.
-
-Use BUFFER, CURSOR, COLLECTED, ON-SUCCESS, and ON-FAILURE until all
-pages are loaded."
-  (agent-shell-codex-app-server--send-rpc-request
-   :client client
-   :method "thread/list"
-   :buffer buffer
-   :params (append `((cwd . ,cwd)
-                     (archived . ,(agent-shell-codex-app-server--json-bool nil))
-                     (sortKey . "updated_at")
-                     (limit . 25))
-                   (when cursor
-                     (list (cons 'cursor cursor))))
-   :on-success (lambda (result)
-                 (let* ((page (append (or (map-elt result 'data) '()) nil))
-                        (all-threads (append collected page))
-                        (next-cursor (map-elt result 'nextCursor)))
-                   (if next-cursor
-                       (agent-shell-codex-app-server--list-threads-page
-                        :client client
-                        :cwd cwd
-                        :buffer buffer
-                        :cursor next-cursor
-                        :collected all-threads
-                        :on-success on-success
-                        :on-failure on-failure)
-                     (when on-success
-                       (funcall on-success
-                                `((data . ,all-threads)
-                                  (nextCursor . nil)))))))
-   :on-failure on-failure))
-
 ;;;###autoload
 (cl-defun agent-shell-codex-app-server-send-request (&key client
                                                           request
@@ -4726,12 +4767,10 @@ pages are loaded."
                        :params nil)
                       (when on-success
                         (funcall on-success
-                                 '((sessionCapabilities . ((list . t)
-                                                           (resume . t)
-                                                           (fork . t)))
-                                   (agentCapabilities . ((promptCapabilities . ((image . t)
-                                                                                (audio . t)
-                                                                                (embeddedContext . nil)))))))))
+                                 '((protocolVersion . 1)
+                                   (agentCapabilities
+                                    (sessionCapabilities (list) (resume) (fork))
+                                    (promptCapabilities (image . t) (audio . t)))))))
         :on-failure on-failure))
       ("authenticate"
        (when on-success
@@ -4759,66 +4798,35 @@ pages are loaded."
            :on-failure on-failure))
         on-failure))
       ("session/list"
-       (agent-shell-codex-app-server--list-threads-page
-        :client client
-        :buffer buffer
-        :cwd (map-elt params 'cwd)
-        :collected nil
-        :on-success (lambda (result)
+       (agent-shell-codex-app-server--collect-pages
+        :client client :method "thread/list" :buffer buffer
+        :params `((cwd . ,(map-elt params 'cwd))
+                  (archived . ,(agent-shell-codex-app-server--json-bool nil))
+                  (sortKey . "updated_at") (limit . 25))
+        :on-success (lambda (threads)
                       (when on-success
                         (funcall on-success
                                  (agent-shell-codex-app-server--session-list-response
-                                  result))))
-        :on-failure on-failure))
-      ((or "session/resume" "session/load")
-       (agent-shell-codex-app-server--prepare-resume-buffer client)
+                                  (list (cons 'data threads))))))
+        :on-failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
+      ((or "session/resume" "session/load" "session/fork")
+       (unless (equal method "session/fork")
+         (agent-shell-codex-app-server--prepare-resume-buffer client))
        (agent-shell-codex-app-server--fetch-models
         client
         (lambda ()
           (agent-shell-codex-app-server--send-rpc-request
            :client client
-           :method "thread/resume"
+           :method (if (equal method "session/fork") "thread/fork" "thread/resume")
            :buffer buffer
            ;; Codex restores model history independently of response turns.
            :params (append (list (cons 'threadId (map-elt params 'sessionId))
                                  (cons 'excludeTurns t))
                            (agent-shell-codex-app-server--thread-params
-                            client
-                            (map-elt params 'cwd)))
+                            client (map-elt params 'cwd)))
            :on-success (lambda (result)
-                         (when on-success
-                           (funcall on-success
-                                    (agent-shell-codex-app-server--session-response
-                                     client result))
-                           (agent-shell-codex-app-server--ensure-session-title-slot
-                            client)
-                           (agent-shell-codex-app-server--restore-session-name client result)
-                           (agent-shell-codex-app-server--announce-commands client)))
-           :on-failure on-failure))
-        on-failure))
-      ("session/fork"
-       (agent-shell-codex-app-server--fetch-models
-        client
-        (lambda ()
-          (agent-shell-codex-app-server--send-rpc-request
-           :client client
-           :method "thread/fork"
-           :buffer buffer
-           :params (append
-                    (list (cons 'threadId (map-elt params 'sessionId))
-                          (cons 'excludeTurns t))
-                    (agent-shell-codex-app-server--thread-params
-                     client
-                     (map-elt params 'cwd)))
-           :on-success (lambda (result)
-                         (when on-success
-                           (funcall on-success
-                                    (agent-shell-codex-app-server--session-response
-                                     client result))
-                           (agent-shell-codex-app-server--ensure-session-title-slot
-                            client)
-                           (agent-shell-codex-app-server--restore-session-name client result)
-                           (agent-shell-codex-app-server--announce-commands client)))
+                         (agent-shell-codex-app-server--open-saved-thread
+                          client result on-success on-failure))
            :on-failure on-failure))
         on-failure))
       ("session/set_model"
@@ -4879,7 +4887,7 @@ pages are loaded."
        (funcall (or on-failure #'agent-shell-codex-app-server--settings-failed)
                 (agent-shell-codex-app-server--make-error (map-elt client :thread-ended)) nil))
       ((and "session/prompt" (guard (not (map-elt client :pending-prompt)))
-            (guard command))
+            (guard (and command (not (eq command 'review)))))
        (let ((failure (or on-failure #'agent-shell-codex-app-server--settings-failed)))
          (condition-case err
              (pcase command
@@ -4916,14 +4924,23 @@ pages are loaded."
              (agent-shell-codex-app-server--call-error-handlers
               client
               "A prompt is already in progress"))
-         (let ((model (map-elt client :current-model-id)) program input input-error)
+         (let ((model (map-elt client :current-model-id))
+               (thread (or (map-elt client :thread-id) (map-elt params 'sessionId)))
+               (review (eq command 'review))
+               program input input-error)
            (condition-case err
                (progn
                  (when (map-elt client :daybreak-pending)
                    (user-error "Wait for the Daybreak request to finish"))
-                 (setq program (agent-shell-codex-app-server--daybreak-program client (map-elt client :daybreak))
-                       input (agent-shell-codex-app-server--translate-prompt-blocks
-                              (map-elt params 'prompt))))
+                 (when (and review
+                            (or (agent-shell-codex-app-server--current-turn-id client)
+                                (agent-shell-codex-app-server--find-pending-request client "turn/start")
+                                (map-elt client :interrupt-next-turn)))
+                   (user-error "Wait for the previous Codex request to finish"))
+                 (unless review
+                   (setq program (agent-shell-codex-app-server--daybreak-program client (map-elt client :daybreak))
+                         input (agent-shell-codex-app-server--translate-prompt-blocks
+                                (map-elt params 'prompt)))))
              (error (setq input-error (error-message-string err))))
            (if input-error
                (if on-failure
@@ -4934,22 +4951,27 @@ pages are loaded."
              (agent-shell-codex-app-server--set-state-value client :last-ended-turn nil)
              (agent-shell-codex-app-server--send-rpc-request
               :client client
-              :method "turn/start"
+              :method (if review "review/start" "turn/start")
+              :pending-method "turn/start"
               :buffer buffer
-              :params `((threadId . ,(or (map-elt client :thread-id)
-                                         (map-elt params 'sessionId)))
-                        (input . ,input)
-                        ,@(when program (list (cons 'cyberAccessProgram program)))
-                        ,@(when model (list (cons 'model model)))
-                        ,@(when-let* ((effort (map-elt client :reasoning-effort)))
-                            (list (cons 'effort effort))))
+              :params (if review
+                          `((threadId . ,thread) (delivery . "inline")
+                            (target . ((type . "uncommittedChanges"))))
+                        `((threadId . ,thread)
+                          (input . ,input)
+                          ,@(when program (list (cons 'cyberAccessProgram program)))
+                          ,@(when model (list (cons 'model model)))
+                          ,@(when-let* ((effort (map-elt client :reasoning-effort)))
+                              (list (cons 'effort effort)))))
               :on-success (lambda (result)
                             (let ((turn-id (map-nested-elt result '(turn id))))
                               (cond
-                               ((not turn-id)
-                                (when on-failure
-                                  (funcall on-failure (agent-shell-codex-app-server--make-error
-                                                       "Codex omitted the turn ID") result)))
+                               ((or (not turn-id)
+                                    (and review (not (equal thread (map-elt result 'reviewThreadId)))))
+                                (funcall (or on-failure #'agent-shell-codex-app-server--settings-failed)
+                                         (agent-shell-codex-app-server--make-error
+                                          (if turn-id "Codex returned a different review thread"
+                                            "Codex omitted the turn ID")) result))
                                ((equal turn-id (car (map-elt client :early-completion)))
                                 (when on-success
                                   (funcall on-success (cdr (map-elt client :early-completion)))))
@@ -5251,32 +5273,77 @@ error, with no turn to complete.  Return non-nil if a prompt was failed."
   "List background terminals for the current Codex thread without stopping them."
   (interactive)
   (let* ((client (agent-shell-codex-app-server--running-client))
+         (thread (map-elt client :thread-id)))
+    (agent-shell-codex-app-server--collect-pages
+     :client client :buffer (current-buffer) :method "thread/backgroundTerminals/list"
+     :params `((threadId . ,thread))
+     :on-failure #'agent-shell-codex-app-server--settings-failed
+     :on-success
+     (lambda (terminals)
+       (when (agent-shell-codex-app-server--thread-current-p client thread)
+         (agent-shell-codex-app-server--display-report
+          client "background terminals"
+          (if terminals
+              (mapconcat (lambda (terminal)
+                           (format "%s  %s\n  %s" (map-elt terminal 'processId)
+                                   (or (map-elt terminal 'cwd) "")
+                                   (or (map-elt terminal 'command) "")))
+                         terminals "\n\n")
+            "No background terminals.")))))))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-show-mcp-servers ()
+  "Show the current Codex thread's MCP servers, authentication and tools."
+  (interactive)
+  (let* ((client (agent-shell-codex-app-server--running-client))
+         (thread (map-elt client :thread-id)))
+    (agent-shell-codex-app-server--collect-pages
+     :client client :buffer (current-buffer) :method "mcpServerStatus/list"
+     :params `((threadId . ,thread) (detail . "toolsAndAuthOnly"))
+     :on-failure #'agent-shell-codex-app-server--settings-failed
+     :on-success
+     (lambda (servers)
+       (when (agent-shell-codex-app-server--thread-current-p client thread)
+         (agent-shell-codex-app-server--display-report
+          client "MCP servers"
+          (if servers
+              (mapconcat
+               (lambda (server)
+                 (let ((names (mapcar (lambda (key) (format "%s" key))
+                                      (map-keys (map-elt server 'tools)))))
+                   (format "%s  (%s)\n  %s"
+                           (map-elt server 'name) (or (map-elt server 'authStatus) "unknown")
+                           (cond ((map-elt server 'toolsError) "Tool discovery failed")
+                                 (names (string-join (sort names #'string<) ", "))
+                                 (t "No tools")))))
+               servers "\n\n")
+            "No MCP servers.")))))))
+
+;;;###autoload
+(defun agent-shell-codex-app-server-show-skills ()
+  "Reload and show skills and their source paths for this Codex workspace."
+  (interactive)
+  (let* ((client (agent-shell-codex-app-server--running-client))
          (thread (map-elt client :thread-id))
-         (buffer (current-buffer))
-         rows cursors)
-    (cl-labels
-        ((page (cursor)
-           (agent-shell-codex-app-server--send-rpc-request
-            :client client :buffer buffer :method "thread/backgroundTerminals/list"
-            :params `((threadId . ,thread) ,@(when cursor (list (cons 'cursor cursor))))
-            :on-failure #'agent-shell-codex-app-server--settings-failed
-            :on-success
-            (lambda (result)
-              (when (agent-shell-codex-app-server--thread-current-p client thread)
-                (dolist (terminal (map-elt result 'data))
-                  (push (format "%s  %s\n  %s"
-                                (map-elt terminal 'processId)
-                                (or (map-elt terminal 'cwd) "")
-                                (or (map-elt terminal 'command) "")) rows))
-                (let ((next (map-elt result 'nextCursor)))
-                  (cond
-                   ((not next)
-                    (agent-shell-codex-app-server--display-report
-                     client "background terminals"
-                     (if rows (string-join (nreverse rows) "\n\n") "No background terminals.")))
-                   ((member next cursors) (message "Codex repeated a terminal list cursor"))
-                   (t (push next cursors) (page next)))))))))
-      (page nil))))
+         (cwd (agent-shell--resolve-path (agent-shell-cwd))))
+    (agent-shell-codex-app-server--send-rpc-request
+     :client client :buffer (current-buffer) :method "skills/list"
+     :params `((cwds . [,cwd]) (forceReload . t))
+     :on-failure #'agent-shell-codex-app-server--settings-failed
+     :on-success
+     (lambda (response)
+       (when (agent-shell-codex-app-server--thread-current-p client thread)
+         (let (rows)
+           (seq-doseq (entry (map-elt response 'data))
+             (seq-doseq (skill (map-elt entry 'skills))
+               (push (format "%s%s  %s\n  %s"
+                             (map-elt skill 'name) (if (map-elt skill 'enabled) "" " (disabled)")
+                             (map-elt skill 'path) (or (map-elt skill 'description) "")) rows))
+             (seq-doseq (problem (map-elt entry 'errors))
+               (push (format "Could not load %s: %s" (map-elt problem 'path)
+                             (map-elt problem 'message)) rows)))
+           (agent-shell-codex-app-server--display-report
+            client "skills" (if rows (string-join (nreverse rows) "\n\n") "No skills."))))))))
 
 ;;;###autoload
 (defun agent-shell-codex-app-server-show-account ()
@@ -5470,6 +5537,7 @@ For example:
                                                          ", "))
                                   ""))))))
       (map-put! replacement :current-model-id (map-elt old :current-model-id))
+      (map-put! replacement :model-provider (map-elt old :model-provider))
       (map-put! replacement :reasoning-effort (map-elt old :reasoning-effort))
       (map-put! replacement :effort-before-persistent (map-elt old :effort-before-persistent))
       (setq resume-with-replacement
@@ -5526,6 +5594,11 @@ For example:
                           replacement :daybreak
                           (or (agent-shell-codex-app-server--daybreak-choice (map-elt result 'thread))
                               (map-elt old :daybreak)))
+                         (when-let* ((provider (or (map-elt result 'modelProvider)
+                                                   (map-nested-elt result '(thread modelProvider))))
+                                     ((not (equal provider (map-elt replacement :model-provider)))))
+                           (map-put! replacement :model-provider provider)
+                           (agent-shell-codex-app-server--catalog-changed replacement provider))
                          (agent-shell-codex-app-server--announce-commands replacement)
                          (agent-shell-codex-app-server--restore-session-name replacement result)
                          (message "Codex reconnected using current credentials; conversation preserved")

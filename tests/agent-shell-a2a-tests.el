@@ -231,7 +231,8 @@
       (let ((status
              (call-process
               (expand-file-name invocation-name invocation-directory) nil t nil
-              "--batch" "-Q" "-L" (file-name-directory file) "--eval"
+              "--batch" "-Q" "-L" (file-name-directory file)
+              "-L" (file-name-directory (locate-library "shell-maker")) "--eval"
               (prin1-to-string
                `(progn
                   (setq native-comp-enable-subr-trampolines nil
@@ -387,7 +388,8 @@
       (let ((status
              (call-process
               (expand-file-name invocation-name invocation-directory) nil t nil
-              "--batch" "-Q" "-L" directory "--eval"
+              "--batch" "-Q" "-L" directory
+              "-L" (file-name-directory (locate-library "shell-maker")) "--eval"
               (prin1-to-string
                '(progn
                   (setq native-comp-enable-subr-trampolines nil

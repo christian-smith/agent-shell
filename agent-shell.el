@@ -1737,6 +1737,8 @@ through to `acp-make-client')."
         (cons :initialized nil)
         (cons :needs-authentication needs-authentication)
         (cons :authenticate-request-maker authenticate-request-maker)
+        (cons :auth-methods nil)
+        (cons :default-auth-method-id nil)
         (cons :authenticated nil)
         (cons :auth-status nil)
         (cons :set-model nil)
@@ -1769,6 +1771,11 @@ through to `acp-make-client')."
         (cons :supports-session-load nil)
         (cons :supports-session-resume nil)
         (cons :supports-session-fork nil)
+        (cons :supports-auth-status nil)
+        (cons :supports-session-options nil)
+        (cons :supports-session-close nil)
+        (cons :supports-session-delete nil)
+        (cons :supports-session-additional-directories nil)
         (cons :supports-session-set-title nil)
         (cons :supports-system-prompt nil)
         (cons :supports-steering nil)
@@ -3966,6 +3973,10 @@ See https://agentclientprotocol.com/rfds/session-compaction."
      ;; A compaction can start in one turn and end in another.
      :namespace-id "compaction"
      :block-id (or (map-elt update 'compactionId) "compaction")
+     ;; Without an identifier, only its start separates a compaction from
+     ;; the previous one.
+     :create-new (and (not (map-elt update 'compactionId))
+                      (equal (map-elt update 'status) "in_progress"))
      :label-left (propertize "Context compaction" 'font-lock-face 'agent-shell-section-heading)
      :label-right (propertize (string-replace "_" " " (if chunk "in_progress"
                                                         (or (map-elt update 'status) "")))
@@ -4734,6 +4745,35 @@ Clears STATE's `:expanded-activity-group'."
               :body (agent-shell--make-out-of-session-turn-notification-body state acp-notification)
               :append t
               :above-last-prompt t))))
+          ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "notice")
+           (let ((notice (map-nested-elt acp-notification '(params update))))
+             (agent-shell--update-fragment
+              :state state :block-id "notice" :create-new t
+              :label-left (propertize (format "%s: %s" (capitalize (or (map-elt notice 'severity) "info"))
+                                              (map-elt notice 'title))
+                                      'font-lock-face 'agent-shell-section-heading)
+              :body (or (map-elt notice 'description) "")
+              :expanded t :above-last-prompt (not (agent-shell--active-requests-p state))))
+           (map-put! state :last-entry-type "notice"))
+          ((member (map-nested-elt acp-notification '(params update sessionUpdate))
+                   '("plan_update" "plan_removed"))
+           (let* ((update (map-nested-elt acp-notification '(params update)))
+                  (plan (map-elt update 'plan))
+                  (id (if plan (map-elt plan 'planId) (map-elt update 'planId)))
+                  (namespace (concat "plan-" (or (map-nested-elt acp-notification '(params sessionId))
+                                                 (map-nested-elt state '(:session :id)) ""))))
+             (when (stringp id)
+               (if (equal (map-elt update 'sessionUpdate) "plan_removed")
+                   (agent-shell--delete-fragment :state state :namespace-id namespace :block-id id)
+                 (when-let* ((body (pcase (map-elt plan 'type)
+                                     ("items" (agent-shell--format-plan (map-elt plan 'entries)))
+                                     ("markdown" (map-elt plan 'content)))))
+                   (agent-shell--update-fragment
+                    :state state :namespace-id namespace :block-id id
+                    :label-left (propertize "Plan" 'font-lock-face 'agent-shell-section-heading)
+                    :body body :expanded t
+                    :above-last-prompt (not (agent-shell--active-requests-p state)))
+                   (map-put! state :last-entry-type "plan"))))))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "plan")
            (agent-shell--update-fragment
             :state state
@@ -9038,6 +9078,60 @@ through to `acp-send-request'."
           (agent-shell--watch-agent-exit :state state :client client))
       (unless sent (funcall release)))))
 
+(defun agent-shell--record-capabilities (state response)
+  "Replace STATE's session and prompt capabilities from initialize RESPONSE.
+ACP represents optional session operations as objects.  An empty object
+decodes as nil, so the presence of the key matters."
+  (let* ((agent (map-elt response 'agentCapabilities))
+         (session (map-elt agent 'sessionCapabilities))
+         (prompt (map-elt agent 'promptCapabilities)))
+    (agent-shell--put-state state :supports-auth-status
+                            (and (listp (map-elt agent 'auth))
+                                 (assq 'status (map-elt agent 'auth)) t))
+    (agent-shell--put-state state :auth-methods (map-elt response 'authMethods))
+    (agent-shell--put-state state :default-auth-method-id
+                            (map-nested-elt response '(_meta defaultAuthMethodId)))
+    (dolist (field '((list . :supports-session-list)
+                     (resume . :supports-session-resume)
+                     (fork . :supports-session-fork)
+                     (title . :supports-session-set-title)
+                     (options . :supports-session-options)
+                     (close . :supports-session-close)
+                     (delete . :supports-session-delete)
+                     (additionalDirectories . :supports-session-additional-directories)))
+      (agent-shell--put-state state (cdr field)
+                              (and (listp session) (assq (car field) session) t)))
+    (agent-shell--put-state state :supports-system-prompt
+                            (or (and (listp session) (assq 'systemPrompt session) t)
+                                (eq (map-nested-elt agent '(_meta antigravity systemPrompt append)) t)))
+    (agent-shell--put-state state :supports-session-load (eq (map-elt agent 'loadSession) t))
+    (agent-shell--put-state
+     state :prompt-capabilities
+     (when prompt
+       (list (cons :image (eq (map-elt prompt 'image) t))
+             (cons :audio (eq (map-elt prompt 'audio) t))
+             (cons :embedded-context (eq (map-elt prompt 'embeddedContext) t)))))))
+
+(defun agent-shell--initialize-request ()
+  "Build the ACP handshake, advertising the updates Agent Shell renders."
+  (let* ((request (acp-make-initialize-request
+                   :protocol-version 1
+                   :client-info `((name . "agent-shell")
+                                  (title . "Emacs Agent Shell")
+                                  (version . ,agent-shell--version))
+                   :read-text-file-capability agent-shell-text-file-capabilities
+                   :write-text-file-capability agent-shell-text-file-capabilities
+                   :elicitation-form-capability t))
+         (params (map-elt request :params))
+         (capabilities (map-elt params 'clientCapabilities))
+         (session (map-elt capabilities 'session)))
+    (setf (map-elt session 'notices) nil)
+    (setf (map-elt session 'compaction) nil)
+    (setf (map-elt capabilities 'session) session)
+    (setf (map-elt capabilities 'plan) nil)
+    (setf (map-elt params 'clientCapabilities) capabilities)
+    request))
+
 (cl-defun agent-shell--initiate-handshake (&key shell-buffer on-initiated)
   "Initiate ACP handshake with SHELL-BUFFER.
 
@@ -9053,52 +9147,12 @@ Must provide ON-INITIATED (lambda ())."
   (agent-shell--send-request
    :state agent-shell--state
    :client (map-elt agent-shell--state :client)
-   :request (acp-make-initialize-request
-             :protocol-version 1
-             :client-info `((name . "agent-shell")
-                            (title . "Emacs Agent Shell")
-                            (version . ,agent-shell--version))
-             :read-text-file-capability agent-shell-text-file-capabilities
-             :write-text-file-capability agent-shell-text-file-capabilities
-             :elicitation-form-capability t)
+   :request (agent-shell--initialize-request)
    :on-success (lambda (acp-response)
                  (with-current-buffer shell-buffer
-                   (let ((acp-session-capabilities (or (map-elt acp-response 'sessionCapabilities)
-                                                       (map-nested-elt acp-response '(agentCapabilities sessionCapabilities)))))
-                     (map-put! agent-shell--state :supports-session-list
-                               (and (listp acp-session-capabilities)
-                                    (assq 'list acp-session-capabilities)
-                                    t))
-                     (map-put! agent-shell--state :supports-session-resume
-                               (and (listp acp-session-capabilities)
-                                    (assq 'resume acp-session-capabilities)
-                                    t))
-                     (map-put! agent-shell--state :supports-session-fork
-                               (and (listp acp-session-capabilities)
-                                    (assq 'fork acp-session-capabilities)
-                                    t))
-                     (map-put! agent-shell--state :supports-session-set-title
-                               (and (listp acp-session-capabilities)
-                                    (assq 'title acp-session-capabilities)
-                                    t))
-                     (map-put! agent-shell--state :supports-system-prompt
-                               (or (and (listp acp-session-capabilities)
-                                        (assq 'systemPrompt acp-session-capabilities)
-                                        t)
-                                   ;; Antigravity takes it in `_meta' instead.
-                                   (and (map-nested-elt acp-response
-                                                        '(agentCapabilities _meta antigravity
-                                                                            systemPrompt append))
-                                        t))))
+                   (agent-shell--record-capabilities agent-shell--state acp-response)
                    (when-let* ((warning (agent-shell--ignored-system-prompt-warning)))
                      (message "%s" warning))
-                   ;; Save prompt capabilities from agent, converting to internal symbols
-                   (when-let* ((prompt-capabilities
-                                (map-nested-elt acp-response '(agentCapabilities promptCapabilities))))
-                     (map-put! agent-shell--state :prompt-capabilities
-                               (list (cons :image (map-elt prompt-capabilities 'image))
-                                     (cons :audio (map-elt prompt-capabilities 'audio))
-                                     (cons :embedded-context (map-elt prompt-capabilities 'embeddedContext)))))
                    ;; Save available modes from agent, converting to internal symbols
                    (when-let* ((modes (map-elt acp-response 'modes)))
                      (map-put! agent-shell--state :available-modes
@@ -9114,8 +9168,6 @@ Must provide ON-INITIATED (lambda ())."
                    (map-put! agent-shell--state :supports-steering
                              (eq (map-nested-elt acp-response '(_meta steering supported)) t))
                    (when-let* ((agent-capabilities (map-elt acp-response 'agentCapabilities)))
-                     (map-put! agent-shell--state :supports-session-load
-                               (eq (map-elt agent-capabilities 'loadSession) t))
                      (agent-shell--update-bootstrapping-fragment
                       :state agent-shell--state
                       :block-id "agent_capabilities"
@@ -9144,20 +9196,26 @@ Must provide ON-AUTHENTICATED (lambda ())."
      :block-id "starting"
      :body "\n\nAuthenticating..."
      :append t))
-  (if (map-elt (agent-shell--state) :authenticate-request-maker)
-      (agent-shell--send-request
-       :state (agent-shell--state)
-       :client (map-elt (agent-shell--state) :client)
-       :request (funcall (map-elt agent-shell--state :authenticate-request-maker))
-       :on-success (lambda (_acp-response)
-                     ;; TODO: More to be handled?
-                     (with-current-buffer shell-buffer
-                       (agent-shell--emit-event :event 'init-authenticate))
-                     (funcall on-authenticated))
-       :on-failure (agent-shell--make-bootstrap-failure-handler
-                    :state (agent-shell--state)
-                    :shell-buffer shell-buffer
-                    :failure "Couldn't authenticate"))
+  (if-let* ((maker (map-elt (agent-shell--state) :authenticate-request-maker)))
+      (let* ((failure (agent-shell--make-bootstrap-failure-handler
+                       :state (agent-shell--state) :shell-buffer shell-buffer
+                       :failure "Couldn't authenticate"))
+             (request (condition-case err
+                          (or (with-current-buffer shell-buffer (funcall maker))
+                              (user-error "Agent supplied no authentication request"))
+                        ((error quit)
+                         (funcall failure (list (cons 'message (error-message-string err))) nil)
+                         nil))))
+        (when request
+          (agent-shell--send-request
+           :state (agent-shell--state)
+           :client (map-elt (agent-shell--state) :client)
+           :request request
+           :on-success (lambda (_acp-response)
+                         (with-current-buffer shell-buffer
+                           (agent-shell--emit-event :event 'init-authenticate)
+                           (funcall on-authenticated)))
+           :on-failure failure)))
     (agent-shell--update-fragment
      :state (agent-shell--state)
      :block-id "bootstrap-misconfigured"
@@ -10080,7 +10138,7 @@ first, newest notification within first):
         (push nil prompt-turns)
         (setq in-agent-response nil)))
      ((member update-type '("agent_message_chunk" "agent_thought_chunk"
-                            "tool_call" "tool_call_update" "plan"))
+                            "tool_call" "tool_call_update" "plan" "plan_update"))
       (setq in-agent-response t)))
     (push acp-notification (car prompt-turns))
     (map-put! pending :prompt-turns prompt-turns)
@@ -10916,8 +10974,18 @@ Returns list of alists with :start, :end, and :path for each mention."
 
         ;; Try to embed or link file
         (condition-case nil
-            (let ((file (and (file-readable-p expanded-path)
-                             (agent-shell--read-file-content :file-path expanded-path))))
+            (let* ((file (and (file-regular-p expanded-path)
+                              (file-readable-p expanded-path)
+                              (agent-shell--read-file-content :file-path expanded-path :shallow t)))
+                   (mime (map-elt file :mime-type))
+                   (native (and mime
+                                (or (and supports-image (string-prefix-p "image/" mime))
+                                    (and supports-audio (string-prefix-p "audio/" mime)))))
+                   (embed (and agent-shell-text-file-capabilities supports-embedded-context
+                               (map-elt file :size)
+                               (< (map-elt file :size) agent-shell-embed-file-size-limit))))
+              (when (or native embed)
+                (setq file (agent-shell--read-file-content :file-path expanded-path)))
               (cond
                ;; File not readable - keep mention as text
                ((not file)
@@ -10925,9 +10993,7 @@ Returns list of alists with :start, :end, and :path for each mention."
                         (text . ,(substring-no-properties prompt start end)))
                       content-blocks))
                ;; Use native media blocks only for negotiated modalities.
-               ((and (map-elt file :base64-p)
-                     (or (and supports-image (string-prefix-p "image/" (map-elt file :mime-type)))
-                         (and supports-audio (string-prefix-p "audio/" (map-elt file :mime-type)))))
+               ((and native (map-elt file :base64-p))
                 (push `((type . ,(car (split-string (map-elt file :mime-type) "/")))
                         (data . ,(map-elt file :content))
                         (mimeType . ,(map-elt file :mime-type))
@@ -10935,8 +11001,7 @@ Returns list of alists with :start, :end, and :path for each mention."
                       content-blocks))
                ;; Small enough, text file capabilities granted and embeddedContext supported
                ;; Use ContentBlock::Resource
-               ((and agent-shell-text-file-capabilities supports-embedded-context (map-elt file :size)
-                     (< (map-elt file :size) agent-shell-embed-file-size-limit))
+               ((and embed (< (map-elt file :size) agent-shell-embed-file-size-limit))
                 (push `((type . "resource")
                         (resource . ((uri . ,(concat "file://" resolved-path))
                                      (,(if (map-elt file :base64-p) 'blob 'text) . ,(map-elt file :content))
@@ -10981,6 +11046,15 @@ Returns an alist with:
   (let* ((ext (downcase (or (file-name-extension file-path) "")))
          (file-size (file-attribute-size (file-attributes file-path)))
          (mime-type (or (agent-shell--image-type-to-mime file-path)
+                        (pcase ext
+                          ("mp3" "audio/mpeg")
+                          ("m4a" "audio/mp4")
+                          ("wav" "audio/wav")
+                          ("ogg" "audio/ogg")
+                          ("mp4" "video/mp4")
+                          ("webm" "video/webm")
+                          ("mov" "video/quicktime")
+                          ("pdf" "application/pdf"))
                         (mailcap-extension-to-mime ext)))
          (content-fields
           (unless shallow
@@ -10988,8 +11062,13 @@ Returns an alist with:
                                   (set-buffer-multibyte nil)
                                   (insert-file-contents-literally file-path)
                                   (buffer-string)))
-                   ;; Same heuristic that git uses
-                   (is-binary (string-search "\0" raw-content))
+                   (is-binary (or (string-search "\0" raw-content)
+                                  (and mime-type
+                                       (or (string-prefix-p "audio/" mime-type)
+                                           (string-prefix-p "video/" mime-type)
+                                           (equal mime-type "application/pdf")
+                                           (and (string-prefix-p "image/" mime-type)
+                                                (not (equal mime-type "image/svg+xml")))))))
                    (content (if is-binary
                                 (base64-encode-string raw-content t)
                               (decode-coding-string raw-content 'undecided t))))
@@ -11394,9 +11473,7 @@ For example, a broken image renderer must not prevent the next prompt."
                    (agent-shell-status-display--prepare-completion)
                    ;; Before the turn-end footer scans the fragment bodies.
                    (agent-shell--render-turn-end #'agent-shell--flush-stream-render (agent-shell--state))
-                   (agent-shell--separate-transcript-after-agent-message
-                    :last-entry-type (map-elt (agent-shell--state) :last-entry-type)
-                    :file-path agent-shell--transcript-file)
+                   (agent-shell--separate-transcript-after-agent-message)
                    ;; Work continuing past the turn starts a run of its own.
                    (map-put! (agent-shell--state) :last-entry-type nil)
                    ;; Tool call details are no longer needed after
@@ -11485,9 +11562,7 @@ Continue?" (agent-shell--prompt-queue-summary)))
                    ;; agent_message_chunk, leaving the transcript body
                    ;; without a trailing newline.  Separate it so the
                    ;; next section header lands on its own line.
-                   (agent-shell--separate-transcript-after-agent-message
-                    :last-entry-type (map-elt agent-shell--state :last-entry-type)
-                    :file-path agent-shell--transcript-file)
+                   (agent-shell--separate-transcript-after-agent-message)
                    (map-put! agent-shell--state :last-entry-type nil)
                    ;; The turn is over, so tidy up its tool calls and
                    ;; forms just as a successful turn does.
@@ -13824,6 +13899,59 @@ with ON-SUCCESS function."
                      (when on-success
                        (funcall on-success)))))))
 
+(defun agent-shell--inspect-session (capability method params format-result)
+  "Query METHOD with PARAMS when CAPABILITY is present.
+Show FORMAT-RESULT's text only while the same client owns the session."
+  (let* ((state (agent-shell--state))
+         (client (map-elt state :client))
+         (session (map-nested-elt state '(:session :id)))
+         (buffer (current-buffer)))
+    (unless (and client session (map-elt state capability))
+      (user-error "This session does not advertise %s" method))
+    (acp-send-request
+     :client client :buffer buffer :request (list (cons :method method) (cons :params params))
+     :on-success
+     (lambda (response)
+       (when (and (buffer-live-p buffer)
+                  (eq state (buffer-local-value 'agent-shell--state buffer))
+                  (eq client (map-elt state :client))
+                  (equal session (map-nested-elt state '(:session :id))))
+         (with-current-buffer buffer
+           (let ((text (funcall format-result response)))
+             (with-help-window (format "*%s: %s*" method (buffer-name buffer))
+               (princ text))))))
+     :on-failure (lambda (err &rest _) (message "%s failed: %s" method (map-elt err 'message))))))
+
+;;;###autoload
+(defun agent-shell-show-auth-status ()
+  "Query the current agent's authentication state without changing it."
+  (interactive)
+  (agent-shell--inspect-session
+   :supports-auth-status "auth/status" (make-hash-table)
+   (lambda (response)
+     (agent-shell--format-auth-status (agent-shell--make-auth-status response)))))
+
+;;;###autoload
+(defun agent-shell-show-session-options ()
+  "Show the current session's advertised configuration without changing it."
+  (interactive)
+  (agent-shell--inspect-session
+   :supports-session-options "session/options"
+   `((cwd . ,(agent-shell--resolve-path (agent-shell-cwd)))
+     (sessionId . ,(map-nested-elt (agent-shell--state) '(:session :id))))
+   (lambda (response)
+     (let ((options (agent-shell--normalize-config-options (map-elt response 'configOptions)))
+           (modes (map-nested-elt response '(modes availableModes))))
+       (cond
+        (options (agent-shell--format-available-config-options options))
+        ((seq-empty-p modes) "No session options.")
+        (t (agent-shell--format-available-modes
+            (mapcar (lambda (mode)
+                      (list (cons :id (map-elt mode 'id))
+                            (cons :name (map-elt mode 'name))
+                            (cons :description (map-elt mode 'description))))
+                    modes))))))))
+
 (defun agent-shell--make-auth-status (acp-auth-status)
   "Return ACP-AUTH-STATUS as an alist of :state and :accounts.
 
@@ -14263,18 +14391,13 @@ unless the previous write was a chunk of the same message."
          (message "Transcript write failed; will retry: %s"
                   (error-message-string err)))))))
 
-(cl-defun agent-shell--separate-transcript-after-agent-message (&key last-entry-type file-path)
-  "Append a blank-line separator to the transcript at FILE-PATH.
-
-Write the separator only when LAST-ENTRY-TYPE is
-\"agent_message_chunk\", i.e. the turn ended while streaming an
-agent message.  An agent message chunk may end without a trailing
-newline (for example when interrupted), and without this separator
-the next transcript section header lands on the same line as the
-message body.  Call this at turn end on both the success and
-failure paths."
-  (when (equal last-entry-type "agent_message_chunk")
-    (agent-shell--append-transcript :text "\n\n" :file-path file-path)))
+(defun agent-shell--separate-transcript-after-agent-message ()
+  "End a streamed message with a blank line before the next heading.
+Check the last successful transcript write, since a notice or plan can
+change the last displayed entry without writing to the transcript."
+  (when (and agent-shell--transcript-file
+             (equal (car agent-shell--transcript-agent-message) agent-shell--transcript-file))
+    (agent-shell--append-transcript :text "\n\n" :file-path agent-shell--transcript-file)))
 
 (defun agent-shell--extract-tool-parameters (raw-input)
   "Extract and format tool parameters from RAW-INPUT.

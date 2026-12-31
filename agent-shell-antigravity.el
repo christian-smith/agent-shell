@@ -341,7 +341,7 @@ Method resolution follows `agent-shell-antigravity-authentication'."
 Antigravity appends `_meta.antigravity.systemPrompt.append' to its own
 system prompt rather than taking the standard `systemPrompt' param."
   (let ((params (map-elt request :params)))
-    (if-let* (((member (map-elt request :method) '("session/new" "session/load" "session/resume")))
+    (if-let* (((member (map-elt request :method) '("session/new" "session/load" "session/resume" "session/fork")))
               (system-prompt (map-elt params 'systemPrompt))
               (text (mapconcat (lambda (block) (or (map-elt block 'text) ""))
                                (map-elt system-prompt 'content) "\n\n")))
@@ -352,7 +352,8 @@ system prompt rather than taking the standard `systemPrompt' param."
                                   '_meta
                                   (map-insert (copy-alist meta) 'antigravity
                                               (map-insert (copy-alist antigravity) 'systemPrompt
-                                                          `((append . ,text)))))))
+                                                          (map-insert (copy-alist (map-elt antigravity 'systemPrompt))
+                                                                      'append text))))))
       request)))
 
 (cl-defun agent-shell-antigravity-make-client (&key buffer)

@@ -72,6 +72,7 @@ Matches the Agent SDK's `MINIMUM_CLAUDE_CODE_VERSION'.")
 (defconst agent-shell-anthropic-cli--permission-modes
   '(("default" . "Ask before using tools that need permission")
     ("acceptEdits" . "Accept file edits without asking")
+    ("auto" . "Let Claude classify tool permissions automatically")
     ("plan" . "Plan without making changes")
     ("dontAsk" . "Deny anything that would ask for permission")
     ("bypassPermissions" . "Run tools without asking"))
@@ -171,6 +172,7 @@ in.  The process starts when a session is created or resumed."
         (cons :session-state nil)
         (cons :owed-idles 0)
         (cons :streamed-messages nil)
+        (cons :session-reset nil)
         (cons :turn-text nil)
         (cons :rate-limits (make-hash-table :test #'equal))
         (cons :blocked-limits (make-hash-table :test #'equal))
@@ -311,6 +313,7 @@ on the shell's buffer-local state."
   (agent-shell-anthropic-cli--ensure-slot client :session-state nil)
   (agent-shell-anthropic-cli--ensure-slot client :owed-idles 0)
   (agent-shell-anthropic-cli--ensure-slot client :streamed-messages nil)
+  (agent-shell-anthropic-cli--ensure-slot client :session-reset nil)
   (agent-shell-anthropic-cli--ensure-slot client :turn-text nil)
   client)
 
@@ -534,8 +537,9 @@ Call ON-ANSWER with the text of the answer or ON-FAILURE with a reason."
 (defun agent-shell-anthropic-cli--reset-conversation (client)
   "Start a fresh conversation in CLIENT's running process.
 Keep the prompt callbacks and previous scrollback intact.  Claude Code
-names the new session in its next `init' message."
+names the new session in its next `init' or `result' message."
   (agent-shell-anthropic-cli--upgrade client)
+  (map-put! client :session-reset t)
   (dolist (key '(:pending-name :context-used :message-id :streamed-messages :turn-text
                                ;; A restart must not fork the discarded conversation again.
                                :fork-source))
@@ -563,6 +567,7 @@ or forking with the old ID would bring back the old conversation."
                (not (equal session-id previous)))
       (map-put! client :session-id session-id)
       (agent-shell-anthropic-cli--upgrade client)
+      (map-put! client :session-reset nil)
       (clrhash (map-elt client :rate-limits))
       (clrhash (map-elt client :blocked-limits))
       (clrhash (map-elt client :permission-denials))
@@ -575,8 +580,13 @@ or forking with the old ID would bring back the old conversation."
                   ((equal (map-elt session :id) previous)))
         (map-put! session :id session-id)))))
 
+(defun agent-shell-anthropic-cli--canonical-mode (mode)
+  "Return SDK permission MODE, translating Claude Code's manual alias."
+  (if (equal mode "manual") "default" mode))
+
 (defun agent-shell-anthropic-cli--set-mode (client mode)
   "Record CLIENT's permission MODE and tell the shell when it changed."
+  (setq mode (agent-shell-anthropic-cli--canonical-mode mode))
   (when (and (stringp mode) (not (equal mode (map-elt client :current-mode-id))))
     (map-put! client :current-mode-id mode)
     (agent-shell-anthropic-cli--dispatch-update
@@ -764,7 +774,9 @@ that the safety check gave no verdict rather than judging it unsafe."
          (agent-shell-anthropic-cli--model-changed client model))
        (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode))))
     ("status"
-     (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode)))
+     (when (and (agent-shell-anthropic-cli--session-message-p client message)
+                (not (map-elt message 'parent_tool_use_id)))
+       (agent-shell-anthropic-cli--set-mode client (map-elt message 'permissionMode))))
     ("session_title_changed"
      (let ((title (map-elt message 'title))
            (session (map-elt client :session-id)))
@@ -962,9 +974,10 @@ assistant message and a replayed user message; each is shown once."
 
 (defun agent-shell-anthropic-cli--drop-output-p (client message)
   "Return non-nil when CLIENT should not render MESSAGE.
-Subagent output carries a parent tool use, and output of a cancelled
-turn arrives until that turn's result."
-  (or (map-elt message 'parent_tool_use_id)
+Ignore other sessions and subagents, and drain cancelled turns until
+their result arrives."
+  (or (not (agent-shell-anthropic-cli--session-message-p client message))
+      (map-elt message 'parent_tool_use_id)
       (map-elt client :draining-cancelled)))
 
 (defun agent-shell-anthropic-cli--handle-stream-event (client message)
@@ -975,17 +988,23 @@ turn arrives until that turn's result."
         ("message_start"
          (map-put! client :message-id (map-nested-elt event '(message id))))
         ("content_block_delta"
-         (let ((delta (map-elt event 'delta)))
-           (pcase (map-elt delta 'type)
-             ("text_delta"
-              (agent-shell-anthropic-cli--note-text client (map-elt client :message-id))
-              (agent-shell-anthropic-cli--dispatch-update
-               client (agent-shell-anthropic-cli--text-update
-                       "agent_message_chunk" (map-elt delta 'text) (map-elt client :message-id))))
-             ("thinking_delta"
-              (agent-shell-anthropic-cli--dispatch-update
-               client (agent-shell-anthropic-cli--text-update
-                       "agent_thought_chunk" (map-elt delta 'thinking)))))))))))
+         (let* ((delta (map-elt event 'delta))
+                (type (map-elt delta 'type))
+                (text (pcase type
+                        ("text_delta" (map-elt delta 'text))
+                        ("thinking_delta" (map-elt delta 'thinking)))))
+           (when (and (stringp text) (not (string-empty-p text)))
+             (if (equal type "text_delta")
+                 (progn
+                   (agent-shell-anthropic-cli--note-text client (map-elt client :message-id))
+                   (agent-shell-anthropic-cli--dispatch-update
+                    client (agent-shell-anthropic-cli--text-update
+                            "agent_message_chunk" text (map-elt client :message-id))))
+               (let ((key (cons 'thinking (map-elt client :message-id))))
+                 (unless (member key (map-elt client :streamed-messages))
+                   (push key (alist-get :streamed-messages client))))
+               (agent-shell-anthropic-cli--dispatch-update
+                client (agent-shell-anthropic-cli--text-update "agent_thought_chunk" text))))))))))
 
 (defun agent-shell-anthropic-cli--note-text (client message-id)
   "Record that CLIENT showed text of MESSAGE-ID in the current turn.
@@ -1107,17 +1126,21 @@ For example, a Read of /tmp/a.el is titled \"Read /tmp/a.el\"."
                                                          (map-elt block 'content)))))))))))))
     (remhash id (map-elt client :hidden-tool-uses))))
 
-(defun agent-shell-anthropic-cli--context-tokens (usage)
-  "Return the context window tokens an API call with USAGE occupied."
+(defun agent-shell-anthropic-cli--input-tokens (usage)
+  "Return ACP input tokens from Claude USAGE, including cached input."
   (+ (or (map-elt usage 'input_tokens) 0)
      (or (map-elt usage 'cache_creation_input_tokens) 0)
-     (or (map-elt usage 'cache_read_input_tokens) 0)
+     (or (map-elt usage 'cache_read_input_tokens) 0)))
+
+(defun agent-shell-anthropic-cli--context-tokens (usage)
+  "Return the context window tokens an API call with USAGE occupied."
+  (+ (agent-shell-anthropic-cli--input-tokens usage)
      (or (map-elt usage 'output_tokens) 0)))
 
 (defun agent-shell-anthropic-cli--handle-assistant (client message)
   "Render CLIENT's tool calls from assistant MESSAGE.
 Text and thinking were already rendered from stream events."
-  (unless (map-elt message 'parent_tool_use_id)
+  (unless (agent-shell-anthropic-cli--drop-output-p client message)
     (when-let* ((usage (map-nested-elt message '(message usage))))
       (map-put! client :context-used (agent-shell-anthropic-cli--context-tokens usage))))
   (unless (agent-shell-anthropic-cli--drop-output-p client message)
@@ -1129,6 +1152,15 @@ Text and thinking were already rendered from stream events."
       (dolist (block (map-nested-elt message '(message content)))
         (pcase (map-elt block 'type)
           ("tool_use" (agent-shell-anthropic-cli--render-tool-use client block (map-elt message 'uuid)))
+          ("thinking"
+           (when-let* ((text (map-elt block 'thinking))
+                       ((stringp text)) ((not (string-empty-p text)))
+                       ((not (member (cons 'thinking id) (map-elt client :streamed-messages))))
+                       (key (list 'thinking id text))
+                       ((not (member key (map-elt client :streamed-messages)))))
+             (push key (alist-get :streamed-messages client))
+             (agent-shell-anthropic-cli--dispatch-update
+              client (agent-shell-anthropic-cli--text-update "agent_thought_chunk" text))))
           ("text"
            (cond
             ;; Synthetic messages (local command output) are not streamed.
@@ -1171,10 +1203,12 @@ Text and thinking were already rendered from stream events."
   "Return an ACP prompt response with STOP-REASON and RESULT's usage."
   (let ((usage (map-elt result 'usage)))
     `((stopReason . ,stop-reason)
-      (usage . ((inputTokens . ,(map-elt usage 'input_tokens))
+      (usage . ((inputTokens . ,(agent-shell-anthropic-cli--input-tokens usage))
                 (outputTokens . ,(map-elt usage 'output_tokens))
                 (cachedReadTokens . ,(map-elt usage 'cache_read_input_tokens))
                 (cachedWriteTokens . ,(map-elt usage 'cache_creation_input_tokens))
+                ,@(when-let* ((thought (map-nested-elt usage '(output_tokens_details thinking_tokens))))
+                    `((thoughtTokens . ,thought)))
                 (totalTokens . ,(agent-shell-anthropic-cli--context-tokens usage)))))))
 
 (defun agent-shell-anthropic-cli--report-usage (client result)
@@ -1222,6 +1256,8 @@ Mirrors the Claude ACP adapter's `resultEnd'."
     (unless message
       (setq message (format "Claude Code turn failed: %s" subtype)))
     (cond
+     ((member (map-elt result 'terminal_reason) '("aborted_streaming" "aborted_tools"))
+      '(stop "cancelled"))
      ((equal (map-elt result 'stop_reason) "refusal") '(stop "refusal"))
      ((member subtype '("success" "error_during_execution"))
       (cond (max-tokens '(stop "max_tokens"))
@@ -1236,23 +1272,28 @@ A steer at priority now aborts the running cycle, whose result names only
 the earlier message, so the turn waits for the result naming the steer.
 Older Claude Code without message names settles on the first result."
   (agent-shell-anthropic-cli--upgrade client)
-  (agent-shell-anthropic-cli--report-usage client result)
-  (when (agent-shell-anthropic-cli--session-message-p client result)
+  ;; After a reset, the result can be the first message naming the new session.
+  (when (and (map-elt client :session-reset)
+             (not (map-elt result 'parent_tool_use_id)))
+    (agent-shell-anthropic-cli--adopt-session client (map-elt result 'session_id)))
+  (when (and (agent-shell-anthropic-cli--session-message-p client result)
+             (not (map-elt result 'parent_tool_use_id)))
+    (agent-shell-anthropic-cli--report-usage client result)
     (dolist (denial (map-elt result 'permission_denials))
-      (agent-shell-anthropic-cli--permission-denied client denial)))
-  (agent-shell-anthropic-cli--persist-pending-name client)
-  ;; Claude Code reports idle after each result, possibly much later.
-  (map-put! client :owed-idles (1+ (map-elt client :owed-idles)))
-  (let ((named (or (map-elt result 'user_message_uuids)
-                   (when-let* ((uuid (map-elt result 'user_message_uuid)))
-                     (list uuid))))
-        (draining (map-elt client :draining-cancelled)))
-    ;; A cancelled generation ends at its own result.  An unnamed result
-    ;; is its result too; a result naming newer messages shows it ended.
-    (when draining
-      (map-put! client :draining-cancelled nil))
-    (unless (and draining (or (null named) (seq-intersection named draining)))
-      (agent-shell-anthropic-cli--answer-result client result named))))
+      (agent-shell-anthropic-cli--permission-denied client denial))
+    (agent-shell-anthropic-cli--persist-pending-name client)
+    ;; Claude Code reports idle after each result, possibly much later.
+    (map-put! client :owed-idles (1+ (map-elt client :owed-idles)))
+    (let ((named (or (map-elt result 'user_message_uuids)
+                     (when-let* ((uuid (map-elt result 'user_message_uuid)))
+                       (list uuid))))
+          (draining (map-elt client :draining-cancelled)))
+      ;; A cancelled generation ends at its own result.  An unnamed result
+      ;; is its result too; a result naming newer messages shows it ended.
+      (when draining
+        (map-put! client :draining-cancelled nil))
+      (unless (and draining (or (null named) (seq-intersection named draining)))
+        (agent-shell-anthropic-cli--answer-result client result named)))))
 
 (defun agent-shell-anthropic-cli--answer-result (client result named)
   "Settle CLIENT's pending prompt if RESULT, naming messages NAMED, ends it."
@@ -1414,10 +1455,8 @@ Call ON-SUCCESS with no arguments or ON-FAILURE with an error."
               :on-failure (lambda (&rest args) (apply (warn "model") args) (done))))
            (when mode
              (cl-incf remaining)
-             (agent-shell-anthropic-cli--control
-              client `((subtype . "set_permission_mode") (mode . ,mode))
-              :on-success (lambda (_) (map-put! client :current-mode-id mode) (done))
-              :on-failure #'fail))
+             (agent-shell-anthropic-cli--change-mode
+              client mode (lambda (_) (done)) #'fail))
            (when effort
              (cl-incf remaining)
              (agent-shell-anthropic-cli--set-effort
@@ -1441,6 +1480,30 @@ the restart for the next prompt sends it.  ON-FAILURE gets errors."
     (funcall on-success nil))
    (t
     (funcall on-failure (agent-shell-anthropic-cli--make-error "Claude Code is not running") nil))))
+
+(defun agent-shell-anthropic-cli--change-mode (client mode on-success on-failure)
+  "Request permission MODE for CLIENT and check its accepted mode.
+Call ON-SUCCESS after acknowledgement, or ON-FAILURE if Claude Code
+kept another mode.  For example, a request for auto can return default
+when automatic permissions are unavailable."
+  (let ((accept (lambda (response)
+                  (let ((actual (or (map-elt response 'mode) mode)))
+                    (agent-shell-anthropic-cli--set-mode client actual)
+                    (if (equal (map-elt client :current-mode-id)
+                               (agent-shell-anthropic-cli--canonical-mode mode))
+                        (funcall on-success response)
+                      (funcall on-failure
+                               (agent-shell-anthropic-cli--make-error
+                                (format "Claude Code kept permission mode %s instead of %s"
+                                        (map-elt client :current-mode-id) mode))
+                               response))))))
+    (if (agent-shell-anthropic-cli--started-p client)
+        (agent-shell-anthropic-cli--control
+         client `((subtype . "set_permission_mode") (mode . ,mode))
+         :on-success accept :on-failure on-failure)
+      (agent-shell-anthropic-cli--set-or-defer
+       client `((subtype . "set_permission_mode") (mode . ,mode))
+       #'ignore accept on-failure))))
 
 (defun agent-shell-anthropic-cli-interrupt (client)
   "Interrupt CLIENT's running turn and resolve its prompt as cancelled.
@@ -2433,12 +2496,23 @@ Call ON-SUCCESS with the updated config options or ON-FAILURE with an error."
                      servers)))))))
 
 (defun agent-shell-anthropic-cli--launch-args (params)
-  "Return Claude Code arguments for the MCP servers and system prompt in PARAMS."
+  "Return Claude Code launch arguments from session PARAMS.
+Translate MCP servers, additional directories and append system prompts."
+  (when-let* ((prompt (map-elt params 'systemPrompt)))
+    (unless (equal (map-elt prompt 'mode) "append")
+      (error "Unsupported Claude Code system prompt mode: %s" (map-elt prompt 'mode)))
+    (unless (seq-every-p (lambda (block)
+                          (and (equal (map-elt block 'type) "text")
+                               (stringp (map-elt block 'text))))
+                        (map-elt prompt 'content))
+      (error "Claude Code system prompts require text content blocks")))
   (let ((mcp (agent-shell-anthropic-cli--mcp-config (map-elt params 'mcpServers)))
         (prompt (string-join (delq nil (mapcar (lambda (block) (map-elt block 'text))
                                                (map-nested-elt params '(systemPrompt content))))
                              "\n\n")))
-    (append (when mcp (list "--mcp-config" mcp))
+    (append (seq-mapcat (lambda (directory) (list "--add-dir" directory))
+                       (map-elt params 'additionalDirectories))
+            (when mcp (list "--mcp-config" mcp))
             (unless (string-empty-p prompt) (list "--append-system-prompt" prompt)))))
 
 (defun agent-shell-anthropic-cli--open-session (client params args on-success on-failure &optional before-success)
@@ -2451,7 +2525,9 @@ BEFORE-SUCCESS, when non-nil, runs just before ON-SUCCESS."
         (agent-shell-anthropic-cli--start
          client (map-elt params 'cwd) (append args (agent-shell-anthropic-cli--launch-args params)))
         (agent-shell-anthropic-cli--control
-         client '((subtype . "initialize") (hooks . :null))
+         client `((subtype . "initialize") (hooks . :null)
+                  ,@(when (map-elt params 'systemPrompt)
+                      '((systemPromptSnapshot . :json-false))))
          :on-success
          (lambda (response)
            (let ((version (map-elt response 'claude_code_version)))
@@ -2463,7 +2539,7 @@ BEFORE-SUCCESS, when non-nil, runs just before ON-SUCCESS."
            (map-put! client :models (map-elt response 'models))
            (map-put! client :commands (map-elt response 'commands))
            (when-let* ((mode (map-elt response 'current_permission_mode)))
-             (map-put! client :current-mode-id mode))
+             (map-put! client :current-mode-id (agent-shell-anthropic-cli--canonical-mode mode)))
            (condition-case err
                (when before-success
                  (funcall before-success))
@@ -2520,7 +2596,15 @@ See `agent-shell-anthropic-cli-history-max-bytes'.\n\n"
                     (when name
                       (agent-shell-anthropic-cli--apply-session-name client session-id name)))))
     (if running
-        (progn
+        (if (seq-some (lambda (key)
+                        (and (map-elt params key)
+                             (not (equal (map-elt params key)
+                                         (map-elt (map-nested-elt client '(:launch :params)) key)))))
+                      '(systemPrompt additionalDirectories))
+            (funcall on-failure
+                     (agent-shell-anthropic-cli--make-error
+                      "Cannot change the system prompt or directories of a running Claude Code session")
+                     nil)
           (funcall restore)
           (funcall on-success (agent-shell-anthropic-cli--session-response client)))
       (map-put! client :session-id session-id)
@@ -2558,8 +2642,10 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
        (funcall respond
                 '((protocolVersion . 1)
                   (agentCapabilities . ((loadSession . t)
-                                        (promptCapabilities . ((image . t) (embeddedContext . nil)))))
-                  (sessionCapabilities . ((list . t) (resume . t) (fork . t) (systemPrompt . t))))))
+                                        (promptCapabilities . ((image . t)))
+                                        (mcpCapabilities . ((http . t) (sse . t)))
+                                        (sessionCapabilities . ((list) (resume) (fork)
+                                                                (additionalDirectories) (systemPrompt))))))))
       ("authenticate" (funcall respond '()))
       ("session/new"
        (let ((session-id (agent-shell-anthropic-cli--uuid)))
@@ -2598,12 +2684,9 @@ Call ON-SUCCESS with the ACP result or ON-FAILURE with an error."
            (agent-shell-anthropic-cli--set-effort client (map-elt params 'value) on-success on-failure)
          (funcall fail (format "Unknown Claude Code config option: %s" (map-elt params 'configId)))))
       ("session/set_mode"
-       (let ((mode (map-elt params 'modeId)))
-         (agent-shell-anthropic-cli--set-or-defer
-          client `((subtype . "set_permission_mode") (mode . ,mode))
-          (lambda () (map-put! client :current-mode-id mode))
-          (lambda (_) (funcall on-success '()))
-          on-failure)))
+       (agent-shell-anthropic-cli--change-mode
+        client (map-elt params 'modeId)
+        (lambda (_) (funcall on-success '())) on-failure))
       (method
        (funcall fail (format "Claude Code transport does not support %s" method))))))
 

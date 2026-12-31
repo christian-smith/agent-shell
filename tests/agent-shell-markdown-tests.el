@@ -5914,6 +5914,19 @@ timeout returns nil, the latter killing the process."
                                  (process-live-p process)))
                           (process-list)))))
 
+(ert-deftest agent-shell-markdown--spotlight-content-tree-test ()
+  "Classify document and source type trees even on hosts without Spotlight."
+  (cl-letf (((symbol-function 'agent-shell-markdown--run-document-command)
+             (lambda (command destination)
+               (should (equal (butlast command) '("mdls" "-raw" "-name" "kMDItemContentTypeTree")))
+               (with-current-buffer destination
+                 (insert (pcase (car (last command))
+                           ("book.pdf" "(\n  \"com.adobe.pdf\",\n  \"public.composite-content\"\n)")
+                           ("code.el" "(\n  \"public.source-code\",\n  \"public.text\"\n)"))))
+               t)))
+    (should (agent-shell-markdown--macos-composite-content-p "book.pdf"))
+    (should-not (agent-shell-markdown--macos-composite-content-p "code.el"))))
+
 (ert-deftest agent-shell-markdown--macos-composite-content-p-test ()
   "Test `agent-shell-markdown--macos-composite-content-p' tells documents apart.
 Spotlight types files by extension, so empty ones do."
@@ -5922,6 +5935,12 @@ Spotlight types files by extension, so empty ones do."
         (source (make-temp-file "agent-shell-test" nil ".el")))
     (unwind-protect
         (progn
+          ;; Spotlight can exclude the temporary directory even with mdls installed.
+          (dolist (file (list pdf source))
+            (with-temp-buffer
+              (skip-unless (and (zerop (call-process "mdls" nil t nil "-raw" "-name"
+                                                     "kMDItemContentTypeTree" file))
+                                (string-search "(" (buffer-string))))))
           (should (agent-shell-markdown--macos-composite-content-p pdf))
           (should-not (agent-shell-markdown--macos-composite-content-p source)))
       (delete-file pdf)

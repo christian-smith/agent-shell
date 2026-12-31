@@ -38,23 +38,26 @@
 (autoload 'agent-shell-make-agent-config "agent-shell")
 (declare-function agent-shell--dwim "agent-shell")
 
-(cl-defun agent-shell-google-make-authentication (&key api-key login vertex-ai none)
+(cl-defun agent-shell-google-make-authentication (&key api-key login vertex-ai gateway none)
   "Create Google authentication configuration.
 
 API-KEY is the Google API key string or function that returns it.
 LOGIN when non-nil indicates to use login-based authentication.
 VERTEX-AI when non-nil indicates to use Vertex AI authentication.
+GATEWAY when non-nil indicates to use an AI API Gateway configured through
+`agent-shell-google-gemini-environment'.
 NONE when non-nil indicates no authentication method is used.
 
-Only one of API-KEY, LOGIN, VERTEX-AI, or NONE should be provided."
-  (when (> (seq-count #'identity (list api-key login vertex-ai)) 1)
+Only one of API-KEY, LOGIN, VERTEX-AI, GATEWAY, or NONE should be provided."
+  (when (> (seq-count #'identity (list api-key login vertex-ai gateway none)) 1)
     (error "Cannot specify multiple authentication methods - choose one"))
-  (unless (> (seq-count #'identity (list api-key login vertex-ai none)) 0)
-    (error "Must specify one of :api-key, :login, or :vertex-ai"))
+  (unless (> (seq-count #'identity (list api-key login vertex-ai gateway none)) 0)
+    (error "Must specify one of :api-key, :login, :vertex-ai, :gateway, or :none"))
   (cond
    (api-key `((:api-key . ,api-key)))
    (login `((:login . t)))
    (vertex-ai `((:vertex-ai . t)))
+   (gateway `((:gateway . t)))
    (none `((:none . t)))))
 
 (defcustom agent-shell-google-authentication
@@ -81,6 +84,12 @@ For Vertex AI authentication:
   (setq agent-shell-google-authentication
         (agent-shell-google-make-authentication :vertex-ai t))
 
+For an AI API Gateway (set GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL through
+`agent-shell-google-gemini-environment'):
+
+  (setq agent-shell-google-authentication
+        (agent-shell-google-make-authentication :gateway t))
+
 For no authentication (when using alternative authentication methods):
 
   (setq agent-shell-google-authentication
@@ -89,7 +98,7 @@ For no authentication (when using alternative authentication methods):
   :group 'agent-shell)
 
 (defcustom agent-shell-google-gemini-acp-command
-  '("gemini" "--experimental-acp")
+  '("gemini" "--acp")
   "Command and parameters for the Gemini client.
 
 The first element is the command name, and the rest are command parameters."
@@ -153,6 +162,12 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
                                          :method '((id . "vertex-ai")
                                                    (name . "Vertex AI")
                                                    (description . ""))))
+                                       ((map-elt agent-shell-google-authentication :gateway)
+                                        (acp-make-authenticate-request
+                                         :method-id "gateway"
+                                         :method '((id . "gateway")
+                                                   (name . "AI API Gateway")
+                                                   (description . "Use a custom AI API Gateway"))))
                                        ((map-elt agent-shell-google-authentication :none)
                                         nil)
                                        (t
@@ -198,6 +213,11 @@ Uses `agent-shell-google-authentication' for authentication configuration."
                                   :environment-variables agent-shell-google-gemini-environment
                                   :context-buffer buffer))
    ((map-elt agent-shell-google-authentication :vertex-ai)
+    (agent-shell--make-acp-client :command (car agent-shell-google-gemini-acp-command)
+                                  :command-params (cdr agent-shell-google-gemini-acp-command)
+                                  :environment-variables agent-shell-google-gemini-environment
+                                  :context-buffer buffer))
+   ((map-elt agent-shell-google-authentication :gateway)
     (agent-shell--make-acp-client :command (car agent-shell-google-gemini-acp-command)
                                   :command-params (cdr agent-shell-google-gemini-acp-command)
                                   :environment-variables agent-shell-google-gemini-environment
@@ -275,7 +295,7 @@ Uses `agent-shell-google-authentication' for authentication configuration."
          (condition-case _err
              (funcall (map-elt agent-shell-google-authentication :api-key))
            (error
-            "Api key not found.  Check out `agent-shell-google-authentication'")))
+            (error "Google API key not found.  Check out `agent-shell-google-authentication'"))))
         (t
          nil)))
 

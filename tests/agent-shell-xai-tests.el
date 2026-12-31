@@ -14,7 +14,8 @@
         (agent-shell-xai-default-model-id nil))
     (should (equal (agent-shell-xai--session-meta)
                    '((clientFsRead . :false)
-                     (clientFsWrite . :false))))))
+                     (clientFsWrite . :false)
+                     (clientStatusLine . t))))))
 
 (ert-deftest agent-shell-xai-session-meta-can-enable-fs-test ()
   "Test Grok session metadata can enable ACP filesystem access."
@@ -24,7 +25,8 @@
         (agent-shell-xai-default-model-id nil))
     (should (equal (agent-shell-xai--session-meta)
                    '((clientFsRead . t)
-                     (clientFsWrite . t))))))
+                     (clientFsWrite . t)
+                     (clientStatusLine . t))))))
 
 (ert-deftest agent-shell-xai-session-meta-yolo-and-model-test ()
   "Test `agent-shell-xai--session-meta' includes yoloMode and modelId."
@@ -35,6 +37,7 @@
     (should (equal (agent-shell-xai--session-meta)
                    '((clientFsRead . :false)
                      (clientFsWrite . :false)
+                     (clientStatusLine . t)
                      (yoloMode . t)
                      (modelId . "grok-build"))))))
 
@@ -47,6 +50,7 @@
     (should (equal (agent-shell-xai--session-meta)
                    '((clientFsRead . :false)
                      (clientFsWrite . :false)
+                     (clientStatusLine . t)
                      (autoMode . t))))))
 
 (ert-deftest agent-shell-xai-session-meta-model-function-test ()
@@ -58,6 +62,7 @@
     (should (equal (agent-shell-xai--session-meta)
                    '((clientFsRead . :false)
                      (clientFsWrite . :false)
+                     (clientStatusLine . t)
                      (modelId . "dynamic-model"))))))
 
 (ert-deftest agent-shell-xai-config-wires-hooks-test ()
@@ -70,6 +75,7 @@
       (should (equal (map-elt config :session-meta)
                      '((clientFsRead . :false)
                        (clientFsWrite . :false)
+                       (clientStatusLine . t)
                        (yoloMode . t)
                        (modelId . "grok-build"))))
       (should (functionp (map-elt config :notification-adapter)))
@@ -83,6 +89,36 @@
                                       :meta (map-elt config :session-meta))
                                      '(:params _meta))
                      (map-elt config :session-meta))))))
+
+(ert-deftest agent-shell-xai-authentication-honors-advertised-default-test ()
+  "Use Grok's credential preference even when advertised order differs."
+  (dolist (preferred '("cached_token" "xai.api_key"))
+    (let ((agent-shell--state
+           `((:auth-methods . [((id . "xai.api_key")) ((id . "cached_token"))])
+             (:default-auth-method-id . ,preferred))))
+      (should (equal (map-nested-elt (agent-shell-xai--make-authenticate-request)
+                                    '(:params methodId))
+                     preferred)))))
+
+(ert-deftest agent-shell-xai-authentication-requires-safe-advertised-method-test ()
+  "Do not replace an unavailable preference with unrelated sign-in."
+  (dolist (state '(((:auth-methods . [((id . "xai.api_key"))])
+                   (:default-auth-method-id . "cached_token"))
+                  ((:auth-methods . [((id . "oidc"))])
+                   (:default-auth-method-id . "oidc"))
+                  ((:auth-methods . [((id . "grok.com"))]))
+                  ((:auth-methods . []))))
+    (let ((agent-shell--state state))
+      (should-error (agent-shell-xai--make-authenticate-request) :type 'user-error))))
+
+(ert-deftest agent-shell-xai-authentication-without-default-selects-credentials-test ()
+  "An absent preference uses only advertised existing-credential methods."
+  (dolist (case '(([((id . "grok.com")) ((id . "xai.api_key"))] . "xai.api_key")
+                  ([((id . "xai.api_key")) ((id . "cached_token"))] . "cached_token")))
+    (let ((agent-shell--state `((:auth-methods . ,(car case)))))
+      (should (equal (map-nested-elt (agent-shell-xai--make-authenticate-request)
+                                    '(:params methodId))
+                     (cdr case))))))
 
 (ert-deftest agent-shell-xai-busy-prompt-interjects-active-turn-test ()
   "Busy Grok input should use the `x.ai/interject' extension."
@@ -230,6 +266,109 @@
                  :acp-notification notification)
                 notification))))
 
+(ert-deftest agent-shell-xai-session-status-updates-context-and-cost-test ()
+  "Map Grok status snapshots into the common usage state."
+  (let* ((notification
+          '((method . "_x.ai/session_notification")
+            (params . ((sessionId . "s1")
+                       (_meta . ((targetClientId . "client")))
+                       (update . ((sessionUpdate . "session_status")
+                                  (_meta . ((eventId . "s1-3")))
+                                  (context_window . ((context_tokens . 1200)
+                                                     (context_window_size . 200000)))
+                                  (cost . ((total_cost_usd . 0.42)))))))))
+         (state (agent-shell--make-state))
+         (adapted (agent-shell-xai--notification-adapter :acp-notification notification)))
+    (should (equal (map-elt adapted 'method) "session/update"))
+    (should (equal (map-nested-elt adapted '(params sessionId)) "s1"))
+    (should (equal (map-nested-elt adapted '(params _meta targetClientId)) "client"))
+    (should (equal (map-nested-elt adapted '(params update _meta eventId)) "s1-3"))
+    (should (equal (map-nested-elt notification '(params update sessionUpdate)) "session_status"))
+    (agent-shell--update-usage-from-notification
+     :state state :acp-update (map-nested-elt adapted '(params update)))
+    (should (= (map-nested-elt state '(:usage :context-used)) 1200))
+    (should (= (map-nested-elt state '(:usage :context-size)) 200000))
+    (should (= (map-nested-elt state '(:usage :cost-amount)) 0.42))
+    (should (equal (map-nested-elt state '(:usage :cost-currency)) "USD"))))
+
+(ert-deftest agent-shell-xai-session-status-distinguishes-zero-and-unknown-test ()
+  "Keep absent Grok usage unknown while preserving reported zeroes."
+  (let ((unknown (agent-shell-xai--adapt-session-update
+                  '((sessionUpdate . "session_status")
+                    (context_window . ((context_tokens . :null)))
+                    (cost . ((total_cost_usd . :null))))))
+        (zero (agent-shell-xai--adapt-session-update
+               '((sessionUpdate . "session_status")
+                 (context_window . ((context_tokens . 0) (context_window_size . 200000)))
+                 (cost . ((total_cost_usd . 0)))))))
+    (should-not (map-contains-key unknown 'used))
+    (should-not (map-contains-key unknown 'size))
+    (should-not (map-contains-key unknown 'cost))
+    (should (equal (map-elt zero 'used) 0))
+    (should (equal (map-nested-elt zero '(cost amount)) 0))))
+
+(ert-deftest agent-shell-xai-compaction-notifications-render-lifecycle-test ()
+  "Render Grok compaction progress, summaries, failures, and cancellation."
+  (let (fragments)
+    (cl-letf (((symbol-function 'agent-shell--update-fragment)
+               (lambda (&rest args) (push args fragments)))
+              ((symbol-function 'agent-shell--active-requests-p) (lambda (_) nil)))
+      (dolist (update '(((sessionUpdate . "auto_compact_started") (reason . "threshold"))
+                        ((sessionUpdate . "auto_compact_completed") (summary_preview . "Saved context"))
+                        ((sessionUpdate . "auto_compact_failed") (error . "Could not compact"))
+                        ((sessionUpdate . "auto_compact_cancelled") (reason . "user_cancelled"))))
+        (let ((adapted (agent-shell-xai--notification-adapter
+                        :acp-notification
+                        `((method . "x.ai/session_notification")
+                          (params . ((sessionId . "s1") (update . ,update)))))))
+          (should (equal (map-nested-elt adapted '(params sessionId)) "s1"))
+          (agent-shell--render-compaction nil (map-nested-elt adapted '(params update)))))
+      (setq fragments (nreverse fragments))
+      (should (equal (mapcar (lambda (fragment)
+                              (substring-no-properties (plist-get fragment :label-right)))
+                            fragments)
+                     '("in progress" "completed" "failed" "cancelled")))
+      (should (equal (mapcar (lambda (fragment) (plist-get fragment :body)) fragments)
+                     '(nil "Saved context" "Could not compact" "user_cancelled"))))))
+
+(ert-deftest agent-shell-xai-compaction-without-summary-clears-previous-summary-test ()
+  "A completed Grok compaction without a preview has no stale summary."
+  (let ((update (agent-shell-xai--adapt-session-update
+                 '((sessionUpdate . "auto_compact_completed") (summary_preview . :null)))))
+    (should (equal (map-elt update 'summary) []))))
+
+(ert-deftest agent-shell-xai-subagent-session-events-stay-out-of-parent-test ()
+  "Only the shell's own session changes its usage and compaction entries."
+  (let ((state (agent-shell--make-state)))
+    (map-put! state :session '((:id . "parent")))
+    (dolist (case '(("parent" nil) (nil nil) ("child" t)))
+      (dolist (update '(((sessionUpdate . "session_status")
+                         (context_window . ((context_tokens . 5))))
+                        ((sessionUpdate . "auto_compact_started"))))
+        (should (eq (cadr case)
+                    (and (agent-shell-xai--observe-notification
+                          `((:state . ,state)
+                            (:acp-notification
+                             . ,(agent-shell-xai--notification-adapter
+                                 :acp-notification
+                                 `((method . "_x.ai/session_notification")
+                                   (params . (,@(when (car case) `((sessionId . ,(car case))))
+                                              (update . ,update))))))))
+                         t)))))
+    ;; A subagent's ordinary output is not affected.
+    (should-not (agent-shell-xai--observe-notification
+                 `((:state . ,state)
+                   (:acp-notification . ((method . "session/update")
+                                         (params . ((sessionId . "child")
+                                                    (update . ((sessionUpdate . "tool_call"))))))))))))
+
+(ert-deftest agent-shell-xai-unrecognized-session-notifications-pass-through-test ()
+  "Keep other Grok notifications available to their existing observers."
+  (let ((notification '((method . "_x.ai/session_notification")
+                        (params . ((update . ((sessionUpdate . "background_tasks") (tasks . []))))))))
+    (should (eq (agent-shell-xai--notification-adapter :acp-notification notification)
+                notification))))
+
 (ert-deftest agent-shell-xai-decorate-initialize-adds-client-identifier-test ()
   "Test initialize requests get `_meta.clientIdentifier'."
   (let ((decorated (agent-shell-xai--outgoing-request-decorator
@@ -238,6 +377,15 @@
     (should (equal (map-nested-elt decorated '(:params _meta clientIdentifier))
                    "agent-shell"))
     (should (equal (map-nested-elt decorated '(:params protocolVersion)) 1))))
+
+(ert-deftest agent-shell-xai-initialize-advertises-status-line-test ()
+  "Request status snapshots while preserving other Grok capabilities."
+  (let* ((request '((:method . "initialize")
+                    (:params . ((clientCapabilities . ((_meta . ((existing . t)))))))))
+         (adapted (agent-shell-xai--outgoing-request-decorator request)))
+    (should (eq (map-nested-elt adapted '(:params clientCapabilities _meta x.ai/statusLine)) t))
+    (should (eq (map-nested-elt adapted '(:params clientCapabilities _meta existing)) t))
+    (should-not (map-nested-elt request '(:params clientCapabilities _meta x.ai/statusLine)))))
 
 (ert-deftest agent-shell-xai-decorate-initialize-keeps-existing-meta-test ()
   "Test initialize decorator preserves existing `_meta' keys."
@@ -421,6 +569,22 @@ survive the wire."
                    :answers '(("Which database?" . ("Other")))
                    :annotations '(("Which database?" . ((notes . "SQLite"))))))
                  "{\"outcome\":\"accepted\",\"answers\":{\"Which database?\":[\"Other\"]},\"annotations\":{\"Which database?\":{\"notes\":\"SQLite\"}}}")))
+
+(ert-deftest agent-shell-xai-read-question-respects-json-boolean-selection-test ()
+  "JSON false and null keep Grok questions single-select."
+  (dolist (key '(multiSelect multi_select))
+    (dolist (flag '(t :false :null nil))
+      (let (multiple)
+        (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "Redis"))
+                  ((symbol-function 'completing-read-multiple)
+                   (lambda (&rest _) (setq multiple t) '("Redis"))))
+          (should (equal (map-elt (agent-shell-xai--read-question
+                                  `((question . "Which database?")
+                                    (options . [((label . "Redis"))])
+                                    (,key . ,flag)))
+                                 :labels)
+                         '("Redis")))
+          (should (eq multiple (eq flag t))))))))
 
 (ert-deftest agent-shell-xai-read-question-supports-other-test ()
   "Test Grok's implicit Other option captures a free-form annotation."

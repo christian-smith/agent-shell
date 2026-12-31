@@ -151,11 +151,12 @@ For example:
         (agent-shell-xai-default-model-id \"grok-build\"))
     (agent-shell-xai--session-meta))
   => ((clientFsRead . :false) (clientFsWrite . :false)
-      (yoloMode . t) (modelId . \"grok-build\"))"
+      (clientStatusLine . t) (yoloMode . t) (modelId . \"grok-build\"))"
   (let ((file-capability (if agent-shell-text-file-capabilities t :false)))
     (append
      `((clientFsRead . ,file-capability)
-       (clientFsWrite . ,file-capability))
+       (clientFsWrite . ,file-capability)
+       (clientStatusLine . t))
      (when agent-shell-xai-yolo-mode
        '((yoloMode . t)))
      (when (and agent-shell-xai-auto-mode (not agent-shell-xai-yolo-mode))
@@ -177,13 +178,8 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
    :shell-prompt-regexp "Grok> "
    :icon-name agent-shell-xai-icon-name
    :welcome-function #'agent-shell-xai--welcome-message
-   ;; Keep the explicit cached-token handshake for compatibility with Grok
-   ;; releases that reject session/new before authenticate.  Current Grok
-   ;; falls through server-side when another unpinned auth method is active.
    :needs-authentication t
-   :authenticate-request-maker (lambda ()
-                                 (acp-make-authenticate-request
-                                  :method-id "cached_token"))
+   :authenticate-request-maker #'agent-shell-xai--make-authenticate-request
    :client-maker (lambda (buffer)
                    (agent-shell-xai-make-client :buffer buffer))
    :default-model-id (lambda () (if (functionp agent-shell-xai-default-model-id)
@@ -206,6 +202,30 @@ Returns an agent configuration alist using `agent-shell-make-agent-config'."
 Authenticate once via the CLI login flow (stores ~/.grok/auth.json).
 See https://docs.x.ai/docs/overview and https://zed.dev/acp/agent/grok-build.
 ACP over stdio: grok agent stdio"))
+
+(defun agent-shell-xai--make-authenticate-request ()
+  "Create a Grok authentication request from the initialized shell state.
+
+Use the advertised `defaultAuthMethodId' for existing credentials.
+Without a preference, try advertised cached-token and API-key methods in
+that order.  Interactive sign-in stays in the Grok CLI."
+  (let* ((methods (map-elt agent-shell--state :auth-methods))
+         (preferred (map-elt agent-shell--state :default-auth-method-id))
+         (supported '("cached_token" "xai.api_key"))
+         (method (if (stringp preferred)
+                     (and (member preferred supported)
+                          (seq-find (lambda (entry)
+                                      (equal (map-elt entry 'id) preferred))
+                                    methods)
+                          preferred)
+                   (seq-find (lambda (candidate)
+                               (seq-find (lambda (entry)
+                                           (equal (map-elt entry 'id) candidate))
+                                         methods))
+                             supported))))
+    (unless method
+      (user-error "No supported Grok credential method is advertised; authenticate with the Grok CLI first"))
+    (acp-make-authenticate-request :method-id method)))
 
 (defun agent-shell-xai--active-prompt-p (state)
   "Return non-nil when STATE has a Grok `session/prompt' in flight."
@@ -300,7 +320,11 @@ Grok renames a saved session as well as a running one."
 Grok lists its background tasks in `background_tasks' session
 notifications, and reports each session `working' or `idle' in
 `x.ai/sessions/changed', including turns it starts on its own when a
-task ends.  Always return nil, so the notification is handled as usual."
+task ends.
+
+Return non-nil to drop a subagent's adapted usage or compaction update,
+which would otherwise appear as the parent session's own.  Return nil
+for anything else, so it is handled as usual."
   (let* ((state (map-elt context :state))
          (notification (map-elt context :acp-notification))
          (params (map-elt notification 'params))
@@ -325,7 +349,11 @@ task ends.  Always return nil, so the notification is handled as usual."
     (when (and changed (buffer-live-p (map-elt state :buffer)))
       (with-current-buffer (map-elt state :buffer)
         (force-mode-line-update)))
-    nil))
+    (and session-id
+         (equal (map-elt notification 'method) "session/update")
+         (member (map-nested-elt params '(update sessionUpdate))
+                 '("usage_update" "compaction_update"))
+         (not (member (map-elt params 'sessionId) (list nil session-id))))))
 
 (defun agent-shell-xai--background-work (state busy)
   "Return descriptions of Grok's work in STATE outside a prompt, or nil.
@@ -351,26 +379,76 @@ While BUSY with a prompt, Grok's own work is part of that prompt."
                                 :context-buffer buffer))
 
 (cl-defun agent-shell-xai--notification-adapter (&key acp-notification)
-  "Return ACP-NOTIFICATION unless Grok marks its user echo as hidden.
+  "Adapt Grok ACP-NOTIFICATION for the common session UI.
 
-Grok emits synthetic `user_message_chunk' updates for background and
-automatic turns.  Their `hideFromScrollback' metadata instructs clients
-not to render the synthetic prompt, while later agent output remains
-visible."
-  (unless (and (equal (map-elt acp-notification 'method) "session/update")
-               (equal (map-nested-elt acp-notification
-                                      '(params update sessionUpdate))
-                      "user_message_chunk")
-               (eq (map-nested-elt acp-notification
-                                   '(params update _meta hideFromScrollback))
-                   t))
-    acp-notification))
+Hide synthetic user echoes marked `hideFromScrollback'.  Map Grok's
+session status and auto-compaction notifications to ACP usage and
+compaction updates, preserving the session and routing metadata."
+  (cond
+   ((and (equal (map-elt acp-notification 'method) "session/update")
+         (equal (map-nested-elt acp-notification '(params update sessionUpdate))
+                "user_message_chunk")
+         (eq (map-nested-elt acp-notification '(params update _meta hideFromScrollback)) t))
+    nil)
+   ((member (map-elt acp-notification 'method)
+            '("_x.ai/session_notification" "x.ai/session_notification"))
+    (if-let* ((update (agent-shell-xai--adapt-session-update
+                      (map-nested-elt acp-notification '(params update)))))
+        (let ((notification (copy-alist acp-notification))
+              (params (copy-alist (map-elt acp-notification 'params))))
+          (when-let* ((meta (map-nested-elt acp-notification '(params update _meta))))
+            (setf (alist-get '_meta update) meta))
+          (setf (alist-get 'method notification) "session/update")
+          (setf (alist-get 'update params) update)
+          (setf (alist-get 'params notification) params)
+          notification)
+      acp-notification))
+   (t acp-notification)))
+
+(defun agent-shell-xai--adapt-session-update (update)
+  "Return a common ACP update for Grok session UPDATE, or nil.
+
+For example, `session_status' context counters become `usage_update'
+`used' and `size' values.  Grok compaction events have no identifier,
+so each start opens a new entry that the later updates complete."
+  (pcase (map-elt update 'sessionUpdate)
+    ("session_status"
+     (append
+      '((sessionUpdate . "usage_update"))
+      (when-let* ((used (map-nested-elt update '(context_window context_tokens)))
+                  ((numberp used)))
+        `((used . ,used)))
+      (when-let* ((size (map-nested-elt update '(context_window context_window_size)))
+                  ((numberp size)))
+        `((size . ,size)))
+      (when-let* ((cost (map-nested-elt update '(cost total_cost_usd)))
+                  ((numberp cost)))
+        `((cost . ((amount . ,cost) (currency . "USD")))))))
+    ((or "auto_compact_started" "auto_compact_completed"
+         "auto_compact_failed" "auto_compact_cancelled")
+     (append
+      `((sessionUpdate . "compaction_update")
+        (status . ,(pcase (map-elt update 'sessionUpdate)
+                     ("auto_compact_started" "in_progress")
+                     ("auto_compact_completed" "completed")
+                     ("auto_compact_failed" "failed")
+                     (_ "cancelled"))))
+      (when (equal (map-elt update 'sessionUpdate) "auto_compact_completed")
+        `((summary . ,(if-let* ((summary (map-elt update 'summary_preview))
+                                ((stringp summary)))
+                          (vector `((type . "text") (text . ,summary)))
+                        []))))
+      (when-let* ((error (if (equal (map-elt update 'sessionUpdate) "auto_compact_failed")
+                            (map-elt update 'error)
+                          (and (equal (map-elt update 'sessionUpdate) "auto_compact_cancelled")
+                               (map-elt update 'reason)))))
+        `((error . ,error)))))))
 
 (defun agent-shell-xai--outgoing-request-decorator (request)
   "Decorate outgoing Grok REQUEST alists.
 
-Adds `clientIdentifier' to `initialize' `_meta' and sets Grok file
-capabilities from `agent-shell-text-file-capabilities'."
+Adds `clientIdentifier' to `initialize' `_meta', requests status snapshots,
+and sets file capabilities from `agent-shell-text-file-capabilities'."
   (pcase (map-elt request :method)
     ("initialize"
      (agent-shell-xai--decorate-initialize request))
@@ -381,10 +459,13 @@ capabilities from `agent-shell-text-file-capabilities'."
   (let* ((params (copy-alist (map-elt request :params)))
          (capabilities (copy-alist (map-elt params 'clientCapabilities)))
          (fs (copy-alist (map-elt capabilities 'fs)))
+         (capabilities-meta (copy-alist (map-elt capabilities '_meta)))
          (flag (if agent-shell-text-file-capabilities t :false)))
     (setf (alist-get '_meta params)
           (append `((clientIdentifier . ,agent-shell-xai--client-identifier))
                   (map-elt params '_meta)))
+    (setf (alist-get 'x.ai/statusLine capabilities-meta) t)
+    (setf (alist-get '_meta capabilities) capabilities-meta)
     (setf (alist-get 'readTextFile fs) flag)
     (setf (alist-get 'writeTextFile fs) flag)
     (setf (alist-get 'fs capabilities) fs)
@@ -862,8 +943,8 @@ For example, selecting a previewed option returns:
                                   options)
                           '("Other"))
                   #'equal))
-         (multi-select (or (map-elt question 'multiSelect)
-                           (map-elt question 'multi_select)))
+         (multi-select (or (eq (map-elt question 'multiSelect) t)
+                           (eq (map-elt question 'multi_select) t)))
          (completion-extra-properties
           (list :annotation-function
                 (lambda (label)

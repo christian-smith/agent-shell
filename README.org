@@ -154,7 +154,7 @@ Optionally: You may also need [[https://code.claude.com/docs/en/overview][Claude
 
 Alternatively, drive the installed [[https://code.claude.com/docs/en/overview][Claude Code]] CLI directly over its stream-json protocol, without the ACP adapter. Set =(setq agent-shell-anthropic-claude-transport 'cli)= before starting Claude. The shell then works with whichever Claude Code version is on PATH (2.0.0 or later), and uses the CLI's own login and settings. The default remains =acp=. Customize =agent-shell-anthropic-claude-cli-command= to use a different executable or to pass extra Claude Code flags. MCP servers from =agent-shell-mcp-servers= and the configured system prompt are passed to Claude Code as well.
 
-The CLI transport refreshes slash commands as Claude reports changes and shows reported session costs when =agent-shell-show-cost-indicator= is enabled. It supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown.
+The CLI transport refreshes slash commands as Claude reports changes and shows reported session costs when =agent-shell-show-cost-indicator= is enabled. It supports streaming text and thinking, tool calls with edit diffs, TodoWrite plans, tool permissions (including "always allow" rules suggested by Claude Code), plan approval, model, permission-mode and effort switching, slash commands, steering a busy turn, and cancellation. Saved sessions are listed, resumed, loaded with their history replayed, and forked from Claude Code's own transcripts under =~/.claude/projects= (or =CLAUDE_CONFIG_DIR=), and =M-x agent-shell-rename-session= names them. If Claude Code exits between turns, the next prompt restarts it on the same session. Subagent output is not shown. The direct CLI accepts appended text from =agent-shell-system-prompt= and reports the permission mode Claude actually selected.
 
 Claude CLI notices explain when a model declines a request and Claude retries with a different model. A session-wide switch updates the model shown in the shell and the choice used on restart. A single-response retry leaves the session model unchanged. Rate-limit notices show reported usage, reset times in UTC, extra usage and recovery. Repeated warnings stay quiet when only the utilization percentage changes. Tool denials and API retry delays also appear in Notices.
 
@@ -174,6 +174,8 @@ Enter =/daybreak= or run =M-x agent-shell-codex-app-server-toggle-daybreak= to t
 
 Use =C-c C-m= to select an effort supported by the current model. To start in Persistent mode, set =agent-shell-openai-default-session-mode-id= to ="reasoning:persistent"= and choose a compatible =agent-shell-openai-default-model-id=. Availability depends on the model list returned by your Codex account.
 
+Enter =/review= by itself in an idle app-server shell to ask Codex to review uncommitted changes in the current thread. Cancel it like a normal turn. Run =M-x agent-shell-codex-app-server-show-skills= to refresh workspace skills and see their paths, or =M-x agent-shell-codex-app-server-show-mcp-servers= to see MCP authentication status and available tools.
+
 To change only the running turn, use =M-x agent-shell-codex-app-server-set-turn-effort=. This requires a Codex build with =turn/settings/update=. It affects later steps of that turn and leaves the session setting unchanged. Context compaction appears in the activity list during long turns. The mode line shows a waiting state during timed sleeps.
 
 Enter =/compact= on its own to request native thread compaction. Agent Shell waits for the compaction turn to finish before it submits queued prompts. The context meter uses the most recent context size reported by Codex. Cumulative token counts still appear in usage reports.
@@ -188,7 +190,7 @@ To disable command approvals and sandboxing for new or resumed Codex app-server 
 
 After switching stored credentials externally (for example, with =codex-auth switch=), run =M-x agent-shell-codex-app-server-reconnect= in an idle Codex shell. It initializes a replacement app-server, checks that the replacement can read the saved history before disconnecting a live shell, stops the old process to release the thread's writer lock, and resumes the same thread without replacing the buffer or replaying history. Active turns and in-flight requests must finish first. Open asynchronous questions do not block reconnect and remain answerable afterward; wait for reconnect to finish before answering. Initialization or history check failure retains the original connection. A new thread may need its first message before Codex can resume it. Resume failure retains the buffer and questions but leaves it disconnected; run reconnect again to retry. The operation times out after five minutes. Background terminals and browser connections may be lost when the old process stops. If the app-server exits, the shell refuses further prompts until you run reconnect. This command does not switch accounts itself or change other running shells; environment-based authentication and the configured credential store still determine which credentials Codex uses.
 
-Run =M-x agent-shell-codex-app-server-refresh-models= to update model choices without restarting the running app-server. Model discovery failures are reported and do not replace the last complete catalog or silently proceed with a new, resumed, or forked session. If Codex reports that its configured provider no longer meets managed requirements, update the provider configuration, then reconnect an existing session or start a new Codex shell; a shell whose session never started cannot reconnect.
+Agent Shell refreshes model choices when Codex reports a change to the current provider, which requires a Codex version that sends =model/list/changed=. Run =M-x agent-shell-codex-app-server-refresh-models= to update model choices without restarting the running app-server. Model discovery failures are reported and do not replace the last complete catalog or silently proceed with a new, resumed, or forked session. If Codex reports that its configured provider no longer meets managed requirements, update the provider configuration, then reconnect an existing session or start a new Codex shell; a shell whose session never started cannot reconnect.
 
 If Codex has stopped but the shell remains busy or has no editable prompt, run =M-x agent-shell-codex-app-server-recover=. It verifies that the server's thread is idle, then restores the prompt and clears stale shell busy state without restarting anything. Drafts, queued prompts, and questions remain in place; queued input is not sent automatically. Active work, concurrent requests, a changed shell, or a failed status check prevent recovery. The status check times out after ten seconds. To stop an active turn, use =C-c C-c= first.
 
@@ -198,7 +200,7 @@ Routine successful Codex hooks are hidden by default. Failed, blocked, or stoppe
 
 *** Gemini CLI
 
-For Google's [[https://github.com/google-gemini/gemini-cli][Gemini CLI]], be sure to get a recent release supporting the =--experimental-acp= flag.
+For Google's [[https://github.com/google-gemini/gemini-cli][Gemini CLI]], install a release supporting =gemini --acp=. For an AI API Gateway, configure =agent-shell-google-gemini-environment= for your gateway and set =(setq agent-shell-google-authentication (agent-shell-google-make-authentication :gateway t))=.
 
 *** Goose
 
@@ -207,6 +209,8 @@ For Goose CLI, install [[https://goose-docs.ai/docs/getting-started/installation
 *** Grok Build (xAI)
 
 For [[https://docs.x.ai/docs/overview][Grok Build]], install the Grok CLI so =grok= is on =PATH= (the installer typically puts it at =~/.grok/bin=). Authenticate once via the CLI login flow (credentials live in =~/.grok/auth.json=).
+
+Agent Shell uses Grok's advertised credential preference for cached tokens or API keys. Sign in from the CLI if Grok requires an interactive method. When Grok supplies status updates, Agent Shell shows context use, session cost and automatic compaction activity.
 
 Grok Build speaks ACP over stdio:
 
@@ -429,7 +433,7 @@ curl -fsSL https://opencode.ai/install | bash
 
 OpenCode can ask questions using in-buffer forms, including when the DeepSeek configuration runs OpenCode. A question that OpenCode withdraws, for example because always allowing one request settled others like it, is marked cancelled. While OpenCode waits to retry a provider request, the mode line shows =[waiting 1]= with the time and error type in its tooltip. OpenCode manages retries itself.
 
-Use =M-x agent-shell-rename-session= to save a title for the current OpenCode session, or choose =Rename saved session...= in the resume picker. This also works with DeepSeek running through =opencode= or =opencode-private=. When ACP lacks title support, Agent Shell uses the same OpenCode executable and environment to run =api session.update=. This requires an OpenCode CLI with that operation. Renaming sends no model prompt.
+Use =M-x agent-shell-rename-session= to save a title for the current OpenCode session, or choose =Rename saved session...= in the resume picker. This also works with DeepSeek running through =opencode=, =opencode2=, =opencode-native= or =opencode-private=. When ACP lacks title support, Agent Shell uses the same OpenCode executable and environment to run =api session.update=. This requires an OpenCode CLI with that operation. Renaming sends no model prompt.
 
 Run =M-x agent-shell-opencode-show-children= to see child sessions reported by OpenCode. Select a child to follow its output separately from the parent conversation. The view keeps the 32 most recent children and up to 32,768 characters per child. Start a new shell after updating to negotiate child updates. This also works with DeepSeek running through OpenCode.
 
@@ -634,7 +638,7 @@ For alternative Anthropic-compatible API endpoints, configure via environment va
 
 Use the default Google login for both personal and Gemini Enterprise accounts. Replace any previous =:business t= setting with =:login t=.
 
-Antigravity supports audio file mentions when the agent advertises audio input. Agents without this capability receive the usual resource or file link.
+Antigravity supports audio file mentions when the agent advertises audio input. With embedded context enabled, PDF and video attachments within =agent-shell-embed-file-size-limit= retain their media types. Agents without this capability receive the usual resource or file link.
 
 #+begin_src emacs-lisp
 (setq agent-shell-antigravity-authentication
@@ -915,6 +919,8 @@ Provider implementations can set =:notification-handler= in =agent-shell-make-ag
 Return nil for standard notifications such as =session/update= so core keeps rendering them. See =C-h f agent-shell-make-agent-config= for the configuration options.
 
 ** Usage
+
+In a running shell, use =M-x agent-shell-show-auth-status= to check the account state or =M-x agent-shell-show-session-options= to inspect available settings. Each command requires the corresponding ACP capability and leaves the session unchanged. Agents can also send notices, compaction progress and plan updates that remain visible after a turn ends.
 
 *** Quick Start
 

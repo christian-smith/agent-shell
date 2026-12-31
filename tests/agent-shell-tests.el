@@ -4519,49 +4519,29 @@ code block content
                  "##### Tool Call [completed]: grep")))
 
 (ert-deftest agent-shell--separate-transcript-after-agent-message-test ()
-  "Ensure a turn ending mid-agent-message leaves a blank-line separator.
-
-Reproduces the interrupted-turn bug where an interrupted agent
-message had no trailing newline, so the next `## User' heading was
-glued onto the same line as the partial message:
-
-    Actually, I should## User (2026-06-20 19:45:42)
-
-The separator must be written whether the turn ends in success or
-failure (interrupt), so `agent-shell--append-transcript' can be
-driven by a single helper on both paths."
+  "Keep a heading off an interrupted answer even after a display-only notice."
   (let ((file (make-temp-file "agent-shell-transcript")))
     (unwind-protect
-        ;; `agent-shell--ensure-transcript-file' guards on the major mode
-        ;; and creates the file with a header; the file is pre-seeded
-        ;; here, so stub it to just hand back the path and exercise the
-        ;; real conditional + real `write-region' append.
-        (cl-letf (((symbol-function 'agent-shell--ensure-transcript-file)
-                   (lambda () file)))
-          ;; Simulate content left by an interrupted agent_message_chunk:
-          ;; a header plus partial body with NO trailing newline.
-          (write-region (format "## Agent (%s)\n\nActually, I should"
-                                (format-time-string "%F %T"))
-                        nil file)
-          ;; The turn ending mid-message must add the blank-line separator.
-          (agent-shell--separate-transcript-after-agent-message
-           :last-entry-type "agent_message_chunk"
-           :file-path file)
-          (with-temp-buffer
-            (insert-file-contents file)
-            ;; The next `## User' must land on its own line, i.e. the
-            ;; agent's partial body must be followed by a blank line.
-            (should (string-suffix-p "Actually, I should\n\n"
-                                     (buffer-string))))
-          ;; When the turn did not end on an agent message, no separator
-          ;; is written (avoids spurious blank lines elsewhere).
-          (let ((size-before (file-attribute-size
-                              (file-attributes file))))
-            (agent-shell--separate-transcript-after-agent-message
-             :last-entry-type "tool_call"
-             :file-path file)
-            (should (= (file-attribute-size (file-attributes file))
-                       size-before))))
+        (agent-shell-tests--with-persistent-prompt-shell
+         (lambda ()
+           (let ((agent-shell--transcript-file file))
+             (cl-letf (((symbol-function 'agent-shell--ensure-transcript-file) (lambda () file)))
+               (agent-shell--append-transcript
+                :text "Actually, I should" :file-path file :agent-message-key '(1 . "answer"))
+               (agent-shell--on-notification
+                :state agent-shell--state
+                :acp-notification '((method . "session/update")
+                                    (params (sessionId . "s")
+                                            (update (sessionUpdate . "notice") (title . "Stopped")))))
+               (should (equal (map-elt agent-shell--state :last-entry-type) "notice"))
+               (agent-shell--separate-transcript-after-agent-message)
+               (agent-shell--record-prompt "Continue" 'user)
+               (let ((size (file-attribute-size (file-attributes file))))
+                 (agent-shell--separate-transcript-after-agent-message)
+                 (should (= size (file-attribute-size (file-attributes file)))))
+               (with-temp-buffer
+                 (insert-file-contents file)
+                 (should (string-search "Actually, I should\n\n## User (" (buffer-string))))))))
       (delete-file file))))
 
 (ert-deftest agent-shell--find-session-transcript-test ()
@@ -6540,7 +6520,8 @@ The replay renders from the load's success handler, whose errors the
 ACP client only logs.  If one escaped, the shell would never stop its
 busy indicator or emit `prompt-ready'.  It is reported in the shell
 instead."
-  (let* ((shell-buffer (generate-new-buffer " *agent-shell-restore-error-test*"))
+  (let* ((agent-shell-a2a-auto-enable nil)
+         (shell-buffer (generate-new-buffer " *agent-shell-restore-error-test*"))
          (heartbeat (agent-shell-heartbeat-make :on-heartbeat #'ignore))
          (events nil)
          (fragments nil)
@@ -15656,6 +15637,194 @@ Change hooks still see the whole, unnarrowed buffer."
              (should (string-prefix-p "Agent exited: " (map-elt (car events) :reason)))
              (should (eq (map-elt (car events) :turn-running) (eq ending 'turn)))))
         (setq major-mode 'fundamental-mode)))))
+
+(ert-deftest agent-shell-initialize-replaces-session-capabilities ()
+  "A replacement client must not inherit the previous one's operations."
+  (let ((state (agent-shell--make-state)))
+    (agent-shell--record-capabilities
+     state (json-parse-string
+            (concat "{\"agentCapabilities\":{\"loadSession\":true,"
+                    "\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{},"
+                    "\"delete\":{},\"additionalDirectories\":{}},"
+                    "\"promptCapabilities\":{\"image\":false,\"audio\":true}},"
+                    "\"authMethods\":[{\"id\":\"test\"}],\"_meta\":{\"defaultAuthMethodId\":\"test\"}}")
+            :object-type 'alist))
+    (dolist (key '(:supports-session-list :supports-session-resume :supports-session-load
+                   :supports-session-close :supports-session-delete :supports-session-additional-directories))
+      (should (map-elt state key)))
+    (should-not (map-nested-elt state '(:prompt-capabilities :image)))
+    (should (map-nested-elt state '(:prompt-capabilities :audio)))
+    (should (equal (map-elt state :default-auth-method-id) "test"))
+    (should (equal (map-elt (seq-first (map-elt state :auth-methods)) 'id) "test"))
+    (agent-shell--record-capabilities state '((agentCapabilities (sessionCapabilities (fork)))))
+    (should (map-elt state :supports-session-fork))
+    (dolist (key '(:supports-session-list :supports-session-resume :supports-session-load
+                   :supports-session-close :supports-session-delete :supports-session-additional-directories
+                   :auth-methods :default-auth-method-id :prompt-capabilities))
+      (should-not (map-elt state key)))))
+
+(ert-deftest agent-shell-media-without-nul-preserves-bytes ()
+  "Binary media need not contain a zero byte."
+  (dolist (entry '((".mp3" "audio/mpeg") (".mp4" "video/mp4") (".pdf" "application/pdf")))
+    (let ((file (make-temp-file "agent-shell-media" nil (car entry) "bytes"))
+          (agent-shell--state '((:prompt-capabilities (:audio . t) (:embedded-context . t))))
+          (agent-shell-text-file-capabilities t))
+      (unwind-protect
+          (cl-letf (((symbol-function 'agent-shell-cwd) (lambda () default-directory)))
+            (let* ((block (car (agent-shell--build-content-blocks (concat "@" file))))
+                   (audio (equal (car entry) ".mp3"))
+                   (media (if audio block (map-elt block 'resource))))
+              (should (equal (map-elt block 'type) (if audio "audio" "resource")))
+              (should (equal (map-elt media 'mimeType) (cadr entry)))
+              (should (equal (base64-decode-string (map-elt media (if audio 'data 'blob))) "bytes"))))
+        (delete-file file)))))
+
+(ert-deftest agent-shell-file-links-skip-payload-reads ()
+  "A link above the embedding limit should use only file metadata."
+  (let ((file (make-temp-file "agent-shell-large" nil ".pdf" "12345"))
+        (agent-shell--state '((:prompt-capabilities (:embedded-context . t))))
+        (agent-shell-text-file-capabilities t)
+        (agent-shell-embed-file-size-limit 4))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-cwd) (lambda () default-directory))
+                  ((symbol-function 'insert-file-contents-literally)
+                   (lambda (&rest _) (ert-fail "Read the file payload"))))
+          (let ((block (car (agent-shell--build-content-blocks (concat "@" file)))))
+            (should (equal (map-elt block 'type) "resource_link"))
+            (should (equal (map-elt block 'size) 5))))
+      (delete-file file))))
+
+(ert-deftest agent-shell-adapters-preserve-shared-handshake ()
+  "Every default adapter prepares a usable handshake without starting a process."
+  (let (identifiers)
+    (cl-letf (((symbol-function 'executable-find) (lambda (command &rest _) command))
+              ((symbol-function 'make-process) (lambda (&rest _) (ert-fail "Unexpected process")))
+              ((symbol-function 'auth-source-search) #'ignore))
+      (dolist (config (agent-shell--resolved-agent-configs))
+        (with-temp-buffer
+          (setq-local agent-shell--state (agent-shell--make-state
+                                          :agent-config config :buffer (current-buffer)))
+          (let* ((id (map-elt config :identifier))
+                 (client (funcall (map-elt config :client-maker) (current-buffer)))
+                 (request (agent-shell--initialize-request))
+                 (decorator (map-elt client :outgoing-request-decorator))
+                 (params (map-elt (if decorator (funcall decorator request) request) :params))
+                 (wire (json-parse-string (json-serialize params)))
+                 (capabilities (gethash "clientCapabilities" wire)))
+            (ert-info ((format "Adapter %s" id))
+              (should id)
+              (should-not (memq id identifiers))
+              (push id identifiers)
+              (should (eq (map-elt client :context-buffer) (current-buffer)))
+              (should (equal (gethash "protocolVersion" wire) 1))
+              (should (hash-table-p (gethash "plan" capabilities)))
+              (should (hash-table-p (gethash "form" (gethash "elicitation" capabilities))))
+              (dolist (feature '("notices" "compaction"))
+                (should (hash-table-p (gethash feature (gethash "session" capabilities))))))))))
+    (should identifiers)))
+
+(ert-deftest agent-shell-plans-and-notices-preserve-input ()
+  "Session plans can change shape and be removed after the turn ends."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (insert "keep my draft")
+     (cl-flet ((send (update)
+                 (agent-shell--on-notification
+                  :state agent-shell--state
+                  :acp-notification `((method . "session/update")
+                                      (params (sessionId . "s") (update . ,update))))))
+       (send '((sessionUpdate . "plan_update")
+               (plan (planId . "a") (type . "markdown") (content . "First draft"))))
+       (send '((sessionUpdate . "plan_update")
+               (plan (planId . "b") (type . "markdown") (content . "Keep this plan"))))
+       (should (string-search "First draft" (buffer-string)))
+       (map-put! agent-shell--state :request-count 9)
+       (send '((sessionUpdate . "plan_update")
+               (plan (planId . "a") (type . "items")
+                     (entries . [((status . "completed") (content . "New step"))]))))
+       (should-not (string-search "First draft" (buffer-string)))
+       (should (string-search "New step" (buffer-string)))
+       (send '((sessionUpdate . "plan_removed") (planId . "a")))
+       (send '((sessionUpdate . "notice") (severity . "info")
+               (title . "Live notice") (description . "Details here")))
+       (should-not (string-search "New step" (buffer-string)))
+       (should (string-search "Keep this plan" (buffer-string)))
+       (should (string-search "Live notice" (buffer-string)))
+       (should (string-search "Details here" (buffer-string)))
+       (should (string-suffix-p "Claude> keep my draft" (buffer-string)))))))
+
+(ert-deftest agent-shell-auth-maker-error-finishes-bootstrap ()
+  "An unsupported authentication preference must fail without sending."
+  (with-temp-buffer
+    (setq-local major-mode 'agent-shell-mode)
+    (let ((failure nil))
+      (setq-local agent-shell--state
+                  (agent-shell--make-state
+                   :buffer (current-buffer)
+                   :authenticate-request-maker (lambda () (user-error "Unsupported login"))))
+      (cl-letf (((symbol-function 'agent-shell--update-bootstrapping-fragment) #'ignore)
+                ((symbol-function 'agent-shell--send-request) #'ert-fail)
+                ((symbol-function 'agent-shell--make-bootstrap-failure-handler)
+                 (lambda (&rest _) (lambda (error _) (setq failure error)))))
+        (agent-shell--authenticate :shell-buffer (current-buffer) :on-authenticated #'ert-fail)
+        (should (string-match-p "Unsupported login" (map-elt failure 'message)))))))
+
+(ert-deftest agent-shell-inspect-session-requires-current-advertised-client ()
+  "A status read cannot overwrite newer account or session state."
+  (with-temp-buffer
+    (setq-local major-mode 'agent-shell-mode)
+    (let (calls displayed)
+      (setq-local agent-shell--state (agent-shell--make-state :buffer (current-buffer)))
+      (map-put! agent-shell--state :client '((:id . "original")))
+      (map-put! agent-shell--state :session '((:id . "session")))
+      (cl-letf (((symbol-function 'acp-send-request)
+                 (lambda (&rest args) (push args calls)))
+                ((symbol-function 'agent-shell-cwd) (lambda () default-directory))
+                ((symbol-function 'agent-shell--format-auth-status)
+                 (lambda (status) (setq displayed status) "Test account")))
+        (should-error (agent-shell-show-auth-status) :type 'user-error)
+        (should-error (agent-shell-show-session-options) :type 'user-error)
+        (should-not calls)
+        (agent-shell--record-capabilities
+         agent-shell--state '((agentCapabilities (auth (status)) (sessionCapabilities (options)))))
+        (agent-shell-show-session-options)
+        (let ((request (plist-get (car calls) :request)))
+          (should (equal (map-elt request :method) "session/options"))
+          (should (equal (map-nested-elt request '(:params sessionId)) "session")))
+        (agent-shell-show-auth-status)
+        (should (equal (map-elt (plist-get (car calls) :request) :method) "auth/status"))
+        (map-put! agent-shell--state :client '((:id . "new")))
+        (funcall (plist-get (car calls) :on-success) '((state . "authenticated")))
+        (should-not displayed)))))
+
+(ert-deftest agent-shell-compactions-without-identifiers-stay-separate ()
+  "Each compaction without an identifier keeps its own entry and summary."
+  (agent-shell-tests--with-persistent-prompt-shell
+   (lambda ()
+     (dolist (summary '("First summary" "Second summary"))
+       (dolist (update `(((sessionUpdate . "compaction_update") (status . "in_progress"))
+                         ((sessionUpdate . "compaction_update") (status . "completed")
+                          (summary . [((type . "text") (text . ,summary))]))))
+         (agent-shell--on-notification
+          :state agent-shell--state
+          :acp-notification `((method . "session/update")
+                              (params (sessionId . "s") (update . ,update))))))
+     (let ((text (buffer-string)))
+       (should (= 2 (with-temp-buffer
+                      (insert text)
+                      (how-many "Context compaction" (point-min) (point-max)))))
+       (should (string-search "First summary" text))
+       (should (string-search "Second summary" text))
+       (should-not (string-search "in progress" text))))))
+
+(ert-deftest agent-shell-restored-plan-update-ends-user-prompt ()
+  "A replayed response holding only a plan update still separates two prompts."
+  (let ((state (agent-shell--make-state)))
+    (map-put! state :pending-restore (agent-shell--make-pending-restore))
+    (dolist (type '("user_message_chunk" "plan_update" "user_message_chunk"))
+      (agent-shell--append-restore-notification
+       state `((method . "session/update") (params (update (sessionUpdate . ,type))))))
+    (should (= 2 (length (agent-shell--pop-pending-restore state))))))
 
 (provide 'agent-shell-tests)
 ;;; agent-shell-tests.el ends here

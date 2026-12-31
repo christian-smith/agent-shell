@@ -217,5 +217,52 @@ asked something, the input is left to the next-turn queue."
   (let ((prompt '((:method . "session/prompt") (:params . ((sessionId . "s"))))))
     (should (eq (agent-shell-antigravity--system-prompt-to-meta prompt) prompt))))
 
+(ert-deftest agent-shell-antigravity-session-system-prompts-preserve-metadata ()
+  "Forks and other session requests append instructions without modifying their input."
+  (dolist (method '("session/new" "session/load" "session/resume" "session/fork"))
+    (let* ((request `((:method . ,method)
+                      (:params . ((cwd . "/example")
+                                  (sessionId . "original")
+                                  (_meta . ((other . "keep")
+                                            (antigravity . ((eagerMcpServers . ["example"])
+                                                            (systemPrompt . ((append . "old")
+                                                                             (other . "setting")))))))
+                                  (systemPrompt . ((content . [((type . "text") (text . "First"))
+                                                              ((type . "text") (text . "Second"))])))))))
+           (original (copy-tree request t))
+           (converted (agent-shell-antigravity--system-prompt-to-meta request)))
+      (should (equal request original))
+      (should-not (map-nested-elt converted '(:params systemPrompt)))
+      (should (equal (map-nested-elt converted '(:params _meta antigravity systemPrompt append))
+                     "First\n\nSecond"))
+      (should (equal (map-nested-elt converted '(:params _meta antigravity systemPrompt other))
+                     "setting"))
+      (should (equal (map-nested-elt converted '(:params _meta antigravity eagerMcpServers))
+                     ["example"]))
+      (should (equal (map-nested-elt converted '(:params _meta other)) "keep"))
+      (should (equal (map-nested-elt converted '(:params sessionId)) "original")))))
+
+(ert-deftest agent-shell-antigravity-client-preserves-user-decorator ()
+  "A user decorator runs before Antigravity adapts the session request."
+  (with-temp-buffer
+    (let ((agent-shell-antigravity-authentication
+           (agent-shell-antigravity-make-authentication :none t))
+          decorated)
+      (cl-letf (((symbol-function 'agent-shell--make-acp-client)
+                 (lambda (&rest _)
+                   `((:outgoing-request-decorator
+                      . ,(lambda (request)
+                           (setq decorated t)
+                           (map-insert request :params
+                                       (append (acp--make-system-prompt-param :system-prompt "Decorated")
+                                               (map-elt request :params)))))))))
+        (let* ((client (agent-shell-antigravity-make-client :buffer (current-buffer)))
+               (request (funcall (map-elt client :outgoing-request-decorator)
+                                 '((:method . "session/fork") (:params . ((sessionId . "original")))))))
+          (should decorated)
+          (should-not (map-nested-elt request '(:params systemPrompt)))
+          (should (equal (map-nested-elt request '(:params _meta antigravity systemPrompt append))
+                         "Decorated")))))))
+
 (provide 'agent-shell-antigravity-tests)
 ;;; agent-shell-antigravity-tests.el ends here

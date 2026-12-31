@@ -233,7 +233,8 @@ DeepSeek Harness also accepts an acp profile but has a different CLI."
   (when-let* ((program (cl-position-if
                         (lambda (arg)
                           (and (stringp arg)
-                               (member (file-name-base arg) '("opencode" "opencode-private"))))
+                               (member (file-name-base arg)
+                                       '("opencode" "opencode2" "opencode-native" "opencode-private"))))
                         command))
               (index (cl-position "acp" command :start (1+ program) :test #'equal)))
     (append (seq-take command index) '("api") (nthcdr (1+ index) command))))
@@ -330,7 +331,9 @@ Unlike the identifier, this also holds for configurations derived from
       (pcase (map-elt request :method)
         ("initialize" (agent-shell-opencode--negotiate request))
         ((or "session/new" "session/load" "session/resume" "session/fork")
-         (agent-shell-opencode--add-directories request))
+         (if (map-elt state :supports-session-additional-directories)
+             (agent-shell-opencode--add-directories request)
+           request))
         ("session/prompt"
          ;; Nor that a prompt ended with its retry still scheduled.
          (unless (agent-shell-status-display--goal-active-p)
@@ -757,7 +760,8 @@ OpenCode takes a command steered into a turn for ordinary text."
   "Stop work in STATE's session that outlived its prompt.
 Return nil when there is none, leaving a running prompt to the usual
 `session/cancel', which OpenCode ignores otherwise.  Closing a session
-interrupts it and detaches it from the client, so attach it again."
+interrupts it and detaches it from the client, so attach it again.
+Only use this path when closing and resuming are both advertised."
   (agent-shell-goal--stop-writing "the turn was interrupted")
   ;; OpenCode does not report that an interrupt dropped a scheduled retry.
   (when (map-elt state :opencode-retry)
@@ -770,6 +774,8 @@ interrupts it and detaches it from the client, so attach it again."
     t)
    ((and (not (shell-maker-busy))
          (not (agent-shell--active-requests-p state))
+         (map-elt state :supports-session-close)
+         (map-elt state :supports-session-resume)
          (or (agent-shell-status-display--goal-active-p)
              (agent-shell-opencode--background-work state nil)))
     (let* ((client (map-elt state :client))
@@ -928,11 +934,25 @@ Tool input, output, attachments and provider error objects are not retained."
                       (or (map-elt update 'toolCallId) "")
                       (or (map-elt update 'title) "update")
                       (or (map-elt update 'status) "pending"))))
+      ("compaction_summary_chunk"
+       (map-put! child :message-key nil)
+       (when (equal (map-nested-elt update '(content type)) "text")
+         (unless (equal (map-elt child :compaction-summary-id) (map-elt update 'compactionId))
+           (setf (map-elt child :compaction-summary-id) (map-elt update 'compactionId))
+           (agent-shell-opencode--history-append child "\nCompaction summary:\n"))
+         (agent-shell-opencode--history-append child (map-nested-elt update '(content text)))))
       ("compaction_update"
        (map-put! child :message-key nil)
        (when-let* ((status (map-elt update 'status)))
          (agent-shell-opencode--history-append
-          child (format "\nContext compaction: %s\n" (string-replace "_" " " status)))))
+          child (format "\nContext compaction: %s\n" (string-replace "_" " " status))))
+       (when (and (equal (map-elt update 'status) "completed")
+                  (not (equal (map-elt child :compaction-summary-id) (map-elt update 'compactionId))))
+         (dolist (content (append (map-elt update 'summary) nil))
+           (when (equal (map-elt content 'type) "text")
+             (agent-shell-opencode--history-append child (map-elt content 'text)))))
+       (unless (equal (map-elt update 'status) "in_progress")
+         (setf (map-elt child :compaction-summary-id) nil)))
       ("session_info_update"
        (when-let* ((status (map-nested-elt update '(_meta opencode/compaction status))))
          (agent-shell-opencode--history-append child (format "\nContext compaction: %s\n" status)))
@@ -962,7 +982,8 @@ Tool input, output, attachments and provider error objects are not retained."
              (child (or (map-elt children id)
                         (list (cons :id id) (cons :parent-id nil) (cons :depth nil)
                               (cons :title nil) (cons :status 'created) (cons :history "")
-                              (cons :message-key nil) (cons :truncated nil)))))
+                              (cons :message-key nil) (cons :compaction-summary-id nil)
+                              (cons :truncated nil)))))
         (map-put! child :parent-id (map-elt params 'parentSessionId))
         (map-put! child :depth (map-elt params 'depth))
         (setf (map-elt child :updated-at) (float-time))
@@ -1172,6 +1193,8 @@ Sessions open in a shell are not offered."
     (with-current-buffer buffer
       (unless (agent-shell-initialized-p)
         (user-error "Starting agent, please wait"))
+      (unless (map-elt state :supports-session-delete)
+        (user-error "This server does not support deleting sessions"))
       (agent-shell--list-sessions
        :state state :buffer buffer
        :cwd (agent-shell--resolve-path (agent-shell-cwd))

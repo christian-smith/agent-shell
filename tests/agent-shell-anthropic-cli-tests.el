@@ -131,6 +131,7 @@ session response."
            (session (agent-shell-anthropic-cli-tests--open client))
            (initialize (car agent-shell-anthropic-cli-tests--written)))
       (should (equal (map-nested-elt initialize '(request subtype)) "initialize"))
+      (should-not (map-contains-key (map-elt initialize 'request) 'systemPromptSnapshot))
       (should (equal (car agent-shell-anthropic-cli-tests--start-args) "--session-id"))
       (should (equal (map-elt session 'sessionId) (cadr agent-shell-anthropic-cli-tests--start-args)))
       (should (equal (mapcar (lambda (model) (map-elt model 'modelId))
@@ -487,8 +488,92 @@ and task events no longer change it."
                   (((subtype . "error_max_turns") (is_error . t) (errors . ("cap"))) error "cap")
                   (((subtype . "error_max_budget_usd")) stop "max_turn_requests")
                   (((subtype . "success") (stop_reason . "max_tokens")) stop "max_tokens")
+                  (((subtype . "success") (terminal_reason . "aborted_streaming")) stop "cancelled")
+                  (((subtype . "success") (terminal_reason . "aborted_tools")) stop "cancelled")
                   (((subtype . "success") (is_error . t) (result . "boom")) error "boom")))
     (should (equal (agent-shell-anthropic-cli--result-end (car case)) (cdr case)))))
+
+(ert-deftest agent-shell-anthropic-cli-renders-unstreamed-thinking-once ()
+  "Thinking blocks are visible without partial events and never duplicated."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (message '((type . "assistant")
+                     (message . ((id . "cached")
+                                 (content . [((type . "thinking") (thinking . "Consider this"))
+                                             ((type . "text") (text . "Answer"))]))))))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "stream_event") (event . ((type . "message_start") (message . ((id . "cached"))))))
+       '((type . "stream_event")
+         (event . ((type . "content_block_delta") (delta . ((type . "text_delta") (text . ""))))))
+       '((type . "stream_event")
+         (event . ((type . "content_block_delta") (delta . ((type . "thinking_delta") (thinking . "")))))))
+      (agent-shell-anthropic-cli-tests--feed client message message)
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "stream_event") (event . ((type . "message_start") (message . ((id . "live"))))))
+       '((type . "stream_event")
+         (event . ((type . "content_block_delta")
+                   (delta . ((type . "thinking_delta") (thinking . "Streamed thought"))))))
+       '((type . "assistant")
+         (message . ((id . "live")
+                     (content . [((type . "thinking") (thinking . "Streamed thought"))])))))
+      (should (equal (mapcar (lambda (update) (map-nested-elt update '(content text)))
+                            (car updates))
+                     '("Consider this" "Answer" "Streamed thought")))
+      (should (equal (mapcar (lambda (update) (map-elt update 'sessionUpdate)) (car updates))
+                     '("agent_thought_chunk" "agent_message_chunk" "agent_thought_chunk"))))))
+
+(ert-deftest agent-shell-anthropic-cli-ignores-unrelated-session-output ()
+  "Stale and subagent frames cannot alter or complete the current turn."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (map-put! client :current-mode-id "plan")
+    (map-put! client :context-used 42)
+    (let ((updates (agent-shell-anthropic-cli-tests--updates client))
+          (prompt (agent-shell-anthropic-cli-tests--prompt client)))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       '((type . "system") (subtype . "status") (session_id . "stale") (permissionMode . "manual"))
+       '((type . "system") (subtype . "status") (parent_tool_use_id . "child") (permissionMode . "manual"))
+       '((type . "assistant") (session_id . "stale")
+         (message . ((content . [((type . "text") (text . "Old answer"))])
+                     (usage . ((input_tokens . 999))))))
+       '((type . "result") (session_id . "stale") (subtype . "success") (total_cost_usd . 99))
+       '((type . "result") (parent_tool_use_id . "child") (subtype . "success")))
+      (should-not (cadr prompt))
+      (should-not (car updates))
+      (should (= (map-elt client :context-used) 42))
+      (should (equal (map-elt client :current-mode-id) "plan"))
+      (agent-shell-anthropic-cli-tests--feed client '((type . "result") (subtype . "success")))
+      (should (eq (car (cadr prompt)) :success)))))
+
+(ert-deftest agent-shell-anthropic-cli-permission-mode-acknowledgement ()
+  "The accepted permission mode is authoritative, including manual's alias."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let ((session (agent-shell-anthropic-cli-tests--open
+                    client '((current_permission_mode . "manual")))))
+      (should (equal (map-nested-elt session '(modes currentModeId)) "default"))
+      (should (seq-find (lambda (mode) (equal (map-elt mode 'id) "auto"))
+                        (map-nested-elt session '(modes availableModes)))))
+    (let (success failure)
+      (agent-shell-anthropic-cli-send-request
+       :client client
+       :request '((:method . "session/set_mode") (:params . ((modeId . "auto"))))
+       :on-success (lambda (_) (setq success t))
+       :on-failure (lambda (error _raw) (setq failure error)))
+      (agent-shell-anthropic-cli-tests--reply client '((mode . "manual")))
+      (should-not success)
+      (should (string-match-p "kept permission mode default" (map-elt failure 'message)))
+      (should (equal (map-elt client :current-mode-id) "default")))
+    (let (success)
+      (agent-shell-anthropic-cli-send-request
+       :client client
+       :request '((:method . "session/set_mode") (:params . ((modeId . "default"))))
+       :on-success (lambda (_) (setq success t)))
+      (agent-shell-anthropic-cli-tests--reply client '((mode . "manual")))
+      (should success))))
 
 (ert-deftest agent-shell-anthropic-cli-steering-waits-for-its-result ()
   "A steer is acknowledged on replay and the turn settles only on its own result."
@@ -818,11 +903,12 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
       (should (eq (car (cadr sent)) :success)))))
 
 (ert-deftest agent-shell-anthropic-cli-launch-flags ()
-  "MCP servers and the system prompt become flags; fork starts a new session."
+  "MCP servers, directories and the system prompt become launch flags."
   (agent-shell-anthropic-cli-tests--with-client
     (agent-shell-anthropic-cli-tests--open
      client nil "session/new"
      '((cwd . "/tmp")
+       (additionalDirectories . ["/tmp/docs" "/tmp/source with spaces"])
        (mcpServers . [((name . "docs") (command . "docs-mcp") (args . ["--x"])
                        (env . [((name . "TOKEN") (value . "t"))]))
                       ((type . "http") (name . "web") (url . "https://example.test/mcp")
@@ -830,7 +916,13 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
        (systemPrompt . ((mode . "append") (content . [((type . "text") (text . "Be brief."))])))))
     (let* ((args agent-shell-anthropic-cli-tests--start-args)
            (mcp (json-parse-string (cadr (member "--mcp-config" args)) :object-type 'alist)))
+      (should (map-contains-key (map-elt (car agent-shell-anthropic-cli-tests--written) 'request)
+                               'systemPromptSnapshot))
+      (should-not (map-nested-elt (car agent-shell-anthropic-cli-tests--written)
+                                '(request systemPromptSnapshot)))
       (should (equal (cadr (member "--append-system-prompt" args)) "Be brief."))
+      (should (equal (seq-take (member "--add-dir" args) 4)
+                     '("--add-dir" "/tmp/docs" "--add-dir" "/tmp/source with spaces")))
       (should (equal (map-nested-elt mcp '(mcpServers docs command)) "docs-mcp"))
       (should (equal (map-nested-elt mcp '(mcpServers docs env TOKEN)) "t"))
       (should (equal (map-nested-elt mcp '(mcpServers web type)) "http"))))
@@ -840,6 +932,51 @@ ANSWERS is a list consumed in order; the symbol `quit' signals a quit."
       (should (equal (seq-take agent-shell-anthropic-cli-tests--start-args 5)
                      `("--resume" "old" "--fork-session" "--session-id" ,(map-elt session 'sessionId))))
       (should-not (equal (map-elt session 'sessionId) "old")))))
+
+(ert-deftest agent-shell-anthropic-cli-advertises-session-capabilities ()
+  "Session lifecycle support uses ACP's nested object markers."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let (response)
+      (agent-shell-anthropic-cli-send-request
+       :client client :request '((:method . "initialize"))
+       :on-success (lambda (result) (setq response result)))
+      (agent-shell-anthropic-cli-tests--await response)
+      (let* ((wire (json-serialize response))
+             (parsed (json-parse-string wire :object-type 'alist))
+             (capabilities (map-nested-elt parsed '(agentCapabilities sessionCapabilities))))
+        (dolist (key '(list resume fork systemPrompt additionalDirectories))
+          (should (map-contains-key capabilities key))
+          (should (null (map-elt capabilities key))))
+        (should-not (map-contains-key parsed 'sessionCapabilities))
+        (should (eq (map-nested-elt parsed '(agentCapabilities mcpCapabilities http)) t))
+        (should (eq (map-nested-elt parsed '(agentCapabilities mcpCapabilities sse)) t))))))
+
+(ert-deftest agent-shell-anthropic-cli-rejects-unsupported-system-prompts ()
+  "Unsupported prompt modes and blocks fail before launching Claude Code."
+  (dolist (prompt '(((mode . "override") (content . [((type . "text") (text . "Replace"))]))
+                    ((mode . "unknown") (content . [((type . "text") (text . "Unknown"))]))
+                    ((mode . "append") (content . [((type . "image") (data . "AAAA"))]))))
+    (agent-shell-anthropic-cli-tests--with-client
+      (let (failure)
+        (agent-shell-anthropic-cli-send-request
+         :client client
+         :request `((:method . "session/new") (:params . ((cwd . "/tmp") (systemPrompt . ,prompt))))
+         :on-failure (lambda (error _raw) (setq failure error)))
+        (should failure)
+        (should (zerop agent-shell-anthropic-cli-tests--starts))))))
+
+(ert-deftest agent-shell-anthropic-cli-running-session-does-not-ignore-launch-options ()
+  "Loading a running session rejects launch options it cannot apply."
+  (agent-shell-anthropic-cli-tests--with-client
+    (let ((session (agent-shell-anthropic-cli-tests--open client)) failure)
+      (agent-shell-anthropic-cli-send-request
+       :client client
+       :request `((:method . "session/load")
+                  (:params . ((sessionId . ,(map-elt session 'sessionId)) (cwd . "/tmp")
+                              (additionalDirectories . ["/tmp/new"]))))
+       :on-failure (lambda (error _raw) (setq failure error)))
+      (should (string-match-p "Cannot change" (map-elt failure 'message)))
+      (should (= agent-shell-anthropic-cli-tests--starts 1)))))
 
 (ert-deftest agent-shell-anthropic-cli-retries-without-rejected-option ()
   "Claude Code that rejects an optional flag at startup is started without it."
@@ -1220,6 +1357,30 @@ which is not the reset's `new_conversation_id'."
         (agent-shell-anthropic-cli-tests--prompt client "Again")
         (should (equal agent-shell-anthropic-cli-tests--start-args (list "--resume" new)))))))
 
+(ert-deftest agent-shell-anthropic-cli-reset-adopts-session-from-result ()
+  "After a reset, a result alone names the new session and ends the prompt.
+Late output of the old session does not, and a stale result after the
+switch is ignored."
+  (agent-shell-anthropic-cli-tests--with-client
+    (agent-shell-anthropic-cli-tests--open client)
+    (let ((old (map-elt client :session-id))
+          (sent (agent-shell-anthropic-cli-tests--prompt client "/clear")))
+      (agent-shell-anthropic-cli-tests--feed
+       client
+       `((type . "conversation_reset") (session_id . ,old))
+       `((type . "system") (subtype . "status") (session_id . ,old)))
+      (should (equal (map-elt client :session-id) old))
+      (agent-shell-anthropic-cli-tests--feed
+       client `((type . "result") (subtype . "success") (session_id . "new")
+                (user_message_uuid . ,(map-elt (car sent) 'uuid))))
+      (should (eq (car (cadr sent)) :success))
+      (should (equal (map-elt client :session-id) "new"))
+      (let ((next (agent-shell-anthropic-cli-tests--prompt client)))
+        (agent-shell-anthropic-cli-tests--feed
+         client `((type . "result") (subtype . "success") (session_id . ,old)))
+        (should-not (cadr next))
+        (should (equal (map-elt client :session-id) "new"))))))
+
 (defconst agent-shell-anthropic-cli-tests--session "11111111-2222-4333-8444-555555555555"
   "Session ID of the test transcript.")
 
@@ -1415,7 +1576,7 @@ which is not the reset's `new_conversation_id'."
       (should-not response)
       (agent-shell-anthropic-cli-tests--await response)
       (should (eq (map-nested-elt response '(agentCapabilities promptCapabilities image)) t))
-      (should (assq 'resume (map-elt response 'sessionCapabilities))))))
+      (should (assq 'resume (map-nested-elt response '(agentCapabilities sessionCapabilities)))))))
 
 (ert-deftest agent-shell-anthropic-cli-refreshes-commands ()
   "Command pushes replace completion entries, including removing all commands."
@@ -1460,9 +1621,12 @@ which is not the reset's `new_conversation_id'."
       (agent-shell-anthropic-cli-tests--feed
        client '((type . "result") (subtype . "success") (is_error . :json-false)
                 (usage . ((input_tokens . 10) (output_tokens . 5)
+                          (output_tokens_details . ((thinking_tokens . 3)))
                           (cache_read_input_tokens . 100) (cache_creation_input_tokens . 20)))
                 (total_cost_usd . 0.25)))
       (should (= (map-nested-elt (cdr (cadr sent)) '(usage totalTokens)) 135))
+      (should (= (map-nested-elt (cdr (cadr sent)) '(usage inputTokens)) 130))
+      (should (= (map-nested-elt (cdr (cadr sent)) '(usage thoughtTokens)) 3))
       (agent-shell-anthropic-cli-tests--prompt client)
       (agent-shell-anthropic-cli-tests--feed
        client '((type . "result") (subtype . "success") (is_error . :json-false)
