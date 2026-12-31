@@ -36,23 +36,33 @@
 (require 'seq)
 
 (declare-function agent-shell--display-buffer "agent-shell")
+(declare-function agent-shell--global-file "agent-shell")
 (declare-function agent-shell--resolve-config-designator "agent-shell")
 (declare-function agent-shell--start "agent-shell")
 (declare-function agent-shell--upgrade-base-buffer-name "agent-shell-buffer-name")
 (declare-function agent-shell-buffers "agent-shell")
 (declare-function agent-shell-cwd "agent-shell-project")
+(declare-function agent-shell-last-activity-time "agent-shell")
 (declare-function agent-shell-viewport--show-buffer "agent-shell-viewport")
 
 (defvar agent-shell--state)
 (defvar agent-shell-buffer-name-format)
 (defvar agent-shell-prefer-viewport-interaction)
 
-(defvar agent-shell--saved-sessions-file
-  (locate-user-emacs-file "agent-shell/sessions.eld")
-  "File holding the sessions of shells open when Emacs last exited.
+(defcustom agent-shell-remember-sessions t
+  "Whether to save open sessions and offer to restore them later.
 
-Kept up to date while shells run (see `agent-shell--schedule-save-sessions'),
-so it survives Emacs crashing too.")
+When non-nil, the sessions of open shells are saved automatically, and
+starting a shell after restarting Emacs offers to restore them.
+
+Set to nil if running multiple Emacs instances, as they share the same
+saved sessions.  Otherwise, an instance may offer to restore sessions
+still open in another, or overwrite that instance's saved sessions.
+
+`agent-shell-save-sessions' and `agent-shell-restore-sessions' work
+either way."
+  :type 'boolean
+  :group 'agent-shell)
 
 (defvar agent-shell--emacs-exiting nil
   "Non-nil once Emacs is exiting, so killing shells keeps them saved.")
@@ -88,7 +98,8 @@ For example, for a Claude Code shell in ~/proj/, returns
     (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
     (:cwd . \"/Users/me/proj/\")
     (:buffer-name . \"Claude Code @ proj\")
-    (:fixed-name . nil))"
+    (:fixed-name . nil)
+    (:last-activity-time . (26935 12345 0 0)))"
   (with-current-buffer shell-buffer
     (when-let* ((session-id (map-nested-elt agent-shell--state '(:session :id)))
                 ((or (map-elt agent-shell--state :supports-session-load)
@@ -104,7 +115,8 @@ For example, for a Claude Code shell in ~/proj/, returns
             (cons :buffer-name (or (when (functionp agent-shell-buffer-name-format)
                                      (map-elt agent-shell--state :base-buffer-name))
                                    (buffer-name)))
-            (cons :fixed-name (eq agent-shell-buffer-name-format 'fixed))))))
+            (cons :fixed-name (eq agent-shell-buffer-name-format 'fixed))
+            (cons :last-activity-time (agent-shell-last-activity-time))))))
 
 (cl-defun agent-shell--write-sessions (&key sessions file)
   "Write SESSIONS to FILE, replacing its contents.
@@ -120,27 +132,39 @@ holds:
     (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
     (:cwd . \"/Users/me/proj/\")
     (:buffer-name . \"Claude Code @ proj\")
-    (:fixed-name . nil)))"
+    (:fixed-name . nil)
+    (:last-activity-time . (26935 12345 0 0))))"
   (make-directory (file-name-directory (expand-file-name file)) t)
   (with-temp-file file
     (let ((print-length nil)
           (print-level nil))
       (prin1 sessions (current-buffer)))))
 
+(defun agent-shell--saved-sessions-file ()
+  "Return the file holding the sessions of shells open when Emacs last exited.
+
+Kept up to date while shells run (see `agent-shell--schedule-save-sessions'),
+so it survives Emacs crashing too.
+
+For example, \"/home/user/.emacs.d/agent-shell/sessions.eld\"."
+  (agent-shell--global-file "sessions.eld"))
+
 (defun agent-shell--save-sessions ()
   "Save the restorable sessions of all shells for the next Emacs.
 
 Written to `agent-shell--saved-sessions-file' (see
 `agent-shell--write-sessions'), replacing any saved earlier.  With none
-to save, the file is deleted instead.  Skipped in batch mode."
-  (unless noninteractive
+to save, the file is deleted instead.  Skipped in batch mode and when
+`agent-shell-remember-sessions' is nil, leaving the file as is."
+  (when (and agent-shell-remember-sessions
+             (not noninteractive))
     (with-demoted-errors "agent-shell: Could not save sessions: %S"
       (if-let* ((sessions (seq-keep #'agent-shell--restorable-session
                                     (agent-shell-buffers))))
           (agent-shell--write-sessions :sessions sessions
-                                       :file agent-shell--saved-sessions-file)
-        (when (file-exists-p agent-shell--saved-sessions-file)
-          (delete-file agent-shell--saved-sessions-file))))))
+                                       :file (agent-shell--saved-sessions-file))
+        (when (file-exists-p (agent-shell--saved-sessions-file))
+          (delete-file (agent-shell--saved-sessions-file)))))))
 
 (defun agent-shell--schedule-save-sessions ()
   "Schedule saving sessions as `agent-shell--save-sessions' does.
@@ -180,7 +204,8 @@ For example, with one Claude Code shell saved, returns
      (:session-id . \"3f2a9c1e-7b4d-4e8a-9f10-2c6d8e5b1a77\")
      (:cwd . \"/Users/me/proj/\")
      (:buffer-name . \"Claude Code @ proj\")
-     (:fixed-name . nil)))"
+     (:fixed-name . nil)
+     (:last-activity-time . (26935 12345 0 0))))"
   (when (file-readable-p file)
     (with-temp-buffer
       (insert-file-contents file)
@@ -226,7 +251,8 @@ gives a buffer list starting:
 SESSIONS is a list of `agent-shell--restorable-session' values.
 
 Each shell starts in the background, in its original directory and
-under its original buffer name (unless that name is taken).  The first
+under its original buffer name (unless that name is taken), keeping its
+last activity time (see `agent-shell-last-activity-time').  The first
 one is displayed, and all of them move to the top of the buffer list,
 in their original order.  `agent-shell-session-restore-verbosity'
 decides how much of each conversation is shown.
@@ -274,6 +300,7 @@ directory, returns 2 shells and reports:
                        ;; Only a name restored as saved can stay fixed.
                        :fixed-buffer-name (and buffer-name
                                                (map-elt session :fixed-name))
+                       :last-activity-time (map-elt session :last-activity-time)
                        :new-session t
                        :no-focus t)
                       shells))
@@ -311,13 +338,13 @@ See `agent-shell-restore-sessions' to restore sessions saved with
   (interactive)
   (let ((sessions (or (seq-remove #'agent-shell--session-open-p
                                   (agent-shell--read-saved-sessions
-                                   agent-shell--saved-sessions-file))
+                                   (agent-shell--saved-sessions-file)))
                       (user-error "No sessions to restore"))))
     (when (y-or-n-p (format "Restore %d agent-shell session%s?"
                             (seq-length sessions)
                             (if (= (seq-length sessions) 1) "" "s")))
       (agent-shell--restore-sessions sessions))
-    (delete-file agent-shell--saved-sessions-file)))
+    (delete-file (agent-shell--saved-sessions-file))))
 
 ;;;###autoload
 (defun agent-shell-save-sessions (file)
@@ -375,11 +402,13 @@ another command.
 
 Also offered before starting any shell (see `agent-shell--start'), as
 saving that shell's session would otherwise overwrite them.  Skipped in
-batch mode and while restoring."
-  (when (and (not noninteractive)
+batch mode, while restoring and when `agent-shell-remember-sessions' is
+nil."
+  (when (and agent-shell-remember-sessions
+             (not noninteractive)
              (not agent-shell--restoring-sessions)
              (not (agent-shell-buffers))
-             (agent-shell--read-saved-sessions agent-shell--saved-sessions-file))
+             (agent-shell--read-saved-sessions (agent-shell--saved-sessions-file)))
     (agent-shell-restore-all-sessions)
     (agent-shell-buffers)))
 

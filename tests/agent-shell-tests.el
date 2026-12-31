@@ -309,7 +309,6 @@
                     (agent-shell--make-button
                      :text "Allow (y)"
                      :help "help"
-                     :kind 'permission
                      :action #'ignore))
                    " Allow (y) ")))
 
@@ -320,7 +319,6 @@
                     (agent-shell--make-button
                      :text "Allow (y)"
                      :help "help"
-                     :kind 'permission
                      :action #'ignore))
                    "[ Allow (y) ]"))))
 
@@ -1935,6 +1933,41 @@ compose buffer keeps its draft in place and stays in edit mode."
           ;; No snapshot is needed since nothing was wiped.
           (should-not agent-shell-viewport--compose-snapshot))))))
 
+(ert-deftest agent-shell-viewport-search-history-test ()
+  "Candidates are offered newest first, without repeats."
+  (let ((agent-shell-header-style 'graphical)
+        (shell-buffer (generate-new-buffer " *test-shell*"))
+        (offered))
+    (unwind-protect
+        (cl-letf (((symbol-function 'agent-shell-viewport--shell-buffer)
+                   (lambda (&rest _) shell-buffer))
+                  ((symbol-function 'agent-shell-viewport--position)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'agent-shell-viewport--update-header)
+                   (lambda (&rest _) nil))
+                  ((symbol-function 'completing-read)
+                   (lambda (_prompt collection &rest _)
+                     ;; Completion UIs query from the minibuffer, where
+                     ;; `comint-input-ring' isn't the shell's.
+                     (with-temp-buffer
+                       (setq offered
+                             (funcall (completion-metadata-get
+                                       (completion-metadata "" collection nil)
+                                       'display-sort-function)
+                                      (all-completions "" collection))))
+                     "cc")))
+          (with-current-buffer shell-buffer
+            (setq-local comint-input-ring (make-ring 10))
+            (seq-do (lambda (input)
+                      (ring-insert comint-input-ring input))
+                    '("bbb" "a" "" "cc" "a")))
+          (with-temp-buffer
+            (agent-shell-viewport-edit-mode)
+            (agent-shell-viewport-search-history)
+            (should (equal offered '("a" "cc" "bbb")))
+            (should (equal (buffer-string) "cc"))))
+      (kill-buffer shell-buffer))))
+
 (ert-deftest agent-shell-viewport-compose-send-and-dismiss-test ()
   "Composed prompts are sent, cleared, and dismissed or kept.
 
@@ -3389,6 +3422,71 @@ Weekly limit    16% █░░░░░░░
 
 Cost          $8.90"))
   (should (equal (agent-shell--format-usage-table nil) "")))
+
+(ert-deftest agent-shell--format-quota-countdown-test ()
+  "Test `agent-shell--format-quota-countdown' reads in minutes at most two units."
+  (let ((now (agent-shell-tests--local-time 14 12)))
+    (dolist (case '((0 . "now")
+                    (59 . "now")
+                    (-59 . "now")
+                    (60 . "in 1m")
+                    (2700 . "in 45m")
+                    (3600 . "in 1h")
+                    (8100 . "in 2h 15m")
+                    (86400 . "in 1d")
+                    (273600 . "in 3d 4h")
+                    (-90 . "1m ago")
+                    (-10800 . "3h ago")
+                    (-187200 . "2d ago")))
+      (should (equal (agent-shell--format-quota-countdown (time-add now (car case)) now)
+                     (cdr case))))))
+
+(ert-deftest agent-shell--usage-countdown-refresh-test ()
+  "Test only the latest usage fragment's reset times count down."
+  (let* ((now (agent-shell-tests--local-time 14 12))
+         (usage-table (lambda (request-count)
+                        (agent-shell-ui-update-fragment
+                         (agent-shell-ui-make-fragment-model
+                          :namespace-id request-count
+                          :block-id (format "%s-usage" request-count)
+                          :label-left "Usage"
+                          :body (agent-shell--format-usage-table
+                                 (agent-shell--usage-groups
+                                  (list (cons :quota (list (list (cons :name "5-hour limit")
+                                                                 (cons :used-percent 2)
+                                                                 (cons :resets-at (time-add now 2700))))))
+                                  now)))
+                         :expanded t
+                         :no-undo t)))
+         (countdowns (lambda ()
+                       (seq-map (lambda (overlay)
+                                  (list (buffer-substring-no-properties (overlay-start overlay)
+                                                                        (overlay-end overlay))
+                                        (overlay-get overlay 'display)
+                                        (map-elt (get-text-property (overlay-start overlay)
+                                                                    'agent-shell-ui-state)
+                                                 :qualified-id)))
+                                (seq-filter (lambda (overlay)
+                                              (overlay-get overlay 'agent-shell-usage-countdown))
+                                            (overlays-in (point-min) (point-max)))))))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'current-time) (lambda () now))
+                ((symbol-function 'run-with-timer) #'ignore))
+        (setq-local agent-shell--state (list (cons :usage-fragment-request-count 1)))
+        (funcall usage-table 1)
+        (agent-shell--usage-countdown-refresh)
+        (should (equal (funcall countdowns)
+                       '(("     12:45" "    in 45m" "1-1-usage"))))
+        ;; A newer fragment takes over, and the older one keeps its time.
+        (funcall usage-table 2)
+        (map-put! agent-shell--state :usage-fragment-request-count 2)
+        (agent-shell--usage-countdown-refresh)
+        (should (equal (funcall countdowns)
+                       '(("     12:45" "    in 45m" "2-2-usage"))))
+        ;; A latest fragment without reset times leaves older ones alone.
+        (map-put! agent-shell--state :usage-fragment-request-count 3)
+        (agent-shell--usage-countdown-refresh)
+        (should-not (funcall countdowns))))))
 
 (ert-deftest agent-shell--quota-update-test ()
   "Test quota/status_update is stored and only refreshes the last turn's usage."
@@ -5500,6 +5598,55 @@ so the command must not append a second time."
       (when (and test-buffer (buffer-live-p test-buffer))
         (kill-buffer test-buffer)))))
 
+(cl-defun agent-shell-tests--started-scroll-conservatively (&key mode-hook)
+  "Return a new shell's `scroll-conservatively', with MODE-HOOK run in it."
+  (let ((test-buffer nil)
+        (fake-process (start-process "fake-agent" nil "cat")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'shell-maker-start-v2)
+                   (lambda (&rest _args)
+                     (setq test-buffer (generate-new-buffer "*test-agent-shell*"))
+                     (with-current-buffer test-buffer
+                       (setq major-mode 'agent-shell-mode)
+                       (when mode-hook
+                         (funcall mode-hook)))
+                     test-buffer))
+                  ((symbol-function 'shell-maker--process) (lambda () fake-process))
+                  ((symbol-function 'agent-shell--finish-output) #'ignore)
+                  ((symbol-function 'agent-shell--handle) #'ignore)
+                  (agent-shell-file-completion-enabled nil))
+          (buffer-local-value
+           'scroll-conservatively
+           (agent-shell--start :config `((:buffer-name . "test-agent")
+                                         (:client-maker . ,(lambda (_buffer)
+                                                             '((:command . "cat")))))
+                               :no-focus t
+                               :new-session t)))
+      (when (process-live-p fake-process)
+        (delete-process fake-process))
+      (when (buffer-live-p test-buffer)
+        (kill-buffer test-buffer)))))
+
+(ert-deftest agent-shell--start-never-recenters-point-test ()
+  "A shell scrolls just enough to keep point visible.
+Emacs never recenters for values above 100."
+  (should (> (agent-shell-tests--started-scroll-conservatively) 100)))
+
+(ert-deftest agent-shell--start-keeps-mode-hook-scroll-conservatively-test ()
+  "A value set from `agent-shell-mode-hook' wins."
+  (should (= (agent-shell-tests--started-scroll-conservatively
+              :mode-hook (lambda ()
+                           (setq-local scroll-conservatively 7)))
+             7)))
+
+(ert-deftest agent-shell-viewport-view-mode-never-recenters-point-test ()
+  "The viewport scrolls just enough to keep point visible.
+Emacs never recenters for values above 100."
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+      (agent-shell-viewport-view-mode)
+      (should (> scroll-conservatively 100)))))
+
 (ert-deftest agent-shell--start-snapshots-dynamic-session-strategy ()
   "Starting a shell should localize the effective session strategy."
   (let ((test-buffer nil)
@@ -6933,7 +7080,8 @@ A decorator returning nil or erroring leaves the request unchanged."
                                (:models . nil)
                                (:mode-id . nil)
                                (:modes . nil)))))
-    (cl-letf (((symbol-function 'agent-shell--state)
+    (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--state)
                (lambda () agent-shell--state))
               ((symbol-function 'agent-shell--context-usage-indicator)
                (lambda () nil))
@@ -6952,6 +7100,72 @@ A decorator returning nil or erroring leaves the request unchanged."
         (should (string-match-p ">1/3</tspan>" svg-data))
         (should (string-match-p "<tspan[^>]*fill=\"#00ff00\"[^>]*>Edit"
                                 svg-data))))))
+
+;;; Tests for agent-shell--global-file
+
+(ert-deftest agent-shell--global-file-test ()
+  "Test COMPONENTS are joined under `shell-maker-root-path'."
+  (let ((shell-maker-root-path "/state/"))
+    (should (equal (agent-shell--global-file "sessions.eld")
+                   (expand-file-name "/state/agent-shell/sessions.eld")))
+    (should (equal (agent-shell--global-file "links" "opened.eld")
+                   (expand-file-name "/state/agent-shell/links/opened.eld")))))
+
+(ert-deftest agent-shell-welcome-message-tracks-links-under-root-path-test ()
+  "Test the welcome message tracks opened links under `shell-maker-root-path'."
+  (let ((shell-maker-root-path "/state/")
+        (tracking-files nil))
+    (cl-letf (((symbol-function 'agent-shell-markdown-convert)
+               (lambda (markdown &rest args)
+                 (push (plist-get args :tracking-file) tracking-files)
+                 markdown)))
+      (agent-shell-welcome-message nil)
+      (should (equal tracking-files
+                     (list (expand-file-name
+                            "/state/agent-shell/markdown-links.eld")))))))
+
+;;; Tests for agent-shell--migrate-history
+
+(ert-deftest agent-shell--migrate-history-test ()
+  "Test history moves next to other global files, never overwriting one."
+  (let* ((shell-maker-root-path (make-temp-file "root" t))
+         (old (expand-file-name "agent/history" shell-maker-root-path))
+         (new (shell-maker-history-file-path
+               (agent-shell--make-shell-maker-config)))
+         (noninteractive nil))
+    (should (equal new (agent-shell--global-file "history")))
+    ;; Nothing to move.
+    (agent-shell--migrate-history)
+    (should-not (file-exists-p new))
+    (make-directory (file-name-directory old))
+    (write-region "old" nil old nil 'silent)
+    (let ((noninteractive t))
+      (agent-shell--migrate-history))
+    (should-not (file-exists-p new))
+    (agent-shell--migrate-history)
+    (should-not (file-exists-p old))
+    (should (equal (with-temp-buffer
+                     (insert-file-contents new)
+                     (buffer-string))
+                   "old"))
+    (write-region "older" nil old nil 'silent)
+    (agent-shell--migrate-history)
+    (should (file-exists-p old))
+    (should (equal (with-temp-buffer
+                     (insert-file-contents new)
+                     (buffer-string))
+                   "old"))))
+
+;;; Tests for agent-shell-cache-dir
+
+(ert-deftest agent-shell-cache-dir-falls-back-to-root-path-test ()
+  "Test systems without a cache location use `shell-maker-root-path'."
+  (let ((shell-maker-root-path "/state/")
+        (system-type 'haiku)
+        (process-environment (cons "XDG_CACHE_HOME" process-environment)))
+    (cl-letf (((symbol-function 'make-directory) #'ignore))
+      (should (equal (agent-shell-cache-dir "content")
+                     (expand-file-name "/state/cache/agent-shell/content"))))))
 
 ;;; Tests for agent-shell--dot-subdir-in-repo
 
@@ -7153,6 +7367,77 @@ ran in, and :inserted, the shell buffer the image was inserted into."
                     (lambda () (agent-shell-send-clipboard-image pick-shell)))))
       (should (eq (map-elt buffers :dot-subdir) (map-elt buffers :shell)))
       (should (eq (map-elt buffers :inserted) (map-elt buffers :shell))))))
+
+;; Not valid UTF-8, so saving it with any conversion would alter it.
+(defconst agent-shell-test--png-bytes (unibyte-string #x89 ?P ?N ?G ?\r ?\n #x1a ?\n 0 #xff)
+  "Leading PNG bytes, as read off the clipboard.")
+
+(defun agent-shell-test--save-clipboard-image (targets)
+  "Save a clipboard image with TARGETS on offer and pngpaste installed.
+
+TARGETS is what the clipboard returns for `TARGETS', or the symbol
+`error' to signal an error instead.
+
+Return the saved bytes, or nil if no image was saved.  The fake pngpaste
+saves \"pngpaste\".
+
+For example:
+
+  [TARGETS image/png] => `agent-shell-test--png-bytes'
+  [TARGETS STRING]    => \"pngpaste\"
+  error               => \"pngpaste\""
+  (let ((destination-dir (make-temp-file "agent-shell-clipboard" t)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'gui-get-selection)
+                   (lambda (_selection type)
+                     (cond ((and (eq type 'TARGETS) (eq targets 'error))
+                            (error "Timed out"))
+                           ((eq type 'TARGETS)
+                            targets)
+                           ((eq type 'image/png)
+                            agent-shell-test--png-bytes))))
+                  ((symbol-function 'executable-find)
+                   (lambda (command &rest _)
+                     (equal command "pngpaste")))
+                  ((symbol-function 'call-process)
+                   (lambda (_program _infile _destination _display file-path)
+                     (write-region "pngpaste" nil file-path nil 'silent)
+                     0)))
+          (when-let* ((file-path (agent-shell--save-clipboard-image
+                                  :destination-dir destination-dir
+                                  :no-error t)))
+            (with-temp-buffer
+              (set-buffer-multibyte nil)
+              (insert-file-contents-literally file-path)
+              (buffer-string))))
+      (delete-directory destination-dir t))))
+
+(ert-deftest agent-shell--save-clipboard-image-prefers-emacs-test ()
+  "Emacs saves a clipboard PNG itself, bytes intact, over external utilities."
+  (should (equal (agent-shell-test--save-clipboard-image [TARGETS image/png image/tiff])
+                 agent-shell-test--png-bytes)))
+
+(ert-deftest agent-shell--save-clipboard-image-falls-back-to-command-test ()
+  "External utilities are used when Emacs can't get a PNG off the clipboard."
+  (dolist (targets '(nil STRING [TARGETS STRING] [TARGETS image/tiff] error))
+    (should (equal (agent-shell-test--save-clipboard-image targets)
+                   "pngpaste"))))
+
+(ert-deftest agent-shell--save-clipboard-image-no-handler-test ()
+  "The error lists external utilities only."
+  (let ((agent-shell-clipboard-image-handlers
+         (list (list (cons :available-p #'ignore)
+                     (cons :save #'ignore))
+               (list (cons :command "agent-shell-missing-a")
+                     (cons :save #'ignore))
+               (list (cons :command "agent-shell-missing-b")
+                     (cons :save #'ignore)))))
+    (should (equal (cadr (should-error (agent-shell--save-clipboard-image
+                                        :destination-dir temporary-file-directory)))
+                   "No clipboard image utility found (tried: agent-shell-missing-a, agent-shell-missing-b)"))
+    (should-not (agent-shell--save-clipboard-image
+                 :destination-dir temporary-file-directory
+                 :no-error t))))
 
 (ert-deftest agent-shell-copy-dwim-copies-element-or-region-test ()
   (with-temp-buffer
@@ -7549,7 +7834,8 @@ Scaling an exact cent overshoots it, for example (* 0.07 100) is
                                (:modes . nil)))
                   (:usage . ((:cost-amount . 0.4237)
                              (:cost-currency . "USD")))))
-    (cl-letf (((symbol-function 'agent-shell--state)
+    (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--state)
                (lambda () agent-shell--state))
               ((symbol-function 'agent-shell--context-usage-indicator)
                (lambda () nil))
@@ -7568,6 +7854,34 @@ Scaling an exact cent overshoots it, for example (* 0.07 100) is
                          (agent-shell--svg-fill-color 'agent-shell-secondary))
                  svg-data))))))
 
+(ert-deftest agent-shell--make-header-graphical-without-image-display-test ()
+  "Test graphical header falls back to text if the frame can't display images."
+  (with-temp-buffer
+    (setq-local agent-shell--state
+                `((:agent-config . ((:buffer-name . "Test")
+                                    (:icon-name . "test.png")))
+                  (:session . ((:id . "abc")
+                               (:model-id . nil)
+                               (:models . nil)
+                               (:mode-id . nil)
+                               (:modes . nil)))))
+    (cl-letf (((symbol-function 'display-images-p) #'ignore)
+              ((symbol-function 'agent-shell--fetch-agent-icon)
+               (lambda (_name) (error "Icon should not be fetched")))
+              ((symbol-function 'agent-shell--state)
+               (lambda () agent-shell--state))
+              ((symbol-function 'agent-shell--context-usage-indicator)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--busy-indicator-frame)
+               (lambda () nil))
+              ((symbol-function 'agent-shell--session-id-indicator)
+               (lambda () nil)))
+      (let* ((agent-shell-header-style 'graphical)
+             (agent-shell--header-cache nil)
+             (header (agent-shell--make-header agent-shell--state)))
+        (should (string-match-p "Test" header))
+        (should-not (text-property-not-all 0 (length header) 'display nil header))))))
+
 (ert-deftest agent-shell--make-header-graphical-ignores-image-scaling-factor-test ()
   "Test graphical header image is not scaled by `image-scaling-factor'.
 
@@ -7583,7 +7897,8 @@ displays with wide default fonts would make it overflow the header line."
                                (:models . nil)
                                (:mode-id . nil)
                                (:modes . nil)))))
-    (cl-letf (((symbol-function 'agent-shell--state)
+    (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+              ((symbol-function 'agent-shell--state)
                (lambda () agent-shell--state))
               ((symbol-function 'agent-shell--context-usage-indicator)
                (lambda () nil))
@@ -7599,6 +7914,14 @@ displays with wide default fonts would make it overflow the header line."
         (should (eq (car-safe image) 'image))
         (should (equal (image-property image :scale) 1))))))
 
+(ert-deftest agent-shell--config-icon-skips-fetch-without-image-display-test ()
+  "Don't fetch a picker icon if the selected frame cannot display it."
+  (cl-letf (((symbol-function 'display-images-p) #'ignore)
+            ((symbol-function 'agent-shell--fetch-agent-icon)
+             (lambda (_name) (throw 'fetch 'icon-fetched))))
+    (should-not (catch 'fetch
+                  (agent-shell--config-icon :config '((:icon-name . "test.png")))))))
+
 (ert-deftest agent-shell--config-icon-ignores-image-scaling-factor-test ()
   "Test `agent-shell--config-icon' is not scaled by `image-scaling-factor'.
 
@@ -7609,7 +7932,8 @@ taller than a line."
   (let ((icon-file (make-temp-file "agent-shell-icon" nil ".svg"
                                    "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>")))
     (unwind-protect
-        (cl-letf (((symbol-function 'agent-shell--make-agent-fallback-icon)
+        (cl-letf (((symbol-function 'display-images-p) (lambda (&rest _) t))
+                  ((symbol-function 'agent-shell--make-agent-fallback-icon)
                    (lambda (_name _width) icon-file)))
           (let* ((image-scaling-factor 2.0)
                  (icon (agent-shell--config-icon
@@ -10052,6 +10376,8 @@ A handled notification skips core but still records activity."
         (map-put! state :client (acp-make-client
                                 :command "unused"
                                 :context-buffer (current-buffer)))
+        ;; Notifications only count as activity once prompted.
+        (map-put! state :request-count 1)
         (cl-letf (((symbol-function 'agent-shell--on-notification)
                    (lambda (&rest args)
                      (should (map-elt (plist-get args :acp-notification) 'adapted))
@@ -10060,8 +10386,7 @@ A handled notification skips core but still records activity."
           (dolist (handler (map-nested-elt state '(:client :notification-handlers)))
             (funcall handler '((method . "_example/status")))))
         (should (eq handler-state state))
-        ;; Core is stubbed, so only a handled notification records activity.
-        (should (eq (and (map-elt state :last-activity-time) t) handled))
+        (should (map-elt state :last-activity-time))
         (should (equal (reverse calls)
                        (if handled
                            '(adapter handler)
@@ -10096,6 +10421,8 @@ A claim skips the provider handler and core but still records activity."
         (map-put! state :client (acp-make-client
                                 :command "unused"
                                 :context-buffer (current-buffer)))
+        ;; Notifications only count as activity once prompted.
+        (map-put! state :request-count 1)
         (cl-letf (((symbol-function 'agent-shell--on-notification)
                    (lambda (&rest _args)
                      (push 'core calls))))
@@ -10103,8 +10430,7 @@ A claim skips the provider handler and core but still records activity."
           (dolist (handler (map-nested-elt state '(:client :notification-handlers)))
             (funcall handler '((method . "_example/status")))))
         (should (eq hook-state state))
-        ;; Core is stubbed, so only a claimed notification records activity.
-        (should (eq (and (map-elt state :last-activity-time) t) claimed))
+        (should (map-elt state :last-activity-time))
         (should (equal (reverse calls)
                        (if claimed
                            '(adapter hook)
@@ -11348,7 +11674,7 @@ and its value returned."
   "Return the window start before and after output grows above it.
 
 Shows two blocks, starts the window at the second, then appends to the
-first, with `shell-maker--should-auto-scroll-p' returning FOLLOW-OUTPUT.
+first, following the end when FOLLOW-OUTPUT.
 Returns an alist like:
 
   ((:before . 3021) (:after . 3033))"
@@ -11377,8 +11703,8 @@ Returns an alist like:
                            (line-beginning-position))
                          t)
        (let ((before (window-start)))
-         (cl-letf (((symbol-function 'shell-maker--should-auto-scroll-p)
-                    (lambda () follow-output)))
+         (cl-letf (((symbol-function 'agent-shell--window-scroll-action)
+                    (lambda (_window) (when follow-output 'follow))))
            (agent-shell--update-fragment
             :state agent-shell--state
             :block-id "history"
@@ -11402,6 +11728,632 @@ Point can remain at end while wheel scrolling moves the live end out of
 view, so `eobp' alone must not decide."
   (let ((starts (agent-shell-tests--window-start-after-growing-above)))
     (should (= (map-elt starts :after) (map-elt starts :before)))))
+
+(ert-deftest agent-shell-pin-end-to-window-bottom-test ()
+  "Pinning leaves a single blank line below the end."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (set-window-start (selected-window) (line-beginning-position -3) t)
+      (agent-shell--pin-end-to-window-bottom)
+      (should (= (count-lines (window-start) (point-max))
+                 (1- (window-body-height))))
+      (should (eobp)))))
+
+(ert-deftest agent-shell--print-prompt-pins-end-to-window-bottom-test ()
+  "Submitting shows the new prompt with a blank line below it.
+Holds whatever `scroll-conservatively' is, as other packages reset it."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (setq-local scroll-conservatively 0)
+       (let ((inhibit-read-only t))
+         (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n")
+                 "\n"))
+       (cl-letf (((symbol-function 'shell-maker-prompt) (lambda (_) "Claude> "))
+                 ((symbol-function 'agent-shell--animate-busy-prompt) #'ignore))
+         (agent-shell--print-prompt))
+       (should (eobp))
+       (should (= (count-lines (window-start) (point-max))
+                  (1- (window-body-height)))))
+     :busy t)))
+
+(ert-deftest agent-shell-pin-end-to-window-bottom-avoids-recenter-test ()
+  "Pinning avoids `recenter', which has redisplay move a hidden point.
+That took point off a permission request's button in chat mode."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (let ((recentered nil)
+            (forced nil)
+            (set-start (symbol-function 'set-window-start)))
+        (cl-letf (((symbol-function 'recenter)
+                   (lambda (&rest _) (setq recentered t)))
+                  ((symbol-function 'set-window-start)
+                   (lambda (window start &optional noforce)
+                     (unless noforce
+                       (setq forced t))
+                     (funcall set-start window start noforce))))
+          (agent-shell--pin-end-to-window-bottom))
+        (should-not recentered)
+        (should-not forced)))))
+
+(ert-deftest agent-shell-pin-end-to-window-bottom-short-buffer-test ()
+  "A buffer too short to fill its window starts at the top."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert "one\ntwo")
+      (agent-shell--pin-end-to-window-bottom)
+      (should (= (window-start) (point-min))))))
+
+(ert-deftest agent-shell-pin-end-to-window-bottom-skips-readers-test ()
+  "A window whose point is not at the end stays where it was."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (goto-char (point-min))
+      (set-window-start (selected-window) (point-min) t)
+      (agent-shell--pin-end-to-window-bottom)
+      (should (= (window-start) (point-min)))
+      (should (bobp)))))
+
+(ert-deftest agent-shell-pin-end-to-window-bottom-keeps-point-in-view-test ()
+  "Pinning leaves the window alone when it would hide point."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (goto-char (point-min))
+      (set-window-start (selected-window) (point-min) t)
+      (agent-shell--pin-end-to-window-bottom (list (selected-window)))
+      (should (= (window-start) (point-min))))))
+
+(ert-deftest agent-shell-update-fragment-shows-end-of-grown-draft-test ()
+  "Output brings back the end of a draft pushed out of view by editing it.
+Unless the window was scrolled back since."
+  (dolist (scrolled-back '(nil t))
+    (save-window-excursion
+      (agent-shell-tests--with-persistent-prompt-shell
+       (lambda ()
+         (switch-to-buffer (current-buffer))
+         (agent-shell--update-fragment
+          :state agent-shell--state
+          :block-id "history"
+          :body (mapconcat #'number-to-string (number-sequence 1 100) "\n")
+          :expanded t)
+         (insert "head tail")
+         (agent-shell--pin-end-to-window-bottom (list (selected-window)))
+         (backward-char 4)
+         (insert "\none\ntwo\nthree\n")
+         (when scrolled-back
+           (set-window-start nil (save-excursion
+                                   (goto-char (window-start))
+                                   (pos-bol -4))
+                             t))
+         (let ((start (window-start)))
+           (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                      (lambda (_pos _window &optional partially) partially)))
+             (agent-shell--update-fragment
+              :state agent-shell--state
+              :block-id "more"
+              :body "more output"
+              :expanded t))
+           (should (looking-at-p "tail\\'"))
+           (if scrolled-back
+               (should (= (window-start) start))
+             (should (= (window-start)
+                        (agent-shell--window-start-displaying-buffer-end))))))
+       :busy t))))
+
+(cl-defun agent-shell-tests--pinned-buffers (&key follow-output viewport-buffer update)
+  "Return the buffers pinned to the bottom by calling UPDATE in a shell.
+
+Windows follow the end when FOLLOW-OUTPUT.  VIEWPORT-BUFFER, when given,
+is the shell's viewport, shown in its place."
+  (let ((pinned nil))
+    (save-window-excursion
+      (agent-shell-tests--with-persistent-prompt-shell
+       (lambda ()
+         (set-window-buffer (selected-window) (or viewport-buffer (current-buffer)))
+         (cl-letf (((symbol-function 'agent-shell--window-scroll-action)
+                    (lambda (_window) (when follow-output 'follow)))
+                   ((symbol-function 'agent-shell-viewport--buffer)
+                    (lambda (&rest _) viewport-buffer))
+                   ((symbol-function 'agent-shell--pin-end-to-window-bottom)
+                    (lambda (&rest _) (push (current-buffer) pinned))))
+           (funcall update)))
+       :busy t))
+    pinned))
+
+(ert-deftest agent-shell--window-scroll-action-test ()
+  "Where point is, and whether the end is in view, decides what output does."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (insert "draft")
+       (dolist (case `(((:point . ,(point-max)) (:end-visible . t) (:action . follow))
+                       ((:point . ,(- (point-max) 2)) (:end-visible . t) (:action . follow))
+                       ;; Clipped by resizing the window.
+                       ((:point . ,(point-max)) (:end-visible . nil) (:action . follow))
+                       ((:point . ,(point-max)) (:end-visible . nil)
+                        (:scrolled-back . t) (:action . hold))
+                       ((:point . ,(- (point-max) 2)) (:end-visible . nil)
+                        (:scrolled-back . t) (:action . nil))
+                       ((:point . ,(point-min)) (:end-visible . nil)
+                        (:scrolled-back . t) (:action . hold))
+                       ;; Editing the draft pushed the end out of view.
+                       ((:point . ,(- (point-max) 2)) (:end-visible . nil) (:action . follow))
+                       ((:point . ,(car comint-last-prompt)) (:end-visible . t) (:action . nil))
+                       ((:point . ,(car comint-last-prompt)) (:end-visible . nil)
+                        (:scrolled-back . t) (:action . hold))
+                       ((:point . ,(point-min)) (:end-visible . t) (:action . nil))))
+         (goto-char (map-elt case :point))
+         (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                    (lambda (_pos _window &optional partially)
+                      (or partially (map-elt case :end-visible))))
+                   ((symbol-function 'agent-shell--window-scrolled-back-p)
+                    (lambda (_window) (map-elt case :scrolled-back))))
+           (should (eq (agent-shell--window-scroll-action (selected-window))
+                       (map-elt case :action))))))
+     :busy t)))
+
+(ert-deftest agent-shell--window-scroll-action-inhibited-test ()
+  "Inhibiting auto-scroll skips the visibility checks altogether."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (let ((shell-maker-inhibit-auto-scroll t)
+            (checked nil))
+        (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                   (lambda (&rest _) (setq checked t))))
+          (should-not (agent-shell--window-scroll-action (selected-window)))
+          (should-not checked))))))
+
+(cl-defun agent-shell-tests--request-permission-while-scrolled-back (&key lines chat viewport-buffer)
+  "Check a permission request takes point when scrolled back by LINES.
+
+Output landing right after must leave point on the request, and nothing
+may force the start the window was scrolled back to, which would keep
+the request out of view.
+
+With CHAT, labels are redrawn after each change, as chat mode does.
+VIEWPORT-BUFFER, when given, is the shell's viewport, shown in its place."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (let* ((shell-buffer (current-buffer))
+              (shown-buffer (or viewport-buffer shell-buffer))
+              (window (selected-window))
+              (forced nil)
+              (set-start (symbol-function 'set-window-start))
+              (relabel (lambda ()
+                         (when chat
+                           (agent-shell-chat--relabel-buffer shell-buffer))))
+              (output (lambda (block-id text)
+                        (agent-shell--update-fragment
+                         :state agent-shell--state
+                         :block-id block-id
+                         :body text
+                         :append t
+                         :expanded t
+                         :above-last-prompt t)
+                        (funcall relabel)))
+              (on-request-p (lambda ()
+                              (get-text-property (window-point window)
+                                                 'agent-shell-permission-button
+                                                 shown-buffer))))
+         (setq-local agent-shell-chat--labeled chat)
+         (set-window-buffer window shown-buffer)
+         (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                    (lambda (pos window &rest _)
+                      (with-current-buffer (window-buffer window)
+                        (<= (window-start window)
+                            pos
+                            (save-excursion
+                              (goto-char (window-start window))
+                              (forward-line (1- (window-body-height window)))
+                              (line-end-position))))))
+                   ((symbol-function 'set-window-start)
+                    (lambda (window start &optional noforce)
+                      (unless noforce
+                        (setq forced t))
+                      (funcall set-start window start noforce)))
+                   ((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                   ((symbol-function 'agent-shell--text-change-unsafe-p) #'ignore)
+                   ((symbol-function 'agent-shell-viewport--buffer)
+                    (lambda (&rest _) viewport-buffer)))
+           (funcall output "earlier" (mapconcat #'number-to-string (number-sequence 1 200) "\n\n"))
+           (with-current-buffer shown-buffer
+             (agent-shell--jump-to-position (point-max))
+             (agent-shell--pin-end-to-window-bottom (list window))
+             (goto-char (window-start window))
+             (forward-line (- lines))
+             (set-window-start window (point))
+             (set-window-point window (point))
+             (should (eq (agent-shell--window-scroll-action window) 'hold)))
+           (setq forced nil)
+           (agent-shell--on-request
+            :state agent-shell--state
+            :acp-request '((id . "req-1")
+                           (method . "session/request_permission")
+                           (params . ((toolCall . ((toolCallId . "tc-1")
+                                                   (title . "Run command")
+                                                   (status . "pending")
+                                                   (kind . "execute")))
+                                      (options . [((kind . "allow_once")
+                                                   (name . "Allow")
+                                                   (optionId . "opt-allow"))])))))
+           (funcall relabel)
+           (should (funcall on-request-p))
+           (should (eq (with-current-buffer shown-buffer
+                         (agent-shell--window-scroll-action window))
+                       'jump))
+           (funcall output "later" "more output")
+           (should (funcall on-request-p))
+           ;; Like a tool running in parallel, above the request.
+           (funcall output "earlier" "\n\ngrows above")
+           (should (funcall on-request-p))
+           (should-not forced))))
+     :busy t)))
+
+(ert-deftest agent-shell-permission-request-while-scrolled-back-test ()
+  "A permission request takes point, however far the shell is scrolled back."
+  (dolist (lines '(3 300))
+    (agent-shell-tests--request-permission-while-scrolled-back :lines lines)))
+
+(ert-deftest agent-shell-permission-request-while-scrolled-back-chat-mode-test ()
+  "Redrawing chat labels leaves point on a permission request."
+  (dolist (lines '(3 300))
+    (agent-shell-tests--request-permission-while-scrolled-back :lines lines :chat t)))
+
+(ert-deftest agent-shell-permission-request-while-scrolled-back-viewport-test ()
+  "A permission request takes point in the viewport too."
+  (dolist (lines '(3 300))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+        (agent-shell-viewport-view-mode))
+      (agent-shell-tests--request-permission-while-scrolled-back
+       :lines lines :viewport-buffer (current-buffer)))))
+
+(ert-deftest agent-shell-permission-request-rerendered-keeps-point-on-it-test ()
+  "Re-rendering an open permission request leaves point on its button.
+Agents may send a tool call's command after requesting permission."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (let ((agent-shell--transcript-file nil)
+             (tool-call '((toolCallId . "tc-1")
+                          (title . "Run command")
+                          (status . "pending")
+                          (kind . "execute"))))
+         (cl-letf (((symbol-function 'agent-shell--start-idle-timer) #'ignore)
+                   ((symbol-function 'agent-shell-viewport--buffer) #'ignore))
+           (map-put! agent-shell--state :active-requests '(((:method . "session/prompt"))))
+           (agent-shell--on-request
+            :state agent-shell--state
+            :acp-request `((id . "req-1")
+                           (method . "session/request_permission")
+                           (params . ((toolCall . ,tool-call)
+                                      (options . [((kind . "allow_once")
+                                                   (name . "Allow")
+                                                   (optionId . "opt-allow"))])))))
+           (should (get-text-property (point) 'agent-shell-permission-button))
+           (agent-shell--on-notification
+            :state agent-shell--state
+            :acp-notification `((method . "session/update")
+                                (params . ((update . ((sessionUpdate . "tool_call_update")
+                                                      ,@tool-call
+                                                      (rawInput . ((command . "echo one\necho two")))))))))
+           (should (string-search "echo two" (buffer-string)))
+           (should (get-text-property (point) 'agent-shell-permission-button)))))
+     :busy t)))
+
+(ert-deftest agent-shell--jump-to-position-redraws-chat-labels-first-test ()
+  "Chat labels are redrawn before a jump, as they hide what's just added."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (setq-local agent-shell-chat--labeled t)
+      (let ((calls nil))
+        (cl-letf (((symbol-function 'agent-shell-chat--relabel-buffer)
+                   (lambda (_buffer) (push 'relabel calls)))
+                  ((symbol-function 'agent-shell--show-jump-target)
+                   (lambda (_window) (push 'show calls))))
+          (agent-shell--jump-to-position 100))
+        (should (equal (reverse calls) '(relabel show)))))))
+
+(ert-deftest agent-shell--show-jump-target-test ()
+  "A jump shows the end below it when it fits, else stays near the top."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (let ((jump (lambda (line)
+                    (goto-char (point-min))
+                    (forward-line (1- line))
+                    (agent-shell--jump-to-position (point))
+                    (should (= (line-number-at-pos) line)))))
+        (funcall jump 195)
+        (should (= (count-lines (window-start) (point-max))
+                   (1- (window-body-height))))
+        (funcall jump 50)
+        (should (= (line-number-at-pos (window-start)) 48))))))
+
+(ert-deftest agent-shell--show-input-test ()
+  "Input is shown as far as fits from point onwards, unless in view."
+  (dolist (case '(((:lines . 5) (:in-view . nil) (:shows . end))
+                  ((:lines . 100) (:in-view . nil) (:shows . point))
+                  ((:lines . 5) (:in-view . t) (:shows . nil))))
+    (save-window-excursion
+      (with-temp-buffer
+        (switch-to-buffer (current-buffer))
+        (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+        (save-excursion
+          (insert (make-string (map-elt case :lines) ?\n)))
+        (set-window-start nil (point-min) t)
+        (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                   (lambda (&rest _) (map-elt case :in-view))))
+          (agent-shell--show-input))
+        (should (= (line-number-at-pos) 200))
+        (should (= (window-start)
+                   (pcase (map-elt case :shows)
+                     ('end (agent-shell--window-start-displaying-buffer-end))
+                     ('point (pos-bol -1))
+                     (_ (point-min)))))))))
+
+(ert-deftest agent-shell--insert-to-shell-buffer-shows-text-test ()
+  "Sent text is scrolled to and stays so as output arrives.
+Text inserted without focus leaves the window alone."
+  (dolist (no-focus '(nil t))
+    (save-window-excursion
+      (agent-shell-tests--with-persistent-prompt-shell
+       (lambda ()
+         (switch-to-buffer (current-buffer))
+         (agent-shell--update-fragment
+          :state agent-shell--state
+          :block-id "history"
+          :body (mapconcat #'number-to-string (number-sequence 1 100) "\n")
+          :expanded t)
+         (set-window-start nil (point-min) t)
+         (cl-letf (((symbol-function 'pos-visible-in-window-p)
+                    (lambda (_pos &optional _window partially) partially)))
+           (agent-shell--insert-to-shell-buffer
+            :text (mapconcat #'number-to-string (number-sequence 1 100) "\n")
+            :shell-buffer (current-buffer)
+            :no-focus no-focus)
+           (if no-focus
+               (should (= (window-start) (point-min)))
+             (should (= (point) (agent-shell--prompt-input-start)))
+             (should (= (window-start) (pos-bol -1)))
+             (agent-shell--update-fragment
+              :state agent-shell--state
+              :block-id "more"
+              :body "one\ntwo\nthree"
+              :expanded t)
+             (should (= (point) (agent-shell--prompt-input-start)))
+             (should (= (window-start) (pos-bol -1))))))
+       :busy t))))
+
+(ert-deftest agent-shell-viewport--show-buffer-shows-text-test ()
+  "Text appended to a draft is scrolled to in the compose buffer."
+  (let* ((agent-shell-file-completion-enabled nil)
+         (shell-buffer (generate-new-buffer "*agent-shell scroll test*"))
+         (viewport-buffer (generate-new-buffer "*agent-shell scroll test* [viewport]"))
+         (lines (mapconcat #'number-to-string (number-sequence 1 100) "\n")))
+    (unwind-protect
+        (save-window-excursion
+          (cl-letf (((symbol-function 'agent-shell-viewport--buffer)
+                     (lambda (&rest _) viewport-buffer))
+                    ((symbol-function 'agent-shell-viewport--busy-p) #'ignore)
+                    ((symbol-function 'agent-shell-viewport--position) #'ignore)
+                    ((symbol-function 'agent-shell-viewport--update-header) #'ignore)
+                    ((symbol-function 'pos-visible-in-window-p) #'ignore))
+            (switch-to-buffer viewport-buffer)
+            (agent-shell-viewport-edit-mode)
+            (agent-shell-viewport--initialize)
+            (insert lines)
+            (set-window-start nil (point-min) t)
+            (agent-shell-viewport--show-buffer :append lines
+                                               :shell-buffer shell-buffer)
+            ;; Layout newline, draft and a blank line come before.
+            (should (= (line-number-at-pos) 103))
+            (should (= (window-start) (pos-bol -1)))))
+      (kill-buffer viewport-buffer)
+      (kill-buffer shell-buffer))))
+
+(ert-deftest agent-shell--window-jump-target-test ()
+  "A jump is kept in view until point moves off it."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (agent-shell--jump-to-position 100)
+      (should (eq (agent-shell--window-scroll-action (selected-window)) 'jump))
+      (save-excursion
+        (goto-char (point-min))
+        (insert "above\n"))
+      (should (= (agent-shell--window-jump-target (selected-window)) 106))
+      (goto-char (point-min))
+      (should-not (agent-shell--window-jump-target (selected-window)))
+      (agent-shell--jump-to-position (point-max))
+      (should (eq (agent-shell--window-scroll-action (selected-window)) 'follow)))))
+
+(ert-deftest agent-shell--render-pending-restore-leaves-point-at-prompt-test ()
+  "Replayed history lands above the prompt, with point left after it."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (map-put! agent-shell--state :pending-restore (agent-shell--make-pending-restore))
+       (agent-shell--append-restore-notification
+        agent-shell--state
+        (agent-shell-tests--make-session-update "user_message_chunk" "Hello"))
+       (cl-letf (((symbol-function 'agent-shell--create-bootstrapping-placeholders) #'ignore)
+                 ((symbol-function 'agent-shell--emit-event) #'ignore)
+                 ((symbol-function 'agent-shell--effective-restore-verbosity)
+                  (lambda (_state) 'last))
+                 ((symbol-function 'agent-shell--replay-turn)
+                  (lambda (state turn)
+                    (when turn
+                      (agent-shell--update-fragment
+                       :state state
+                       :block-id "replayed"
+                       :body (mapconcat (lambda (line)
+                                          (format "replayed %d" line))
+                                        (number-sequence 1 200)
+                                        "\n\n")
+                       :expanded t)))))
+         (agent-shell--render-pending-restore agent-shell--state))
+       (should (save-excursion
+                 (goto-char (car comint-last-prompt))
+                 (search-backward "replayed 200" nil t)))
+       (should (eobp))
+       (should (= (window-point) (point-max)))
+       (should (= (agent-shell--prompt-input-start) (point-max)))
+       (should (eq (agent-shell--window-scroll-action (selected-window)) 'follow))))))
+
+(ert-deftest agent-shell--window-scroll-action-ignores-unseen-point-test ()
+  "Point moved since the last redisplay isn't held back."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (cl-letf (((symbol-function 'pos-visible-in-window-p) #'ignore)
+                 ((symbol-function 'agent-shell--window-scrolled-back-p) #'always))
+         (should (eq (agent-shell--window-scroll-action (selected-window)) 'follow))
+         (goto-char (point-min))
+         (should-not (agent-shell--window-scroll-action (selected-window)))))
+     :busy t)))
+
+(ert-deftest agent-shell--window-scrolled-back-p-test ()
+  "Only a start before the pinned one counts as scrolled back."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (should-not (agent-shell--window-scrolled-back-p (selected-window)))
+      (agent-shell--pin-end-to-window-bottom)
+      (should-not (agent-shell--window-scrolled-back-p (selected-window)))
+      (save-excursion
+        (goto-char (point-min))
+        (insert "output above\n"))
+      (should-not (agent-shell--window-scrolled-back-p (selected-window)))
+      (set-window-start (selected-window) (- (window-start) 8) t)
+      (should (agent-shell--window-scrolled-back-p (selected-window))))))
+
+(ert-deftest agent-shell--restore-window-positions-never-forces-start-test ()
+  "Restoring a start never forces it, so point moved next is scrolled to."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (dolist (case '(((:action . hold) (:vscrolls . ((5 t t))))
+                      ((:action . nil) (:vscrolls . nil))))
+        (let ((starts nil)
+              (vscrolls nil))
+          (cl-letf (((symbol-function 'set-window-start)
+                     (lambda (_window start &optional noforce)
+                       (push (list start noforce) starts)))
+                    ((symbol-function 'set-window-vscroll)
+                     (lambda (_window &rest args) (push args vscrolls))))
+            (agent-shell--restore-window-positions
+             `(((:window . ,(selected-window))
+                (:action . ,(map-elt case :action))
+                (:start . 7)
+                (:vscroll . 5)
+                (:from-end . 0)))))
+          (should (equal starts '((7 t))))
+          (should (equal vscrolls (map-elt case :vscrolls))))))))
+
+(ert-deftest agent-shell--jump-to-position-test ()
+  "Jumping moves point and ends holding a scrolled back window."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (agent-shell--pin-end-to-window-bottom)
+      (set-window-start (selected-window) (point-min) t)
+      (should (agent-shell--window-scrolled-back-p (selected-window)))
+      (agent-shell--jump-to-position 100)
+      (should (= (point) (window-point) 100))
+      (should-not (agent-shell--window-scrolled-back-p (selected-window))))))
+
+(ert-deftest agent-shell--restore-window-positions-shows-held-point-test ()
+  "Holding the view brings a point pushed out of it back in."
+  (save-window-excursion
+    (with-temp-buffer
+      (switch-to-buffer (current-buffer))
+      (insert (mapconcat #'number-to-string (number-sequence 1 200) "\n"))
+      (cl-letf (((symbol-function 'pos-visible-in-window-p) #'ignore))
+        (agent-shell--restore-window-positions
+         `(((:window . ,(selected-window))
+            (:action . hold)
+            (:start . ,(point-min))
+            (:vscroll . 0)
+            (:from-end . 0)))))
+      (should (= (window-start) (point-min)))
+      (should (= (count-lines (point-min) (point))
+                 (/ (window-body-height) 2))))))
+
+(ert-deftest agent-shell-update-fragment-following-keeps-point-in-draft-test ()
+  "Following output leaves point where it was in the draft."
+  (save-window-excursion
+    (agent-shell-tests--with-persistent-prompt-shell
+     (lambda ()
+       (switch-to-buffer (current-buffer))
+       (insert "draft")
+       (backward-char 2)
+       (cl-letf (((symbol-function 'agent-shell--window-scroll-action)
+                  (lambda (_window) 'follow)))
+         (agent-shell--update-fragment
+          :state agent-shell--state
+          :block-id "burst"
+          :body (mapconcat #'number-to-string (number-sequence 1 200) "\n")
+          :expanded t
+          :above-last-prompt t))
+       (should (equal (buffer-substring-no-properties (point) (point-max)) "ft"))
+       (should (= (count-lines (window-start) (point-max))
+                  (1- (window-body-height)))))
+     :busy t)))
+
+(ert-deftest agent-shell-update-text-pins-only-while-following-test ()
+  "Plain text output pins the shell while following, and only then."
+  (let ((update (lambda ()
+                  (agent-shell--update-text
+                   :state agent-shell--state
+                   :block-id "text"
+                   :text "hello\n"
+                   :create-new t))))
+    (should (agent-shell-tests--pinned-buffers :follow-output t :update update))
+    (should-not (agent-shell-tests--pinned-buffers :update update))))
+
+(ert-deftest agent-shell-update-fragment-pins-viewport-only-while-following-test ()
+  "Fragment output pins the viewport while following, and only then."
+  (with-temp-buffer
+    (cl-letf (((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+      (agent-shell-viewport-view-mode))
+    (let ((viewport-buffer (current-buffer))
+          (update (lambda ()
+                    (agent-shell--update-fragment
+                     :state agent-shell--state
+                     :block-id "fragment"
+                     :body "hello"
+                     :expanded t))))
+      (should (memq viewport-buffer
+                    (agent-shell-tests--pinned-buffers
+                     :follow-output t
+                     :viewport-buffer viewport-buffer
+                     :update update)))
+      (should-not (agent-shell-tests--pinned-buffers
+                   :viewport-buffer viewport-buffer
+                   :update update)))))
 
 (cl-defun agent-shell-tests--point-and-mark-after-update (&key point-at mark-at update)
   "Return the text at point and mark after a fragment update.
@@ -12473,6 +13425,62 @@ a real button."
                                     (agent-shell--make-button
                                      :text (propertize "x" 'face 'agent-shell-link)
                                      :boxed nil :action #'ignore)))))
+
+(ert-deftest agent-shell--make-button-follows-button-api-test ()
+  "Buttons are found and pressed through button.el."
+  (with-temp-buffer
+    (let ((pressed '()))
+      (insert "before "
+              (agent-shell--make-button :text "Allow"
+                                        :action (lambda ()
+                                                  (interactive)
+                                                  (push (cons 'allow (point)) pressed)))
+              (agent-shell--make-button :text "Reject"
+                                        :action (lambda ()
+                                                  (interactive)
+                                                  (push (cons 'reject (point)) pressed)))
+              " after")
+      (should-not (button-at (point-min)))
+      (should-not (button-at (1- (point-max))))
+      (goto-char (point-min))
+      ;; Adjacent buttons stay apart.
+      (let* ((allow (next-button (point-min)))
+             (reject (next-button allow)))
+        (should (string-match-p "Allow" (button-label allow)))
+        (should-not (string-match-p "Reject" (button-label allow)))
+        (should (string-match-p "Reject" (button-label reject)))
+        (should-not (next-button reject))
+        ;; Pressing from elsewhere acts with point on the button.
+        (push-button (marker-position reject))
+        (should (equal pressed (list (cons 'reject (marker-position reject)))))
+        (goto-char allow)
+        (push-button)
+        (should (equal (seq-first pressed)
+                       (cons 'allow (marker-position allow))))))))
+
+(ert-deftest agent-shell--make-permission-button-follows-button-api-test ()
+  "Every character of a permission button presses it."
+  (with-temp-buffer
+    (let ((pressed 0))
+      (insert (agent-shell--make-permission-button
+               :text "Allow (y)" :help "Allow" :navigatable t
+               :char "y" :option "Allow"
+               :action (lambda () (interactive) (setq pressed (1+ pressed)))))
+      (dolist (position (number-sequence (point-min) (1- (point-max))))
+        (should (push-button position)))
+      (should (= pressed (1- (point-max)))))))
+
+(ert-deftest agent-shell--make-button-keeps-looks-and-keys-test ()
+  "Following button.el brings along none of its default looks or keys."
+  (let ((link (agent-shell--make-button :text "x" :boxed nil :action #'ignore)))
+    ;; `get-text-property' also reads what `category' supplies.
+    (dolist (property '(face font-lock-face mouse-face help-echo follow-link))
+      (should-not (get-text-property 0 property link)))
+    (should (eq 'hand (get-text-property 0 'pointer link)))
+    (should (eq #'ignore (lookup-key (get-text-property 0 'keymap link) (kbd "RET"))))
+    (should (eq #'ignore (lookup-key (get-text-property 0 'keymap link) [mouse-1])))
+    ;; TAB is left to item navigation.
+    (should-not (lookup-key (get-text-property 0 'keymap link) (kbd "TAB")))))
 
 (ert-deftest agent-shell--typing-at-prompt-p-test ()
   "A character key typed at the live prompt is input, not a command.

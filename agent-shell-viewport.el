@@ -40,6 +40,7 @@
 (require 'agent-shell-path)
 (require 'agent-shell-prompt)
 (require 'agent-shell-faces)
+(require 'agent-shell-scroll)
 (require 'shell-maker)
 (require 'transient)
 
@@ -231,7 +232,8 @@ Returns an alist with insertion details or nil otherwise:
       ;; A window already showing the buffer keeps its own point, which
       ;; the content wipe above moved to the start.
       (when location
-        (goto-char location))
+        (goto-char location)
+        (agent-shell--show-input))
       ;; The header renders at the selected frame's width, which changes
       ;; when the viewport is displayed in another frame.
       (unless (eq frame (selected-frame))
@@ -620,13 +622,21 @@ Optionally set its PROMPT and RESPONSE."
   (unless (derived-mode-p 'agent-shell-viewport-edit-mode)
     (user-error "Not in a shell viewport buffer"))
   (insert (with-current-buffer (agent-shell-viewport--shell-buffer)
-            (completing-read
-             "History: "
-             (delete-dups
-              (seq-filter
-               (lambda (item)
-                 (not (string-empty-p item)))
-               (ring-elements comint-input-ring))) nil t))))
+            (let ((items (delete-dups
+                          (seq-filter
+                           (lambda (item)
+                             (not (string-empty-p item)))
+                           (ring-elements comint-input-ring)))))
+              (completing-read
+               "History: "
+               ;; Keep newest first, as completion UIs may re-sort
+               ;; otherwise.
+               (lambda (string pred action)
+                 (if (eq action 'metadata)
+                     '(metadata (display-sort-function . identity)
+                                (cycle-sort-function . identity))
+                   (complete-with-action action items string pred)))
+               nil t)))))
 
 (defun agent-shell-viewport-compose-peek-last ()
   "Save compose buffer snapshot and peek at the last interaction."
@@ -1842,6 +1852,9 @@ For example, offer to kill associated shell session."
   (setq-local filter-buffer-substring-function #'agent-shell--filter-buffer-substring)
   (setq-local beginning-of-defun-function #'agent-shell--beginning-of-block)
   (setq-local end-of-defun-function #'agent-shell--end-of-block)
+  ;; Scroll just enough to keep point visible, never recentering, so
+  ;; the end stays at the bottom while following output.
+  (setq-local scroll-conservatively 101)
   (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
   (setq buffer-read-only t)
   (add-hook 'buffer-list-update-hook

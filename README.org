@@ -19,7 +19,7 @@ Thank you!
 
 =agent-shell= brings your favorite AI agents to [[https://www.gnu.org/software/emacs/][Emacs]], keeping you at home: familiar buffers and bindings, no terminal emulation. All powered by ACP, the [[https://agentclientprotocol.com][Agent Client Protocol]].
 
-Works with 26 agents today, and any other that speaks ACP:
+Works with 27 agents today, and any other that speaks ACP:
 
 - [[https://antigravity.google/docs/ide/extensions][Antigravity]] (Google)
 - [[https://docs.augmentcode.com/cli/overview][Auggie]]
@@ -40,6 +40,7 @@ Works with 26 agents today, and any other that speaks ACP:
 - [[https://junie.jetbrains.com/docs/junie-cli-acp.html][Junie]] (JetBrains)
 - [[https://www.kimi.com/code][Kimi Code CLI]]
 - [[https://kiro.dev][Kiro CLI]]
+- [[https://maki.sh][Maki]]
 - [[https://github.com/mistralai/mistral-vibe][Mistral Vibe]]
 - [[https://github.com/can1357/oh-my-pi][Oh My Pi]]
 - [[https://openclaw.ai][OpenClaw]]
@@ -385,6 +386,16 @@ bun install -g @oh-my-pi/pi-coding-agent
 
 See https://github.com/can1357/oh-my-pi for details.
 
+*** Maki
+
+For [[https://maki.sh][Maki]], install with:
+
+#+begin_src bash
+curl -fsSL https://maki.sh/install.sh | sh
+#+end_src
+
+=agent-shell= runs =maki acp= and reuses your configured Maki providers and authentication. See https://maki.sh/docs/acp for ACP setup details (including folder trust).
+
 *** Antigravity
 
 For Antigravity, install the Antigravity CLI and make sure =agy= is on your =PATH= (agent-shell runs =agy acp=). Sign in once via an interactive =agy= session or with:
@@ -482,16 +493,16 @@ This will automatically install the required dependencies ([[https://melpa.org/#
 
 *** Optional: image utilities
 
-Pasting images from the clipboard (=agent-shell-send-clipboard-image= or =yank= or =C-y=) and capturing screenshots (=agent-shell-send-screenshot=) rely on external tools. Install the ones for your platform:
+Pasting images from the clipboard (=agent-shell-send-clipboard-image= or =yank= or =C-y=) needs no external tools if your Emacs build can read images off the clipboard. Otherwise, it falls back to the clipboard tools below. Capturing screenshots (=agent-shell-send-screenshot=) always relies on external tools. Install the ones for your platform:
 
-| Platform        | Clipboard paste                          | Screenshot capture           |
+| Platform        | Clipboard paste (fallback)               | Screenshot capture           |
 |-----------------+------------------------------------------+------------------------------|
 | macOS           | =brew install pngpaste=                    | =screencapture= (preinstalled) |
 | Linux (Wayland) | =wl-paste= (e.g. =apt install wl-clipboard=) | =import= (from ImageMagick)    |
 | Linux (X11)     | =apt install xclip=                        | =import= (from ImageMagick)    |
 | Windows         | =powershell=                               | (not bundled)                |
 
-Handlers are detected at runtime via =executable-find=. See =agent-shell-clipboard-image-handlers= and =agent-shell-screenshot-command= to customize.
+Clipboard handlers are detected at runtime. See =agent-shell-clipboard-image-handlers= and =agent-shell-screenshot-command= to customize.
 
 *** Doom Emacs
 
@@ -1004,6 +1015,7 @@ Start a specific agent shell session directly:
 - =M-x agent-shell-devin-start-agent= - Start a Devin agent session
 - =M-x agent-shell-junie-start-agent= - Start a Junie agent session
 - =M-x agent-shell-kiro-start-agent= - Start a Kiro CLI agent session
+- =M-x agent-shell-maki-start-agent= - Start a Maki agent session
 - =M-x agent-shell-qoder-start-agent= - Start a Qoder CLI agent session
 - =M-x agent-shell-mistral-start-vibe= - Start a Mistral Vibe agent session
 - =M-x agent-shell-qwen-start= - Start a Qwen Code agent session
@@ -1174,15 +1186,23 @@ For example, to store data under =user-emacs-directory= instead of the project t
 
 This stores data at a path like =~/.emacs.d/agent-shell/home-user-src-myproject/screenshots/=.
 
+Data shared across projects (input history, saved sessions and opened news links) is stored under =shell-maker-root-path=, which defaults to =user-emacs-directory=.  For example, to store it elsewhere:
+
+#+begin_src emacs-lisp
+(setopt shell-maker-root-path "~/.local/state/")
+#+end_src
+
+This stores saved sessions at =~/.local/state/agent-shell/sessions.eld=.
+
 *** Screenshots from clipboard
 
-You can send a screenshot from your clipboard to your shell with =agent-shell-send-clipboard-image=. Call with =C-u= to =agent-shell-send-clipboard-image-to= to select from your shells. agent-shell relies on external programs to write an image from clipboard to file as configured in =agent-shell-clipboard-image-handlers=. Preconfigured handlers are
+You can send a screenshot from your clipboard to your shell with =agent-shell-send-clipboard-image=. Call with =C-u= to =agent-shell-send-clipboard-image-to= to select from your shells. Emacs reads the image itself if it can get a PNG off the clipboard. Otherwise, agent-shell relies on external programs to write the image to file. Both are configured in =agent-shell-clipboard-image-handlers=. Preconfigured external programs are
 - =wl-paste= for Wayland desktops,
 - =xclip= for Xorg,
 - =pngpaste= for MacOS.
 - =powershell= for Windows.
 
-Alternatively, =M-x yank-media= pastes a clipboard image with no external programs, where your Emacs build can read images off the clipboard.
+Alternatively, =M-x yank-media= pastes a clipboard image with no external programs, including formats other than PNG, where your Emacs build can read images off the clipboard.
 
 *** Dragging files in
 
@@ -1433,6 +1453,11 @@ always go to Evil modes if you need to with ~C-z~).
 | agent-shell-kiro-default-session-mode-id         | Default Kiro session mode ID.                                                   |
 | agent-shell-kiro-environment                     | Environment variables for the Kiro CLI client.                                  |
 | agent-shell-list-edit-mode-hook                  | Hook run after entering or leaving ‘agent-shell-list-edit-mode’.                |
+| agent-shell-maki-acp-command                     | Command and parameters for the Maki ACP server.                                 |
+| agent-shell-maki-default-config-options          | Default Maki config options as an alist of (OPTION . VALUE).                    |
+| agent-shell-maki-default-model-id                | Default Maki model ID (in `provider/model-id' format), or nil.                  |
+| agent-shell-maki-default-session-mode-id         | Default Maki session mode ID (such as "build" or "plan"), or nil.               |
+| agent-shell-maki-environment                     | Environment variables for the Maki ACP server.                                  |
 | agent-shell-markdown-render-function             | Function called to render markdown in the current narrowed buffer.              |
 | agent-shell-mcp-servers                          | List of MCP servers to initialize when creating a new session.                  |
 | agent-shell-mistral-acp-command                  | Command and parameters for the Mistral Vibe client.                             |
@@ -1478,6 +1503,7 @@ always go to Evil modes if you need to with ~C-z~).
 | agent-shell-qwen-acp-command                     | Command and parameters for the Qwen Code client.                                |
 | agent-shell-qwen-authentication                  | Configuration for Qwen Code authentication.                                     |
 | agent-shell-qwen-environment                     | Environment variables for the Qwen Code client.                                 |
+| agent-shell-remember-sessions                    | Whether to save open sessions and offer to restore them later.                  |
 | agent-shell-screenshot-command                   | The program to use for capturing screenshots.                                   |
 | agent-shell-section-functions                    | Abnormal hook run after overlays are applied (experimental).                    |
 | agent-shell-session-choices-function             | Function to transform the choices offered when starting a shell.                |
@@ -1627,6 +1653,7 @@ always go to Evil modes if you need to with ~C-z~).
 |                                                       | agent-shell-list-edit-dedent-line                       | De-indent the current list item.                                               |
 |                                                       | agent-shell-list-edit-indent-line                       | Indent the current list item.                                                  |
 |                                                       | agent-shell-list-edit-mode                              | Minor mode for editing markdown-style lists.                                   |
+|                                                       | agent-shell-maki-start-agent                            | Start an interactive Maki agent shell.                                         |
 |                                                       | agent-shell-markdown-copy-blockquote-at-point           | Copy the markdown quoted by the blockquote at POS (or point) to the kill ring. |
 |                                                       | agent-shell-markdown-copy-source-block-at-point         | Copy the body of the code block at POS (or point) to the kill ring.            |
 |                                                       | agent-shell-markdown-copy-table-cell-at-point           | Copy the text of the table cell at POS (or point) to the kill ring.            |
@@ -1847,6 +1874,7 @@ If you're able to determine the agent is missing a feature (or a bug is present)
 - [[https://block.github.io/goose/docs/getting-started/installation][Goose]].
 - [[https://github.com/QwenLM/qwen-code][Qwen Code]].
 - [[https://github.com/CommandCodeAI/command-code][Command Code]].
+- [[https://github.com/tontinton/maki][Maki]].
 
 *** =agent-shell= issues or feature requests
 

@@ -4,17 +4,17 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 1.1.7
-;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.21.1"))
+;; Version: 1.1.20
+;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.9") (acp "0.21.1"))
 
-(defconst agent-shell--version "1.1.7")
+(defconst agent-shell--version "1.1.20")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
 ;; header on install; those that only resolve dependency names (straight.el,
 ;; for one) leave `agent-shell--start' as the sole check, so keep these two
 ;; in sync with it.
-(defconst agent-shell--shell-maker-minimum-version "0.98.3")
+(defconst agent-shell--shell-maker-minimum-version "0.98.9")
 
 (defconst agent-shell--acp-minimum-version "0.21.1")
 
@@ -69,6 +69,7 @@
 (require 'agent-shell-block-motion)
 (require 'agent-shell-buffer-list)
 (require 'agent-shell-buffer-name)
+(require 'agent-shell-button)
 (require 'agent-shell-chat-mode)
 (require 'agent-shell-codebuddy)
 (require 'agent-shell-cline)
@@ -95,6 +96,7 @@
 (require 'agent-shell-junie)
 (require 'agent-shell-kimi)
 (require 'agent-shell-kiro)
+(require 'agent-shell-maki)
 (require 'agent-shell-mistral)
 (require 'agent-shell-omp)
 (require 'agent-shell-openai)
@@ -107,6 +109,7 @@
 (require 'agent-shell-prompt-queue)
 (require 'agent-shell-qoder)
 (require 'agent-shell-qwen)
+(require 'agent-shell-scroll)
 (require 'agent-shell-session-name)
 (require 'agent-shell-session-restore)
 (require 'agent-shell-styles)
@@ -943,6 +946,16 @@ Assume screenshot file path will be appended to this list."
 
 (defcustom agent-shell-clipboard-image-handlers
   (list
+   (list (cons :available-p (lambda ()
+                              (when-let* ((targets (ignore-errors
+                                                     (gui-get-selection 'CLIPBOARD 'TARGETS)))
+                                          ((vectorp targets)))
+                                (seq-contains-p targets 'image/png))))
+         (cons :save (lambda (file-path)
+                       (let ((coding-system-for-write 'no-conversion))
+                         (write-region (or (gui-get-selection 'CLIPBOARD 'image/png)
+                                           (error "No image/png in clipboard"))
+                                       nil file-path nil 'silent)))))
    (list (cons :command "wl-paste")
          (cons :save (lambda (file-path)
                        (with-temp-buffer
@@ -983,12 +996,29 @@ Assume screenshot file path will be appended to this list."
 
 Each handler is an alist with the following keys:
 
-  :command  The executable name to look up via `executable-find'.
-  :save     A function taking FILE-PATH that saves the clipboard
-            image there, signaling an error on failure.
+  :command      The executable name to look up via `executable-find'.
+  :available-p  A function taking no arguments, returning non-nil if
+                the handler can be used.  Takes precedence over :command.
+  :save         A function taking FILE-PATH that saves the clipboard
+                image there, signaling an error on failure.
 
-Handlers are tried in order.  The first whose :command is found
-on the system is used."
+Each handler needs either :command or :available-p.  The first
+available handler is used.
+
+By default, Emacs reads the image itself if it can get a PNG off the
+clipboard, falling back to external utilities otherwise.
+
+For example, to always use pngpaste on macOS:
+
+  (add-to-list \='agent-shell-clipboard-image-handlers
+               (list (cons :available-p
+                           (lambda ()
+                             (eq system-type \='darwin)))
+                     (cons :save
+                           (lambda (file-path)
+                             (unless (zerop (call-process \"pngpaste\" nil nil nil
+                                                          file-path))
+                               (error \"Command pngpaste failed\"))))))"
   :type '(repeat (alist :key-type symbol :value-type sexp))
   :group 'agent-shell)
 
@@ -1193,6 +1223,7 @@ example filtering them.  See `agent-shell-agent-configs'."
         #'agent-shell-junie-make-agent-config
         #'agent-shell-kimi-make-config
         #'agent-shell-kiro-make-config
+        #'agent-shell-maki-make-agent-config
         #'agent-shell-mistral-make-config
         #'agent-shell-omp-make-agent-config
         #'agent-shell-openclaw-make-agent-config
@@ -1285,6 +1316,7 @@ behavior explicitly."
                  (const :tag "Hermes" hermes)
                  (const :tag "Kimi" kimi)
                  (const :tag "Kiro" kiro)
+                 (const :tag "Maki" maki)
                  (const :tag "Mistral" le-chat)
                  (const :tag "OpenClaw" openclaw)
                  (const :tag "OpenCode" opencode)
@@ -2450,7 +2482,8 @@ OUTGOING-REQUEST-DECORATOR is an optional function passed through to
 (cl-defun agent-shell--config-icon (&key config)
   "Create icon string for CONFIG if available and icons are enabled.
 Returns nil if no icon should be displayed."
-  (and-let* ((icon-filename (if (map-elt config :icon-name)
+  (and-let* (((display-images-p))
+             (icon-filename (if (map-elt config :icon-name)
                                 (agent-shell--fetch-agent-icon
                                  (map-elt config :icon-name))
                               (agent-shell--make-agent-fallback-icon
@@ -2892,6 +2925,11 @@ Example:
 
 Activity is either a submitted prompt or an incoming agent notification.
 The time is a Lisp timestamp, as returned by `current-time'.
+
+Until its first prompt, a shell returns the time it started or, if
+restored from a saved session, the time saved with it.  For example, a
+session last active yesterday and restored just now returns yesterday's
+time.
 
 When SHELL-BUFFER is non-nil, read that buffer instead of the current one.
 
@@ -3482,6 +3520,9 @@ See also `agent-shell-confirm-interrupt'."
   "Create `shell-maker' configuration with PROMPT and PROMPT-REGEXP."
   (make-shell-maker-config
    :name "agent"
+   ;; Alongside `agent-shell--global-file' files.
+   :files-dir-name "agent-shell"
+   :omit-history t
    :prompt prompt
    :prompt-regexp prompt-regexp
    :execute-command
@@ -3645,7 +3686,10 @@ Flow:
               (shell-maker--current-request-id))
     ;; A prompted session becomes restorable.
     (agent-shell--schedule-save-sessions)
-    (map-put! (agent-shell--state) :last-activity-time (current-time))
+    ;; Starting a restored shell keeps the time saved with its session.
+    (when (or command
+              (not (map-elt (agent-shell--state) :last-activity-time)))
+      (map-put! (agent-shell--state) :last-activity-time (current-time)))
     (cond ((not (map-elt (agent-shell--state) :client))
            ;; Needs a client
            (agent-shell--emit-event :event 'init-started)
@@ -4414,7 +4458,6 @@ Clears STATE's `:expanded-activity-group'."
 
 (cl-defun agent-shell--on-notification (&key state acp-notification)
   "Handle incoming ACP-NOTIFICATION using STATE."
-  (map-put! state :last-activity-time (current-time))
   (cond ((equal (map-elt acp-notification 'method) "session/update")
          ;; Replayed user_message_chunks aren't followed by
          ;; shell-maker's end-of-prompt marker (no real
@@ -4737,19 +4780,32 @@ Clears STATE's `:expanded-activity-group'."
            (when-let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                        (tool-call (map-nested-elt state (list :tool-calls tool-call-id)))
                        ((map-elt tool-call :permission-request-id)))
-             (agent-shell--update-fragment
-              :state state
-              :namespace-id (map-elt tool-call :permission-namespace-id)
-              :block-id (format "permission-%s" tool-call-id)
-              :body (with-current-buffer (map-elt state :buffer)
-                      (agent-shell--make-tool-call-permission-text
-                       :tool-call tool-call
-                       :tool-call-id tool-call-id
-                       :client (map-elt state :client)
-                       :state state))
-              :expanded t
-              :navigation 'never
-              :above-last-prompt (not (agent-shell--active-requests-p state))))
+             (let ((buffers-on-button
+                    (seq-filter (lambda (buffer)
+                                  (and buffer
+                                       (with-current-buffer buffer
+                                         (get-text-property (point) 'agent-shell-permission-button))))
+                                (list (map-elt state :buffer)
+                                      (agent-shell-viewport--buffer
+                                       :shell-buffer (map-elt state :buffer)
+                                       :existing-only t)))))
+               (agent-shell--update-fragment
+                :state state
+                :namespace-id (map-elt tool-call :permission-namespace-id)
+                :block-id (format "permission-%s" tool-call-id)
+                :body (with-current-buffer (map-elt state :buffer)
+                        (agent-shell--make-tool-call-permission-text
+                         :tool-call tool-call
+                         :tool-call-id tool-call-id
+                         :client (map-elt state :client)
+                         :state state))
+                :expanded t
+                :navigation 'never
+                :above-last-prompt (not (agent-shell--active-requests-p state)))
+               ;; The buttons were replaced, along with where point was.
+               (dolist (buffer buffers-on-button)
+                 (with-current-buffer buffer
+                   (agent-shell-jump-to-latest-permission-button-row)))))
            (agent-shell--cancel-idle-timer)
            (agent-shell--emit-event
             :event 'tool-call-update
@@ -5306,7 +5362,8 @@ buffer."
   "Return the `agent-shell' cache directory, creating it if needed.
 
 The base location is system-dependent and honors `XDG_CACHE_HOME'
-when set.  COMPONENTS, if given, name a subdirectory beneath the
+when set, falling back to `shell-maker-root-path' on systems without
+a known cache location.  COMPONENTS, if given, name a subdirectory beneath the
 cache directory, which is created as well.  Return the absolute
 path of the resulting directory."
   (let* ((base (or (getenv "XDG_CACHE_HOME")
@@ -5317,10 +5374,44 @@ path of the resulting directory."
                      ('android (getenv "TMPDIR"))
                      ((or 'ms-dos 'cygwin 'haiku) nil)
                      (_ (expand-file-name ".cache" "~")))
-                   (expand-file-name "cache" user-emacs-directory)))
+                   (expand-file-name "cache" shell-maker-root-path)))
          (cache-dir (apply #'file-name-concat base "agent-shell" components)))
     (make-directory cache-dir t)
     cache-dir))
+
+(defun agent-shell--global-file (&rest components)
+  "Return path to the global file named by COMPONENTS.
+
+Global files are shared across projects and live under
+`shell-maker-root-path'.  See `agent-shell--dot-subdir' for per-project
+data.
+
+For example:
+
+  (agent-shell--global-file \"sessions.eld\")
+  => \"/home/user/.emacs.d/agent-shell/sessions.eld\"
+
+  (agent-shell--global-file \"links\" \"opened.eld\")
+  => \"/home/user/.emacs.d/agent-shell/links/opened.eld\""
+  (expand-file-name (apply #'file-name-concat "agent-shell" components)
+                    shell-maker-root-path))
+
+;; TODO: Remove after 2027-06-30, with its call in `agent-shell--start'.
+(defun agent-shell--migrate-history ()
+  "Move input history to where shells now look for it.
+
+An existing history is never overwritten.  Skipped in batch mode.
+
+For example, moves \"/home/user/.emacs.d/agent/history\"
+to \"/home/user/.emacs.d/agent-shell/history\"."
+  (when-let* (((not noninteractive))
+              (old (expand-file-name "agent/history" shell-maker-root-path))
+              (new (agent-shell--global-file "history"))
+              ((file-exists-p old))
+              ((not (file-exists-p new))))
+    (with-demoted-errors "agent-shell: Could not move input history: %S"
+      (make-directory (file-name-directory new) t)
+      (rename-file old new))))
 
 (defun agent-shell--stop-reason-description (stop-reason)
   "Return a human-readable text description for STOP-REASON.
@@ -5876,7 +5967,7 @@ side)."
           (propertize "⚠" 'font-lock-face 'agent-shell-error)
           (or message "¯\\_ (ツ)_/¯")
           (agent-shell--make-button
-           :text "Details" :help "Details" :kind 'error
+           :text "Details" :help "Details"
            :action (lambda ()
                      (interactive)
                      (agent-shell--view-as-error
@@ -6045,8 +6136,8 @@ DESTINATION-DIR is required and must be provided."
 Returns the full path to the saved image file on success.
 When NO-ERROR is non-nil, return nil instead of signaling errors.
 
-Needs external utilities.  See `agent-shell-clipboard-image-handlers'
-for details."
+May need external utilities.  See
+`agent-shell-clipboard-image-handlers' for details."
   (unless destination-dir
     (error "Destination-dir is required"))
   (let* ((file-path (expand-file-name
@@ -6055,14 +6146,17 @@ for details."
                      destination-dir))
          (handler (seq-find
                    (lambda (h)
-                     (executable-find (map-elt h :command)))
+                     (if (map-elt h :available-p)
+                         (funcall (map-elt h :available-p))
+                       (executable-find (map-elt h :command))))
                    agent-shell-clipboard-image-handlers)))
     (cond
      ((not handler)
       (unless no-error
         (error "No clipboard image utility found (tried: %s)"
-               (mapconcat (lambda (h) (map-elt h :command))
-                          agent-shell-clipboard-image-handlers ", "))))
+               (string-join (seq-keep (lambda (h) (map-elt h :command))
+                                      agent-shell-clipboard-image-handlers)
+                            ", "))))
      (t
       (condition-case err
           (funcall (map-elt handler :save) file-path)
@@ -6294,8 +6388,8 @@ a `status' key and a `content' or `step' key."
      :separator " "
      :joiner "\n"))))
 
-(cl-defun agent-shell--make-button (&key text help kind action keymap properties (boxed t))
-  "Make button with TEXT, HELP text, KIND, KEYMAP, ACTION, and PROPERTIES.
+(cl-defun agent-shell--make-button (&key text help action keymap properties (boxed t))
+  "Make button with TEXT, HELP text, KEYMAP, ACTION, and PROPERTIES.
 PROPERTIES is an optional plist of additional text properties to apply.
 
 BOXED draws TEXT as a button and defaults to t.  Pass nil for text
@@ -6329,8 +6423,8 @@ whose buffer text is what gets sent to the agent."
                                   (when keymap
                                     (set-keymap-parent map keymap))
                                   map)
-                        'button kind
-                        'rear-nonsticky t)))))
+                        'rear-nonsticky t)
+                  (agent-shell--make-button-properties action)))))
     (if properties
         (apply #'agent-shell--add-text-properties button properties)
       button)))
@@ -6448,7 +6542,7 @@ own banner, passing along their shell-maker config."
       "- `2026-12-19` [agent-shell 1.0](https://xenodium.com/agent-shell-1-0){tracking-label=\"(new)\"}
 - `2026-11-19` [agent-shell 0.98 updates](https://xenodium.com/agent-shell-0-98-updates){tracking-label=\"(new)\"}
 - `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}"
-      :tracking-file (locate-user-emacs-file "agent-shell/markdown-links.eld")))
+      :tracking-file (agent-shell--global-file "markdown-links.eld")))
    "\n\n"
    "       FUNDING\n\n"
    "       Tokens keep your agents running. Sponsors keep agent-shell running.\n\n"
@@ -6459,7 +6553,7 @@ own banner, passing along their shell-maker config."
                                    (message "Thank you!")))
    "✨ (or ask your employer to).\n\n"))
 
-(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id fork-session-id outgoing-request-decorator cwd buffer-name fixed-buffer-name (launch-cookie nil launch-cookie-p))
+(cl-defun agent-shell--start (&key config no-focus new-session session-strategy session-id fork-session-id outgoing-request-decorator cwd buffer-name fixed-buffer-name last-activity-time (launch-cookie nil launch-cookie-p))
   "Programmatically start shell with CONFIG.
 
 See `agent-shell-make-agent-config' for config format.
@@ -6482,6 +6576,8 @@ Set NEW-SESSION to start a separate new session.
 SESSION-STRATEGY overrides `agent-shell-session-strategy' buffer-locally.
 SESSION-ID resumes an existing session by its id string.
 FORK-SESSION-ID forks an existing session by its id string.
+LAST-ACTIVITY-TIME is when a restored session was last active (see
+`agent-shell-last-activity-time').
 OUTGOING-REQUEST-DECORATOR is passed through to `acp-make-client'.
 LAUNCH-COOKIE, when given (even nil), is used as the shell's launch
 cookie instead of calling CONFIG's `:launch-cookie-maker', so a
@@ -6516,6 +6612,7 @@ variable (see makunbound)"))
   (save-current-buffer
     (save-window-excursion
       (agent-shell--offer-saved-sessions)))
+  (agent-shell--migrate-history)
   (let* ((shell-maker-config (agent-shell--make-shell-maker-config
                               :prompt (map-elt config :shell-prompt)
                               :prompt-regexp (map-elt config :shell-prompt-regexp)))
@@ -6615,6 +6712,11 @@ variable (see makunbound)"))
       (setq-local filter-buffer-substring-function #'agent-shell--filter-buffer-substring)
       (setq-local beginning-of-defun-function #'agent-shell--beginning-of-block)
       (setq-local end-of-defun-function #'agent-shell--end-of-block)
+      ;; Scroll just enough to keep point visible, never recentering, so
+      ;; the prompt stays at the bottom.  Leaves a value set from
+      ;; `agent-shell-mode-hook' alone.
+      (unless (local-variable-p 'scroll-conservatively)
+        (setq-local scroll-conservatively 101))
       (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
       (agent-shell--update-header-and-mode-line)
       (add-hook 'kill-buffer-hook #'agent-shell--clean-up nil t)
@@ -6627,6 +6729,8 @@ variable (see makunbound)"))
       (add-hook 'kill-emacs-hook #'agent-shell--save-sessions-on-exit -50)
       (add-hook 'change-major-mode-hook #'agent-shell--clean-up nil t)
       (add-hook 'window-configuration-change-hook #'agent-shell--resize-header nil t)
+      (add-hook 'window-buffer-change-functions
+                #'agent-shell--usage-countdown-on-display nil t)
       (add-hook 'buffer-list-update-hook
                 (agent-shell--make-rename-handler shell-buffer) nil t)
       (add-hook 'shell-maker-finish-output-hook #'agent-shell--sync-status nil t)
@@ -6662,6 +6766,8 @@ variable (see makunbound)"))
         (map-put! agent-shell--state :resume-session-id session-id))
       (when fork-session-id
         (map-put! agent-shell--state :fork-session-id fork-session-id))
+      (when last-activity-time
+        (map-put! agent-shell--state :last-activity-time last-activity-time))
       ;; Snapshot the strategy also in case it was dynamically re-bound
       (setq-local agent-shell-session-strategy
                   (or session-strategy agent-shell-session-strategy))
@@ -6899,7 +7005,10 @@ For example:
      :body (when (agent-shell--usage-needs-body-p usage)
              body)
      :expanded agent-shell-usage-expand-by-default
-     :above-last-prompt (not (shell-maker-busy)))))
+     :above-last-prompt (not (shell-maker-busy)))
+    (when-let* ((buffer (map-elt state :buffer))
+                ((buffer-live-p buffer)))
+      (agent-shell--usage-countdown-refresh buffer))))
 
 (cl-defun agent-shell--refresh-usage-fragment (&key state)
   "Update the last turn's usage fragment from STATE until the next turn starts.
@@ -7085,8 +7194,7 @@ with GROUP-EXPANDED as the group's initial fold state."
              ;; when counting mode-line lines from stale window positions.
              (line-number-display-limit -1)
              (auto-scroll (shell-maker--should-auto-scroll-p))
-             (window (get-buffer-window (current-buffer)))
-             (saved-window-start (and window (window-start window))))
+             (window-positions (agent-shell--window-positions)))
         (when-let* ((range (agent-shell-ui-update-fragment
                             (agent-shell-ui-make-fragment-model
                              :namespace-id (or namespace-id
@@ -7139,8 +7247,7 @@ with GROUP-EXPANDED as the group's initial fold state."
         ;; for a reader scrolled back.  While following, output growing
         ;; above it legitimately moves it, and restoring would make the
         ;; window jump (see #964).
-        (when (and window (not auto-scroll))
-          (set-window-start window saved-window-start t)))))
+        (agent-shell--restore-window-positions window-positions))))
   (with-current-buffer (map-elt state :buffer)
     (unless (and (derived-mode-p 'agent-shell-mode)
                  (equal (current-buffer)
@@ -7148,11 +7255,8 @@ with GROUP-EXPANDED as the group's initial fold state."
       (error "Editing the wrong buffer: %s" (current-buffer)))
     (let* ((buffer-undo-list t)
            (line-number-display-limit -1)
-           (window (get-buffer-window (current-buffer)))
            (auto-scroll (eobp))
-           ;; Unlike `auto-scroll', also nil when the user scrolled the
-           ;; window back while leaving point at the end.
-           (follow-output (shell-maker--should-auto-scroll-p))
+           (window-positions (agent-shell--window-positions))
            ;; Land the content above the active prompt.  Falls back to the
            ;; normal in-line path when no live prompt sits at the buffer
            ;; end, which only happens with the persistent prompt off: with
@@ -7166,8 +7270,7 @@ with GROUP-EXPANDED as the group's initial fold state."
                             (agent-shell--position-for-restore
                              :position (mark t)
                              :prompt-start late-prompt-start)))
-           (saved-mark-active mark-active)
-           (saved-window-start (and window (window-start window))))
+           (saved-mark-active mark-active))
       (agent-shell--with-buffer-narrowed-to late-prompt-start
         (shell-maker-with-auto-scroll-edit
          (when-let* ((range (agent-shell-ui-update-fragment
@@ -7250,8 +7353,7 @@ with GROUP-EXPANDED as the group's initial fold state."
         (setq mark-active saved-mark-active))
       ;; Same as the viewport above: restore for a reader scrolled
       ;; back, never while following (see #964).
-      (when (and window (not follow-output))
-        (set-window-start window saved-window-start t))
+      (agent-shell--restore-window-positions window-positions)
       (when (markerp saved-point)
         (set-marker saved-point nil))
       (when (markerp saved-mark)
@@ -7295,6 +7397,7 @@ which mid-turn is past whatever the user is typing."
     (with-current-buffer (map-elt state :buffer)
       (let ((line-number-display-limit -1)
             (auto-scroll (eobp))
+            (window-positions (agent-shell--window-positions))
             (late-prompt-start (and agent-shell-persistent-prompt-enabled
                                     (agent-shell--live-prompt-start))))
         (agent-shell--with-buffer-narrowed-to late-prompt-start
@@ -7312,6 +7415,7 @@ which mid-turn is past whatever the user is typing."
         ;; user was.
         (when (and late-prompt-start auto-scroll)
           (goto-char (point-max)))
+        (agent-shell--restore-window-positions window-positions)
         ;; Rendering above the prompt pushed any unsubmitted input down, so
         ;; the undo entries recorded for it point at the shifted text.
         (when late-prompt-start
@@ -7988,7 +8092,8 @@ keeps entries fresh."
       ((or 'none (pred null)) nil)
       ('text text-header)
       ('graphical
-       (if (image-type-available-p 'svg)
+       (if (and (display-images-p)
+                (image-type-available-p 'svg))
            ;; +------+
            ;; | icon | Top text line
            ;; |      | Bottom text line
@@ -10750,12 +10855,15 @@ the text:
                                     :acp-notification acp-notification))
                                   (args `((:state . ,state)
                                           (:acp-notification . ,adapted-notification))))
-                        (if (or (run-hook-with-args-until-success
-                                 'agent-shell-incoming-notification-functions args)
-                                (when-let* ((handler (map-nested-elt state '(:agent-config :notification-handler)))
-                                            ((functionp handler)))
-                                  (funcall handler args)))
-                            (map-put! state :last-activity-time (current-time))
+                        ;; Before the first prompt, notifications come from
+                        ;; starting the agent or loading a session.
+                        (when (> (or (map-elt state :request-count) 0) 0)
+                          (map-put! state :last-activity-time (current-time)))
+                        (unless (or (run-hook-with-args-until-success
+                                     'agent-shell-incoming-notification-functions args)
+                                    (when-let* ((handler (map-nested-elt state '(:agent-config :notification-handler)))
+                                                ((functionp handler)))
+                                      (funcall handler args)))
                           (agent-shell--on-notification
                            :state state
                            :acp-notification adapted-notification)))))
@@ -11854,8 +11962,8 @@ When PICK-SHELL is non-nil, prompt for which shell buffer to use."
 (defun agent-shell-send-clipboard-image (&optional pick-shell)
   "Paste clipboard image and insert it into `agent-shell'.
 
-Needs external utilities.  See `agent-shell-clipboard-image-handlers'
-for details.
+May need external utilities.  See
+`agent-shell-clipboard-image-handlers' for details.
 
 The image is saved to .agent-shell/screenshots in the shell's project
 root.  The saved image file path is then inserted into the shell prompt.
@@ -11889,8 +11997,8 @@ When PICK-SHELL is non-nil, prompt for which shell buffer to use."
 If the clipboard contains an image, save it and insert as file context.
 Otherwise, invoke `yank' with ARG as usual.
 
-Needs external utilities.  See `agent-shell-clipboard-image-handlers'
-for details."
+May need external utilities.  See
+`agent-shell-clipboard-image-handlers' for details."
   (declare (modes agent-shell-mode))
   (interactive "*P")
   (if-let* (((window-system))
@@ -12373,7 +12481,6 @@ CHAR and OPTION are used for cursor sensor messages."
   (let ((button (agent-shell--make-button
                  :text text
                  :help help
-                 :kind 'permission
                  :keymap keymap
                  :action action)))
     (when navigatable
@@ -12494,14 +12601,12 @@ Returns non-nil if a permission button was found, nil otherwise."
                        (goto-char (point-max))
                        (agent-shell-previous-permission-button))))
     (deactivate-mark)
-    (let ((target (save-excursion
-                    (goto-char found)
-                    (beginning-of-line)
-                    (agent-shell-next-permission-button)
-                    (point))))
-      (goto-char target)
-      (dolist (window (get-buffer-window-list (current-buffer) nil t))
-        (set-window-point window target)))
+    (agent-shell--jump-to-position
+     (save-excursion
+       (goto-char found)
+       (beginning-of-line)
+       (agent-shell-next-permission-button)
+       (point)))
     t))
 
 (defun agent-shell--jump-to-latest-pending-prompt ()
@@ -12541,9 +12646,7 @@ buffer, across frames."
      (form
       (agent-shell-elicitation-jump-to-latest-form))
      (t
-      (goto-char (point-max))
-      (dolist (window (get-buffer-window-list (current-buffer) nil t))
-        (set-window-point window (point-max)))))))
+      (agent-shell--jump-to-position (point-max))))))
 
 (cl-defun agent-shell--jump-to-latest-pending-prompt-in-all-buffers (&key state)
   "Jump to the latest pending prompt in STATE's shell buffer and viewport.
@@ -12652,7 +12755,8 @@ Returns an alist with insertion details or nil otherwise:
                 (shell-maker-submit)
               ;; Land above the inserted text, ready to ask about it.
               (when landing
-                (goto-char landing))))
+                (goto-char landing)
+                (agent-shell--show-input))))
           `((:buffer . ,shell-buffer)
             (:start . ,insert-start)
             (:end . ,insert-end)))
