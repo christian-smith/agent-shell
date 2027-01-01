@@ -135,7 +135,12 @@
       (should (eq (get-text-property 0 'face (agent-shell-status-display--name))
                   'agent-shell-status-waiting))
       (let ((shell-maker--busy t))
-        (should (eq (agent-shell-status-display--status) 'active))))))
+        (should (eq (agent-shell-status-display--status) 'active)))
+      ;; A failed turn needs the operator although its tasks still run.
+      (agent-shell-status-display--on-event '((:event . turn-failed)))
+      (should (eq (agent-shell-status-display--status) 'failed))
+      (agent-shell-status-display--on-event '((:event . input-submitted)))
+      (should (eq (agent-shell-status-display--status) 'waiting)))))
 
 (ert-deftest agent-shell-status-display-waiting-uses-one-line ()
   "Background commands without a description stay on one short line."

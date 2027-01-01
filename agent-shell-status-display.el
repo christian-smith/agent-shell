@@ -229,7 +229,13 @@ For example, \" [goal]\" while active and \" [goal paused]\" once paused."
         (agent-shell--permission-pending-p)
         (agent-shell-elicitation--pending-p)) 'input)
    ((shell-maker-busy) (if (agent-shell-status-display--waiting t) 'waiting 'active))
-   ((agent-shell-status-display--waiting) 'waiting)
+   ((agent-shell-status-display--waiting)
+    ;; Tasks that outlive a failed turn do not make up for it.  Codex can
+    ;; start another turn by itself.
+    (if (and (map-elt agent-shell--state :status-display-failed)
+             (not (eq (map-nested-elt agent-shell--state '(:client :codex-status)) 'active)))
+        'failed
+      'waiting))
    ;; A saved goal can start a turn without a shell-maker prompt.
    ((map-nested-elt agent-shell--state '(:client :codex-status)))
    ((agent-shell-status-display--goal-active-p) 'active)
