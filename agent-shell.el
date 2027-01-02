@@ -4024,27 +4024,69 @@ The assignment is stored on the tool call and reused by later updates, so
 a completion arriving after an interleaving message keeps its original
 group.  The run counter is shared with thoughts via
 `agent-shell--activity-group-current-id'."
-  (or (map-nested-elt state `(:tool-calls ,tool-call-id :group-id))
-      (when-let* ((groups (map-elt state :tool-call-groups))
-                  (group (gethash tool-call-id groups)))
-        (agent-shell--save-tool-call state tool-call-id (cons '(:restored . t) group))
-        (map-elt group :group-id))
-      (let* ((group-id (agent-shell--activity-group-current-id state))
-             (group (list (cons :group-id group-id)
-                          (cons :namespace-id (agent-shell--activity-group-namespace state)))))
-        (agent-shell--save-tool-call state tool-call-id group)
-        (unless (map-elt state :tool-call-groups)
-          (agent-shell--put-state state :tool-call-groups (make-hash-table :test #'equal)))
-        (puthash tool-call-id group (map-elt state :tool-call-groups))
-        group-id)))
+  (let* ((groups (agent-shell--tool-call-groups state))
+         (details (map-nested-elt state (list :tool-calls tool-call-id)))
+         (known (if (map-elt details :group-id)
+                    (agent-shell--tool-call-group details)
+                  (gethash tool-call-id groups)))
+         (group (or known
+                    (let ((group-id (agent-shell--activity-group-current-id state)))
+                      (list (cons :group-id group-id)
+                            (cons :namespace-id (agent-shell--activity-group-namespace state)))))))
+    (puthash tool-call-id group groups)
+    (unless (map-elt details :group-id)
+      (agent-shell--save-tool-call state tool-call-id group))
+    (map-elt group :group-id)))
+
+(defun agent-shell--tool-call-group (details)
+  "Return the part of a tool call's DETAILS that says where its row is."
+  (list (cons :group-id (map-elt details :group-id))
+        (cons :namespace-id (map-elt details :namespace-id))))
+
+(defun agent-shell--tool-call-groups (state)
+  "Return the hash table of STATE's tool call ids and their groups.
+It outlives the details of the calls, so that a later update finds the
+row it belongs to.  It also has the key (incomplete . GROUP-ID) for a
+group that lost details.  Another session starts with an empty table,
+since its ids have nothing to do with the rows of the one before."
+  (let ((session (map-nested-elt state '(:session :id)))
+        (known (map-elt state :tool-call-groups)))
+    (unless (and (consp known) (equal (car known) session))
+      (setq known (cons session (make-hash-table :test #'equal)))
+      (agent-shell--put-state state :tool-call-groups known))
+    (cdr known)))
 
 (defun agent-shell--tool-call-grouped-p (state tool-call-id)
-  "Return non-nil when TOOL-CALL-ID was rendered in a group of STATE.
-STATE keeps the group of a tool call after its details are dropped, so
-that a later update finds the row it belongs to."
+  "Return non-nil when TOOL-CALL-ID was rendered in a group of STATE."
   (or (map-nested-elt state (list :tool-calls tool-call-id :group-id))
-      (when-let* ((groups (map-elt state :tool-call-groups)))
-        (gethash tool-call-id groups))))
+      (gethash tool-call-id (agent-shell--tool-call-groups state))))
+
+(defun agent-shell--drop-finished-tool-calls (state &optional kept)
+  "Drop the details of finished tool calls in STATE, except the latest KEPT.
+Remember the group of each.  With KEPT, the turn still runs, so calls of
+the current group keep what its header counts."
+  (let* ((calls (map-elt state :tool-calls))
+         (older (nthcdr (or kept 0) calls))
+         (needed (agent-shell--unfinished-tool-calls :tool-calls older))
+         (groups (agent-shell--tool-call-groups state))
+         (current (and kept (agent-shell--activity-group-latest-id state)))
+         counted)
+    (dolist (pair older)
+      (let* ((details (cdr pair))
+             (group-id (map-elt details :group-id)))
+        (cond ((memq pair needed) (push pair counted))
+              ((not group-id))
+              (t (puthash (car pair) (agent-shell--tool-call-group details) groups)
+                 (if (equal group-id current)
+                     (push (if (map-elt details :counted-only) pair
+                             (cons (car pair)
+                                   `((:counted-only . t) (:status . ,(map-elt details :status))
+                                     (:kind . ,(map-elt details :kind))
+                                     ,@(agent-shell--tool-call-group details))))
+                           counted)
+                   (puthash (cons 'incomplete group-id) t groups))))))
+    (map-put! state :tool-calls
+              (append (take (or kept 0) calls) (nreverse counted)))))
 
 (defconst agent-shell--tool-call-status-precedence
   '("failed" "in_progress" "pending" "completed")
@@ -4393,8 +4435,7 @@ Delegates to `agent-shell-activity-group-header-label-function'.
 No-op while that function has nothing to summarize (an empty group), and
 when the details of the group's earlier tool calls were dropped, since a
 summary of the rest would be wrong."
-  (when-let* (((not (seq-some (lambda (member) (map-elt (cdr member) :restored))
-                              (agent-shell--group-tool-calls :state state :group-id group-id))))
+  (when-let* (((not (gethash (cons 'incomplete group-id) (agent-shell--tool-call-groups state))))
               (label (funcall agent-shell-activity-group-header-label-function
                               (list (cons :state state)
                                     (cons :group-id group-id)))))
@@ -11504,9 +11545,7 @@ For example, a broken image renderer must not prevent the next prompt."
                    ;; a session prompt request is finished, unless
                    ;; their updates are still arriving out of turn.
                    ;; Avoid accumulating them unnecessarily.
-                   (map-put! (agent-shell--state) :tool-calls
-                             (agent-shell--unfinished-tool-calls
-                              :tool-calls (map-elt (agent-shell--state) :tool-calls)))
+                   (agent-shell--drop-finished-tool-calls (agent-shell--state))
                    (agent-shell-elicitation--clear :state (agent-shell--state))
                    ;; The turn is over, so nothing is active any more: fold
                    ;; the last activity group `latest' left expanded.
@@ -11590,9 +11629,7 @@ Continue?" (agent-shell--prompt-queue-summary)))
                    (map-put! agent-shell--state :last-entry-type nil)
                    ;; The turn is over, so tidy up its tool calls and
                    ;; forms just as a successful turn does.
-                   (map-put! agent-shell--state :tool-calls
-                             (agent-shell--unfinished-tool-calls
-                              :tool-calls (map-elt agent-shell--state :tool-calls)))
+                   (agent-shell--drop-finished-tool-calls agent-shell--state)
                    (agent-shell-elicitation--clear :state agent-shell--state)
                    ;; An interrupted turn leaves no group active either.
                    (agent-shell--collapse-expanded-activity-group agent-shell--state)

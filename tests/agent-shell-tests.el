@@ -9907,6 +9907,49 @@ status, and END-TURN, which answers the pending prompt."
           (funcall block "two")
           (should (= 1 (how-many "Label" (point-min) (point-max)))))))))
 
+(ert-deftest agent-shell--activity-tool-ids-belong-to-one-session-test ()
+  "A tool id that another session reuses gets a row of its own."
+  (agent-shell-tests--call-with-activity-shell
+   (lambda (notify end-turn)
+     (map-put! agent-shell--state :session (list (cons :id "one")))
+     (funcall notify "tool_call" "shared" "completed")
+     (funcall end-turn)
+     (map-put! (map-elt agent-shell--state :session) :id "two")
+     (map-put! agent-shell--state :request-count 4)
+     (funcall notify "tool_call" "shared" "completed")
+     (should (equal (agent-shell-tests--activity-blocks)
+                    '(("3-activity-1")
+                      ("3-shared" . "3-activity-1")
+                      ("4-activity-2")
+                      ("4-shared" . "4-activity-2")))))))
+
+(ert-deftest agent-shell--drop-finished-tool-calls-remembers-groups-test ()
+  "Dropped details leave the group of a call, and right counts in headers."
+  (agent-shell-tests--call-with-activity-shell
+   (lambda (notify end-turn)
+     (let ((header (lambda (id)
+                     (let ((range (agent-shell-ui--group-header-range id)))
+                       (buffer-substring-no-properties (map-elt range :start) (map-elt range :end))))))
+       (dotimes (n 5) (funcall notify "tool_call" (format "a%d" n) "completed"))
+       ;; As in a shell from before groups were remembered.
+       (map-put! agent-shell--state :tool-call-groups nil)
+       (agent-shell--drop-finished-tool-calls agent-shell--state 2)
+       (should (= 5 (length (map-elt agent-shell--state :tool-calls))))
+       (should-not (map-nested-elt agent-shell--state '(:tool-calls "a0" :title)))
+       (should (map-nested-elt agent-shell--state '(:tool-calls "a4" :title)))
+       (funcall notify "tool_call" "a5" "completed")
+       (should (string-match-p "Ran 6 commands" (funcall header "3-activity-1")))
+       (funcall notify "agent_message_chunk" "Done")
+       (funcall notify "tool_call" "b" "completed")
+       ;; The group is no longer the current one.
+       (agent-shell--drop-finished-tool-calls agent-shell--state 2)
+       (should (= 2 (length (map-elt agent-shell--state :tool-calls))))
+       (funcall notify "tool_call_update" "a0" "completed")
+       (should (string-match-p "Ran 6 commands" (funcall header "3-activity-1")))
+       (funcall end-turn)
+       (should (= 1 (seq-count (lambda (block) (equal (car block) "3-a0"))
+                               (agent-shell-tests--activity-blocks))))))))
+
 (ert-deftest agent-shell--permission-out-of-turn-run-test ()
   "A permission opens its tool's run and is removed after a later prompt."
   (agent-shell-tests--call-with-activity-shell
