@@ -201,6 +201,8 @@ support different ones (see `agent-shell-goal--agent').  \"set\" pursues
 OBJECTIVE, which can have any length (see `agent-shell-goal--fit').  If
 it is blank, have the agent write one with `agent-shell-write-goal'.
 TARGET is the session to change, by default that of the current buffer."
+  ;; The command history would keep the whole state of the shell.
+  (declare (interactive-args (target nil)))
   (interactive
    (let ((target (agent-shell-goal--target)))
      (with-current-buffer (map-elt target :buffer)
@@ -319,6 +321,8 @@ FOCUS says what the goal should cover, if not the conversation so far.
 TARGET is the session to change, by default that of the current buffer.
 Steering or interrupting the turn in which the agent writes the goal, or
 changing the goal meanwhile, sets none."
+  ;; The command history would keep the whole state of the shell.
+  (declare (interactive-args (target nil)))
   (interactive
    (let ((target (agent-shell-goal--target)))
      (list (read-string "What should the goal cover? (default: the work so far) ") target)))

@@ -176,6 +176,21 @@ that has the agent reply with a text to a request for a goal."
          (cl-letf (((symbol-function 'agent-shell-goal--fit) switch))
            (should-not (funcall run (lambda () (should-error (agent-shell-goal "set" "Long") :type 'user-error))))))))))
 
+(ert-deftest agent-shell-goal-command-history-test ()
+  "The command history does not keep the state of a shell."
+  (with-temp-buffer
+    (setq-local agent-shell--state '((:session . ((:id . "thread")))))
+    (let (command-history called)
+      (cl-letf (((symbol-function 'agent-shell-goal--target) (lambda () (list (cons :buffer (current-buffer)))))
+                ((symbol-function 'agent-shell-goal--agent) #'ignore)
+                ((symbol-function 'agent-shell-goal--check)
+                 (lambda (&rest args) (when (plist-get args :prompting) (setq called t) (user-error "Stop"))))
+                ((symbol-function 'read-string) (lambda (&rest _) "tests")))
+        (should-error (call-interactively #'agent-shell-write-goal t) :type 'user-error))
+      (should called)
+      (should (equal command-history '((agent-shell-write-goal "tests" nil)))))
+    (should (equal (function-get 'agent-shell-goal 'interactive-args) '((2))))))
+
 (ert-deftest agent-shell-goal-view-test ()
   "A view changes the goal of its own shell, never of another one."
   (let ((shell (generate-new-buffer "shell")) (other (generate-new-buffer "other")))
