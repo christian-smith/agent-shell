@@ -9950,6 +9950,29 @@ status, and END-TURN, which answers the pending prompt."
        (should (= 1 (seq-count (lambda (block) (equal (car block) "3-a0"))
                                (agent-shell-tests--activity-blocks))))))))
 
+(ert-deftest agent-shell--drop-finished-tool-calls-beside-unfinished-test ()
+  "Finished calls in a group that still runs keep only what is counted."
+  (let ((state (list (cons :tool-calls nil) (cons :tool-call-groups nil)
+                     (cons :activity-group-count 2)))
+        (call (lambda (id group status)
+                (list id (cons :group-id group) (cons :namespace-id 1) (cons :status status)
+                      (cons :kind "execute") (cons :content "large")))))
+    (map-put! state :tool-calls (list (funcall call "new" "activity-2" "completed")
+                                      (funcall call "done" "activity-1" "completed")
+                                      (funcall call "runs" "activity-1" "in_progress")
+                                      (funcall call "gone" "activity-0" "completed")))
+    (dotimes (_ 2)
+      (agent-shell--drop-finished-tool-calls state 1)
+      (should (equal (map-keys (map-elt state :tool-calls)) '("new" "done" "runs")))
+      (should (equal (mapcar (lambda (id) (map-nested-elt state (list :tool-calls id :content)))
+                             '("new" "done" "runs"))
+                     '("large" nil "large")))
+      (should (equal (agent-shell--group-tool-statuses state "activity-1")
+                     '("completed" "in_progress"))))
+    (should (gethash '(incomplete . "activity-0") (agent-shell--tool-call-groups state)))
+    (should-not (gethash '(incomplete . "activity-1") (agent-shell--tool-call-groups state)))
+    (should (gethash "gone" (agent-shell--tool-call-groups state)))))
+
 (ert-deftest agent-shell--permission-out-of-turn-run-test ()
   "A permission opens its tool's run and is removed after a later prompt."
   (agent-shell-tests--call-with-activity-shell

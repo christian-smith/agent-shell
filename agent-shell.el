@@ -4063,30 +4063,31 @@ since its ids have nothing to do with the rows of the one before."
 
 (defun agent-shell--drop-finished-tool-calls (state &optional kept)
   "Drop the details of finished tool calls in STATE, except the latest KEPT.
-Remember the group of each.  With KEPT, the turn still runs, so calls of
-the current group keep what its header counts."
+Remember the group of each.  In a group with an unfinished call, and with
+KEPT also in the current one, calls keep what the group's header counts."
   (let* ((calls (map-elt state :tool-calls))
-         (older (nthcdr (or kept 0) calls))
-         (needed (agent-shell--unfinished-tool-calls :tool-calls older))
          (groups (agent-shell--tool-call-groups state))
-         (current (and kept (agent-shell--activity-group-latest-id state)))
-         counted)
-    (dolist (pair older)
+         (counted (agent-shell--unfinished-tool-call-groups calls))
+         older)
+    (when kept
+      (puthash (agent-shell--activity-group-latest-id state) t counted))
+    (dolist (pair (nthcdr (or kept 0) calls))
       (let* ((details (cdr pair))
              (group-id (map-elt details :group-id)))
-        (cond ((memq pair needed) (push pair counted))
-              ((not group-id))
-              (t (puthash (car pair) (agent-shell--tool-call-group details) groups)
-                 (if (equal group-id current)
-                     (push (if (map-elt details :counted-only) pair
-                             (cons (car pair)
-                                   `((:counted-only . t) (:status . ,(map-elt details :status))
-                                     (:kind . ,(map-elt details :kind))
-                                     ,@(agent-shell--tool-call-group details))))
-                           counted)
-                   (puthash (cons 'incomplete group-id) t groups))))))
+        (when group-id
+          (puthash (car pair) (agent-shell--tool-call-group details) groups))
+        (cond ((agent-shell--tool-call-unfinished-p details)
+               (push pair older))
+              ((gethash group-id counted)
+               (push (cons (car pair)
+                           `((:status . ,(map-elt details :status))
+                             (:kind . ,(map-elt details :kind))
+                             ,@(agent-shell--tool-call-group details)))
+                     older))
+              (group-id
+               (puthash (cons 'incomplete group-id) t groups)))))
     (map-put! state :tool-calls
-              (append (take (or kept 0) calls) (nreverse counted)))))
+              (append (take (or kept 0) calls) (nreverse older)))))
 
 (defconst agent-shell--tool-call-status-precedence
   '("failed" "in_progress" "pending" "completed")
@@ -6014,20 +6015,26 @@ could not be answered.  Everything else is no longer needed.
                  (\"t3\" . ((:group-id . \"g2\") (:status . \"pending\")))))
   ;; => ((\"t2\" . ((:group-id . \"g2\") (:status . \"completed\")))
   ;;     (\"t3\" . ((:group-id . \"g2\") (:status . \"pending\"))))"
-  (let ((unfinished (seq-filter (lambda (pair)
-                                  (or (map-elt (cdr pair) :permission-request-id)
-                                      (member (map-elt (cdr pair) :status)
-                                              '("pending" "in_progress"))
-                                      (and (map-elt (cdr pair) :group-id)
-                                           (not (map-elt (cdr pair) :status)))))
-                                tool-calls)))
+  (let ((groups (agent-shell--unfinished-tool-call-groups tool-calls)))
     (seq-filter (lambda (pair)
-                  (or (memq pair unfinished)
-                      (when-let* ((group-id (map-elt (cdr pair) :group-id)))
-                        (seq-find (lambda (other)
-                                    (equal (map-elt (cdr other) :group-id) group-id))
-                                  unfinished))))
+                  (or (agent-shell--tool-call-unfinished-p (cdr pair))
+                      (gethash (map-elt (cdr pair) :group-id) groups)))
                 tool-calls)))
+
+(defun agent-shell--tool-call-unfinished-p (details)
+  "Return non-nil when a tool call with DETAILS runs or awaits permission."
+  (or (map-elt details :permission-request-id)
+      (member (map-elt details :status) '("pending" "in_progress"))
+      (and (map-elt details :group-id)
+           (not (map-elt details :status)))))
+
+(defun agent-shell--unfinished-tool-call-groups (tool-calls)
+  "Return a hash table with the group ids of unfinished TOOL-CALLS as keys."
+  (let ((groups (make-hash-table :test #'equal)))
+    (dolist (pair tool-calls groups)
+      (when-let* ((group-id (map-elt (cdr pair) :group-id))
+                  ((agent-shell--tool-call-unfinished-p (cdr pair))))
+        (puthash group-id t groups)))))
 
 (cl-defun agent-shell--make-boxed-message (&key text width)
   "Return TEXT framed in a rounded Unicode box.
