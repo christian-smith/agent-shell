@@ -227,7 +227,8 @@ O(accumulated-body).  Label-only updates leave the body untouched."
                  ;; it still describes the buffer.
                  (cached (unless create-new
                            (agent-shell-ui--cached-block qualified-id)))
-                 (match (unless (or cached create-new)
+                 (match (unless (or cached create-new
+                                    (agent-shell-ui--absent-p qualified-id))
                           (save-mark-and-excursion
                             (goto-char (point-max))
                             (text-property-search-backward
@@ -758,6 +759,36 @@ must not grow with the session.")
                   :qualified-id)
          qualified-id))
 
+(defvar-local agent-shell-ui--ids nil
+  "Hash table of the qualified ids inserted in this buffer, or nil.
+Made on demand, and only for a large buffer.  See `agent-shell-ui--absent-p'.")
+
+(defconst agent-shell-ui--ids-minimum-size 200000
+  "Buffer size from which `agent-shell-ui--ids' answers for a search.")
+
+(defun agent-shell-ui--note-id (qualified-id)
+  "Remember that this buffer gets a block of QUALIFIED-ID."
+  (when agent-shell-ui--ids
+    (puthash qualified-id t agent-shell-ui--ids)))
+
+(defun agent-shell-ui--absent-p (qualified-id)
+  "Return non-nil when no block of QUALIFIED-ID was inserted in this buffer.
+A search for a block that does not exist yet walks every interval of the
+buffer, and each new tool call and group makes one.  An id that is known
+may have been deleted since, so nil only means that a search is needed."
+  (when (> (buffer-size) agent-shell-ui--ids-minimum-size)
+    (unless agent-shell-ui--ids
+      (setq agent-shell-ui--ids (make-hash-table :test #'equal))
+      (save-restriction
+        (widen)
+        (let ((position (point-min)))
+          (while position
+            (when-let* ((state (get-text-property position 'agent-shell-ui-state)))
+              (puthash (map-elt state :qualified-id) t agent-shell-ui--ids))
+            (setq position (next-single-property-change
+                            position 'agent-shell-ui-state))))))
+    (not (gethash qualified-id agent-shell-ui--ids))))
+
 (defun agent-shell-ui--cached-block (qualified-id)
   "Return QUALIFIED-ID's cached entry when it still describes the buffer.
 
@@ -885,14 +916,15 @@ happened to share the id could not be mistaken for one."
   "Return (:start :end) of the group header GROUP-QUALIFIED-ID, or nil.
 
 Answered from `agent-shell-ui--block-cache' where possible, and the
-result of a search is recorded there.  The search starts at `point-min',
-so it costs whatever sits above the group, and a collapsed group looks
-its header up several times per child update: without the cache a
+result of a search is recorded there.  The search starts at `point-max',
+since the groups that change are the latest ones, and a collapsed group
+looks its header up several times per child update: without the cache a
 turn's cost grew with everything already in the buffer (issue #757)."
   (or (agent-shell-ui--cached-group-header group-qualified-id)
-      (when-let* ((match (save-mark-and-excursion
-                           (goto-char (point-min))
-                           (text-property-search-forward
+      (when-let* (((not (agent-shell-ui--absent-p group-qualified-id)))
+                  (match (save-mark-and-excursion
+                           (goto-char (point-max))
+                           (text-property-search-backward
                             'agent-shell-ui-state nil
                             (lambda (_ state)
                               (and (equal (map-elt state :qualified-id)
@@ -1122,6 +1154,7 @@ A group header (MODEL `:kind' `group') gets a fold triangle and no body of
 its own; its children render below it as separate fragments tagged with its
 qualified-id via `:group-qualified-id'.  MODEL `:group-indent' visually
 indents a child's header line under its group header."
+  (agent-shell-ui--note-id qualified-id)
   (let* ((block-start (point))
          (kind (map-elt model :kind))
          (group (eq kind 'group))
@@ -1281,7 +1314,8 @@ When NO-UNDO is non-nil, disable undo recording."
            (props `(agent-shell-ui-state ((:qualified-id . ,qualified-id))
                                          read-only t
                                          front-sticky (read-only)))
-           (match (unless create-new
+           (match (unless (or create-new
+                              (agent-shell-ui--absent-p qualified-id))
                     (save-mark-and-excursion
                       (goto-char (point-max))
                       (text-property-search-backward
@@ -1314,6 +1348,7 @@ When NO-UNDO is non-nil, disable undo recording."
                                        (cons :end (point)))))))
          ;; New entry.
          (t
+          (agent-shell-ui--note-id qualified-id)
           (goto-char (point-max))
           (let ((padding-start (point)))
             (agent-shell-ui--insert-read-only (agent-shell-ui--required-newlines 2))

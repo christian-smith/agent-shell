@@ -1681,6 +1681,40 @@ the first one left behind."
 
 ;;; provide
 
+;; A search for a block that does not exist yet walks the whole buffer, so
+;; a large buffer answers from the ids inserted so far.
+(ert-deftest agent-shell-ui-finds-every-block-of-a-large-buffer-test ()
+  (let (results)
+    ;; The answers must be the same with and without the ids.
+    (dolist (minimum (list 0 most-positive-fixnum))
+      (with-temp-buffer
+        (cl-letf (((symbol-value 'agent-shell-ui--ids-minimum-size) minimum))
+          (cl-flet ((update (group block body &rest options)
+                      (apply #'agent-shell-ui-update-fragment
+                             (agent-shell-ui-make-fragment-model
+                              :namespace-id "n" :block-id block :label-left block :body body
+                              :group-id group :group-label group :group-expanded nil)
+                             options)))
+            (insert "start\n")
+            (dotimes (index 12)
+              (update (format "g%d" (/ index 4)) (format "b%d" index) (format "body %d" index)))
+            (agent-shell-ui-update-text :namespace-id "n" :block-id "text" :text "one")
+            (agent-shell-ui-update-text :namespace-id "n" :block-id "text" :text " two" :append t)
+            ;; Old blocks, out of the cache, and a new child of an old group.
+            (update "g0" "b1" "changed")
+            (update "g0" "late" "late child")
+            (update nil "text" "text again")
+            ;; A rebuilt buffer knows ids that are gone.
+            (push (buffer-string) results)
+            (let ((inhibit-read-only t)) (erase-buffer))
+            (update "g0" "b1" "after erasing")
+            (push (buffer-string) results)))))
+    (should (equal (nth 0 results) (nth 2 results)))
+    (should (equal (nth 1 results) (nth 3 results)))
+    (should (string-search "start" (nth 1 results)))
+    (should (= 1 (cl-count-if (lambda (line) (string-search "late child" line))
+                              (split-string (nth 1 results) "\n"))))))
+
 (provide 'agent-shell-ui-tests)
 
 ;;; agent-shell-ui-tests.el ends here
