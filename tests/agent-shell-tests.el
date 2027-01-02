@@ -10,6 +10,20 @@
   (file-name-directory (or load-file-name buffer-file-name))
   "Directory holding this test file.")
 
+(ert-deftest agent-shell--save-tool-call-signals-nothing ()
+  "A signal hook, such as Tramp's, must not get all tool calls as its data."
+  (let* ((state (list (cons :tool-calls nil)))
+         (signals nil)
+         (signal-hook-function (lambda (&rest arguments) (push arguments signals))))
+    (agent-shell--save-tool-call state "t1" '((:title . "One") (:status . "pending")))
+    (agent-shell--save-tool-call state "t2" '((:title . "Two") (:kind . nil)))
+    (agent-shell--save-tool-call state "t1" '((:title . nil) (:status . "completed")))
+    (let ((signal-hook-function nil))
+      (should-not signals)
+      (should (equal (map-elt state :tool-calls)
+                     '(("t2" (:title . "Two"))
+                       ("t1" (:title . "One") (:status . "completed"))))))))
+
 (ert-deftest agent-shell-permission-identifies-renamed-origin ()
   "Show the agent as well as the project when the user has renamed the shell."
   (with-temp-buffer

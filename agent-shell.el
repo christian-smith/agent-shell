@@ -5927,10 +5927,14 @@ answering \"Unsupported protocol version\", the shell's failure reads:
          (tool-call-overrides (seq-filter (lambda (pair)
                                             (cdr pair))
                                           tool-call)))
-    (setf (map-elt updated-tools tool-call-id)
-          (if old-tool-call
-              (map-merge 'alist old-tool-call tool-call-overrides)
-            tool-call-overrides))
+    ;; Setting a new key with `map-elt' signals an error that holds the whole
+    ;; map.  Output can arrive while Tramp waits for a remote host, and its
+    ;; `signal-hook-function' then formats every tool call as text.
+    (if-let* ((entry (assoc tool-call-id updated-tools)))
+        (setcdr entry (if old-tool-call
+                          (map-merge 'alist old-tool-call tool-call-overrides)
+                        tool-call-overrides))
+      (push (cons tool-call-id tool-call-overrides) updated-tools))
     (map-put! state :tool-calls updated-tools)))
 
 (cl-defun agent-shell--unfinished-tool-calls (&key tool-calls)
