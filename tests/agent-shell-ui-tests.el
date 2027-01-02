@@ -694,6 +694,31 @@ invisible across the update."
 
 ;;; delete-fragment
 
+(ert-deftest agent-shell-ui-absent-index-stays-complete-test ()
+  "Quitting the scan or replacing the text leaves no index that lacks blocks."
+  (let* ((block (lambda (id)
+                  (agent-shell-ui-update-fragment
+                   (agent-shell-ui-make-fragment-model
+                    :namespace-id "ns" :block-id id :label-left id :body "Body"))))
+         (page (with-temp-buffer
+                 (dolist (id '("a" "b" "c")) (funcall block id))
+                 (buffer-string))))
+    (with-temp-buffer
+      (cl-letf (((symbol-value 'agent-shell-ui--ids-minimum-size) 0))
+        (insert page)
+        (let ((count 0) (next (symbol-function 'next-single-property-change)))
+          (cl-letf (((symbol-function 'next-single-property-change)
+                     (lambda (&rest args)
+                       (when (> (setq count (1+ count)) 1) (signal 'quit nil))
+                       (apply next args))))
+            (should (eq 'quit (condition-case nil (agent-shell-ui--absent-p "ns-c") (quit 'quit))))))
+        (should-not (agent-shell-ui--absent-p "ns-c"))
+        (should (agent-shell-ui--absent-p "ns-d"))
+        (let ((inhibit-read-only t))
+          (erase-buffer)
+          (insert page))
+        (should-not (agent-shell-ui--absent-p "ns-c"))))))
+
 (ert-deftest agent-shell-ui-delete-cached-fragment-avoids-search-test ()
   "Deleting a known fragment does not rescan the conversation."
   (with-temp-buffer

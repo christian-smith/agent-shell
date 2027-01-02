@@ -9863,6 +9863,50 @@ status, and END-TURN, which answers the pending prompt."
                   (buffer-substring-no-properties (map-elt header :start)
                                                   (map-elt header :end)))))))))
 
+(ert-deftest agent-shell--activity-late-update-after-cleanup-keeps-row-test ()
+  "An update after its details were dropped still changes the tool's own row."
+  (agent-shell-tests--call-with-activity-shell
+   (lambda (notify end-turn)
+     (funcall notify "tool_call" "one" "pending")
+     (funcall notify "tool_call" "two" "pending")
+     (funcall notify "tool_call_update" "one" "completed")
+     (funcall notify "tool_call_update" "two" "completed")
+     (funcall end-turn)
+     (should-not (map-elt agent-shell--state :tool-calls))
+     (funcall notify "tool_call" "new" "pending")
+     (let* ((label (lambda ()
+                     (let ((header (agent-shell-ui--group-header-range "3-activity-1")))
+                       (buffer-substring-no-properties (map-elt header :start)
+                                                       (map-elt header :end)))))
+            (before (funcall label)))
+       (funcall notify "tool_call_update" "one" "completed")
+       (should (equal before (funcall label))))
+     (should (equal (agent-shell-tests--activity-blocks)
+                    '(("3-activity-1")
+                      ("3-one" . "3-activity-1")
+                      ("3-two" . "3-activity-1")
+                      ("3-activity-2")
+                      ("3-new" . "3-activity-2")))))))
+
+(ert-deftest agent-shell-viewport-initialize-forgets-block-index-test ()
+  "An update after showing another page finds the blocks that page has."
+  (let ((block (lambda (body)
+                 (agent-shell-ui-update-fragment
+                  (agent-shell-ui-make-fragment-model
+                   :namespace-id "ns" :block-id "a" :label-left "Label" :body body)))))
+    (cl-letf (((symbol-value 'agent-shell-ui--ids-minimum-size) 0)
+              ((symbol-function 'agent-shell-viewport--ensure-buffer) #'ignore)
+              ((symbol-function 'agent-shell-viewport--position) #'ignore)
+              ((symbol-function 'agent-shell-viewport--shell-buffer) #'ignore)
+              ((symbol-function 'agent-shell-viewport--update-header) #'ignore))
+      (let ((page (with-temp-buffer (funcall block "one") (buffer-string))))
+        (with-temp-buffer
+          (insert "other page")
+          (should (agent-shell-ui--absent-p "ns-a"))
+          (agent-shell-viewport--initialize :response page)
+          (funcall block "two")
+          (should (= 1 (how-many "Label" (point-min) (point-max)))))))))
+
 (ert-deftest agent-shell--permission-out-of-turn-run-test ()
   "A permission opens its tool's run and is removed after a later prompt."
   (agent-shell-tests--call-with-activity-shell

@@ -87,6 +87,7 @@
 (declare-function agent-shell-set-session-thought-level "agent-shell")
 (declare-function agent-shell-ui-backward-block "agent-shell")
 (declare-function agent-shell-ui-forward-block "agent-shell")
+(declare-function agent-shell-ui-forget-ids "agent-shell-ui" ())
 (declare-function agent-shell-ui-mode "agent-shell")
 (declare-function agent-shell--render-markdown "agent-shell")
 (declare-function agent-shell-completion--setup "agent-shell-completion")
@@ -457,6 +458,7 @@ Optionally set its PROMPT and RESPONSE."
          prompt)))
     (when response
       (insert response))
+    (agent-shell-ui-forget-ids)
     ;; Re-render the header from the freshly-cached position.  Without
     ;; this, callers that set content via this function (e.g.
     ;; `agent-shell-viewport-refresh' on switch) leave the header showing

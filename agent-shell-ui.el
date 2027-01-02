@@ -766,6 +766,10 @@ Made on demand, and only for a large buffer.  See `agent-shell-ui--absent-p'.")
 (defconst agent-shell-ui--ids-minimum-size 200000
   "Buffer size from which `agent-shell-ui--ids' answers for a search.")
 
+(defun agent-shell-ui-forget-ids ()
+  "Forget which blocks this buffer has, after inserting rendered text in it."
+  (setq agent-shell-ui--ids nil))
+
 (defun agent-shell-ui--note-id (qualified-id)
   "Remember that this buffer gets a block of QUALIFIED-ID."
   (when agent-shell-ui--ids
@@ -778,15 +782,17 @@ buffer, and each new tool call and group makes one.  An id that is known
 may have been deleted since, so nil only means that a search is needed."
   (when (> (buffer-size) agent-shell-ui--ids-minimum-size)
     (unless agent-shell-ui--ids
-      (setq agent-shell-ui--ids (make-hash-table :test #'equal))
       (save-restriction
         (widen)
-        (let ((position (point-min)))
+        (let ((ids (make-hash-table :test #'equal))
+              (position (point-min)))
           (while position
             (when-let* ((state (get-text-property position 'agent-shell-ui-state)))
-              (puthash (map-elt state :qualified-id) t agent-shell-ui--ids))
+              (puthash (map-elt state :qualified-id) t ids))
             (setq position (next-single-property-change
-                            position 'agent-shell-ui-state))))))
+                            position 'agent-shell-ui-state)))
+          ;; Only now, since quitting the scan would leave a partial table.
+          (setq agent-shell-ui--ids ids))))
     (not (gethash qualified-id agent-shell-ui--ids))))
 
 (defun agent-shell-ui--cached-block (qualified-id)

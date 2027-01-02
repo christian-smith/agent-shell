@@ -1764,6 +1764,7 @@ through to `acp-make-client')."
         (cons :request-count 0)
         (cons :last-activity-time nil)
         (cons :tool-calls nil)
+        (cons :tool-call-groups nil)
         (cons :elicitations nil)
         (cons :available-commands nil)
         (cons :available-modes nil)
@@ -4024,12 +4025,26 @@ a completion arriving after an interleaving message keeps its original
 group.  The run counter is shared with thoughts via
 `agent-shell--activity-group-current-id'."
   (or (map-nested-elt state `(:tool-calls ,tool-call-id :group-id))
-      (let ((group-id (agent-shell--activity-group-current-id state)))
-        (agent-shell--save-tool-call
-         state tool-call-id
-         (list (cons :group-id group-id)
-               (cons :namespace-id (agent-shell--activity-group-namespace state))))
+      (when-let* ((groups (map-elt state :tool-call-groups))
+                  (group (gethash tool-call-id groups)))
+        (agent-shell--save-tool-call state tool-call-id (cons '(:restored . t) group))
+        (map-elt group :group-id))
+      (let* ((group-id (agent-shell--activity-group-current-id state))
+             (group (list (cons :group-id group-id)
+                          (cons :namespace-id (agent-shell--activity-group-namespace state)))))
+        (agent-shell--save-tool-call state tool-call-id group)
+        (unless (map-elt state :tool-call-groups)
+          (agent-shell--put-state state :tool-call-groups (make-hash-table :test #'equal)))
+        (puthash tool-call-id group (map-elt state :tool-call-groups))
         group-id)))
+
+(defun agent-shell--tool-call-grouped-p (state tool-call-id)
+  "Return non-nil when TOOL-CALL-ID was rendered in a group of STATE.
+STATE keeps the group of a tool call after its details are dropped, so
+that a later update finds the row it belongs to."
+  (or (map-nested-elt state (list :tool-calls tool-call-id :group-id))
+      (when-let* ((groups (map-elt state :tool-call-groups)))
+        (gethash tool-call-id groups))))
 
 (defconst agent-shell--tool-call-status-precedence
   '("failed" "in_progress" "pending" "completed")
@@ -4375,8 +4390,12 @@ style settles; promote it once the rendering choice is worth exposing.")
 NAMESPACE-ID is the fragment namespace the header was rendered under (nil
 for STATE's request count).
 Delegates to `agent-shell-activity-group-header-label-function'.
-No-op while that function has nothing to summarize (an empty group)."
-  (when-let* ((label (funcall agent-shell-activity-group-header-label-function
+No-op while that function has nothing to summarize (an empty group), and
+when the details of the group's earlier tool calls were dropped, since a
+summary of the rest would be wrong."
+  (when-let* (((not (seq-some (lambda (member) (map-elt (cdr member) :restored))
+                              (agent-shell--group-tool-calls :state state :group-id group-id))))
+              (label (funcall agent-shell-activity-group-header-label-function
                               (list (cons :state state)
                                     (cons :group-id group-id)))))
     (agent-shell--update-fragment
@@ -4573,7 +4592,7 @@ Clears STATE's `:expanded-activity-group'."
                         (cons :meta (map-nested-elt acp-notification '(params update _meta)))))
            (let* ((tool-call-id (map-nested-elt acp-notification '(params update toolCallId)))
                   (tool-call-labels (agent-shell-make-tool-call-label state tool-call-id))
-                  (new-tool-call (not (map-nested-elt state (list :tool-calls tool-call-id :group-id))))
+                  (new-tool-call (not (agent-shell--tool-call-grouped-p state tool-call-id)))
                   (group-id (agent-shell--activity-group-id state tool-call-id))
                   (namespace-id (agent-shell--activity-group-namespace state tool-call-id))
                   (tool-call (map-nested-elt state `(:tool-calls ,tool-call-id))))
@@ -4866,7 +4885,8 @@ Clears STATE's `:expanded-activity-group'."
                   ;; group-id helper assigns a group, so an in-place update
                   ;; does not look new.
                   (tool-newly-grouped
-                   (not (map-nested-elt state `(:tool-calls ,(map-nested-elt acp-notification '(params update toolCallId)) :group-id)))))
+                   (not (agent-shell--tool-call-grouped-p
+                         state (map-nested-elt acp-notification '(params update toolCallId))))))
              ;; Log tool call to transcript when completed or failed
              (when (and (map-nested-elt acp-notification '(params update status))
                         (member (map-nested-elt acp-notification '(params update status)) '("completed" "failed")))
